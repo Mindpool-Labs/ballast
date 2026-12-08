@@ -560,8 +560,21 @@ fn cli_serve_and_attest_help_exclude_tsm_report_root_and_include_phase3_flags(
         "--cpu-cert-chain-pem",
         "--intel-root-pem",
         "--crl-pem",
+        "--intel-tcb-info-json",
+        "--intel-qe-identity-json",
+        "--intel-tcb-signing-chain-pem",
         "--policy-file",
         "--accept-unevaluated-revocation",
+        "--accept-unevaluated-tcb",
+        "--weight-kms-url",
+        "--weight-kms-ca-cert",
+        "--weight-kms-pin-spki",
+        "--oips-export-url",
+        "--oips-ca-cert",
+        "--oips-pin-spki",
+        "--oags-receipt-export-url",
+        "--oags-receipt-ca-cert",
+        "--oags-receipt-pin-spki",
     ] {
         assert!(serve_stdout.contains(flag), "missing serve flag {flag}");
     }
@@ -578,9 +591,13 @@ fn cli_serve_and_attest_help_exclude_tsm_report_root_and_include_phase3_flags(
         "--intel-root-pem",
         "--gpu-root-pem",
         "--crl-pem",
+        "--intel-tcb-info-json",
+        "--intel-qe-identity-json",
+        "--intel-tcb-signing-chain-pem",
         "--policy-file",
         "--require-pki",
         "--accept-unevaluated-revocation",
+        "--accept-unevaluated-tcb",
         "--min-tier",
     ] {
         assert!(attest_stdout.contains(flag), "missing attest flag {flag}");
@@ -1160,6 +1177,11 @@ fn serve_rejects_gpu_pki_flags_on_confidential_cpu_tier() -> Result<(), Box<dyn 
             vec!["--accept-unevaluated-revocation"],
             "--accept-unevaluated-revocation",
         ),
+        (
+            vec!["--intel-tcb-info-json", "/nonexistent/tcb.json"],
+            "--intel-tcb-info-json",
+        ),
+        (vec!["--accept-unevaluated-tcb"], "--accept-unevaluated-tcb"),
     ] {
         let mut cmd = Command::new(ballast_bin());
         cmd.args(["serve", "--listen", "127.0.0.1:0", "--tls-cert"])
@@ -1192,5 +1214,497 @@ fn serve_rejects_gpu_pki_flags_on_confidential_cpu_tier() -> Result<(), Box<dyn 
             "expected stderr to name {expected_flag}, got: {stderr}"
         );
     }
+    Ok(())
+}
+
+fn p256_public_xy_from_pkcs8(pkcs8_der: Vec<u8>) -> Result<[u8; 64], Box<dyn Error>> {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    let key = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
+        PrivatePkcs8KeyDer::from(pkcs8_der),
+    ))?;
+    let spki = key.public_key().ok_or("missing SPKI on signing key")?;
+    let bytes = spki.as_ref();
+    let start = bytes
+        .len()
+        .checked_sub(65)
+        .ok_or("SPKI too short for P-256 point")?;
+    if bytes.get(start).copied() != Some(0x04) {
+        return Err("expected uncompressed SEC1 P-256 point".into());
+    }
+    let xy = bytes
+        .get(start.saturating_add(1)..)
+        .ok_or("missing P-256 coordinates")?;
+    Ok(<[u8; 64]>::try_from(xy)?)
+}
+
+fn sign_p256_fixed(pkcs8_der: Vec<u8>, msg: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    let key = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
+        PrivatePkcs8KeyDer::from(pkcs8_der),
+    ))?;
+    let signer = key
+        .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+        .ok_or("P-256 signing scheme unsupported")?;
+    let der = signer.sign(msg)?;
+    der_ecdsa_to_fixed(&der, 32)
+}
+
+fn cli_sha256(data: &[u8]) -> Result<[u8; 32], Box<dyn Error>> {
+    let out = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .ok_or("missing TLS1.3 suite")?
+        .common
+        .hash_provider
+        .hash(data);
+    Ok(<[u8; 32]>::try_from(out.as_ref())?)
+}
+
+fn build_cli_pcs_tdx_quote(report_data: &[u8; 64]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let pck_der = read_attest_fixture("intel-pcs-pck-key.der")?;
+    let pck_chain = [
+        read_attest_fixture("intel-pcs-pck-cert.pem")?,
+        read_attest_fixture("intel-pcs-platform-cert.pem")?,
+        read_attest_fixture("intel-pcs-root-cert.pem")?,
+    ]
+    .concat();
+    let att_xy = p256_public_xy_from_pkcs8(pck_der.clone())?;
+    let put = |buf: &mut [u8], start: usize, data: &[u8]| -> Result<(), Box<dyn Error>> {
+        let end = start.checked_add(data.len()).ok_or("overflow")?;
+        buf.get_mut(start..end)
+            .ok_or("out of bounds")?
+            .copy_from_slice(data);
+        Ok(())
+    };
+    let mut head = vec![0u8; 632];
+    put(&mut head, 0, &4u16.to_le_bytes())?;
+    put(&mut head, 2, &2u16.to_le_bytes())?;
+    put(&mut head, 4, &0x81u32.to_le_bytes())?;
+    put(
+        &mut head,
+        12,
+        &[
+            0x93, 0x9a, 0x72, 0x33, 0xf7, 0x9c, 0x4c, 0xa9, 0x94, 0x0a, 0x0d, 0xb3, 0x95, 0x7f,
+            0x06, 0x07,
+        ],
+    )?;
+    put(
+        &mut head,
+        48,
+        &[4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    )?;
+    put(&mut head, 64, &[0x22u8; 48])?;
+    put(&mut head, 112, &[0x23u8; 48])?;
+    put(&mut head, 184, &[0x21u8; 48])?;
+    put(&mut head, 568, report_data)?;
+    let att_sig = sign_p256_fixed(pck_der.clone(), &head)?;
+    let auth = [0x60u8, 0x61, 0x62, 0x63];
+    let mut binding = att_xy.to_vec();
+    binding.extend_from_slice(&auth);
+    let binding_sha = cli_sha256(&binding)?;
+    let mut qe = vec![0u8; 384];
+    put(&mut qe, 48, &[0x04])?;
+    put(&mut qe, 128, &[0x33u8; 32])?;
+    put(&mut qe, 256, &2u16.to_le_bytes())?;
+    put(&mut qe, 258, &3u16.to_le_bytes())?;
+    put(&mut qe, 320, &binding_sha)?;
+    let qe_sig = sign_p256_fixed(pck_der, &qe)?;
+    let mut qe_cert = qe;
+    qe_cert.extend_from_slice(&qe_sig);
+    qe_cert.extend_from_slice(&u16::try_from(auth.len())?.to_le_bytes());
+    qe_cert.extend_from_slice(&auth);
+    qe_cert.extend_from_slice(&5u16.to_le_bytes());
+    qe_cert.extend_from_slice(&u32::try_from(pck_chain.len())?.to_le_bytes());
+    qe_cert.extend_from_slice(&pck_chain);
+    let mut sig_data = att_sig;
+    sig_data.extend_from_slice(&att_xy);
+    sig_data.extend_from_slice(&6u16.to_le_bytes());
+    sig_data.extend_from_slice(&u32::try_from(qe_cert.len())?.to_le_bytes());
+    sig_data.extend_from_slice(&qe_cert);
+    let mut quote = head;
+    quote.extend_from_slice(&u32::try_from(sig_data.len())?.to_le_bytes());
+    quote.extend_from_slice(&sig_data);
+    Ok(quote)
+}
+
+fn build_cli_pcs_tdx_bundle(
+    nonce: &str,
+    spki: &str,
+    signer: &Ed25519Keypair,
+    hpke_key: &VerifiedHpkeKey,
+    now: u64,
+    bootstrap_only: bool,
+) -> Result<AttestationBundleV1, Box<dyn Error>> {
+    use ballast_core::schema::{
+        build_report_data_v2_transcript, AttestationBundlePayloadV1, ATTESTATION_SCHEMA_VERSION,
+    };
+    use ballast_crypto::receipt::{sha512_chunks, sign_attestation};
+
+    let decoded_nonce = hex::decode(nonce)?;
+    let manifest_sha = "b".repeat(64);
+    let hpke_pub = hpke_key.public_key_bytes();
+    let v2_transcript = build_report_data_v2_transcript(
+        &decoded_nonce,
+        spki,
+        &manifest_sha,
+        &signer.verifying_key_bytes(),
+        Some(&hpke_pub),
+    )?;
+    let report_data = sha512_chunks(&[&v2_transcript]);
+    let quote = build_cli_pcs_tdx_quote(&report_data)?;
+
+    let payload = AttestationBundlePayloadV1 {
+        schema_version: ATTESTATION_SCHEMA_VERSION.to_owned(),
+        assurance_tier: AssuranceTier::ConfidentialCpu,
+        hardware_tee: "tdx".to_owned(),
+        fips_mode: true,
+        weight_verification: if bootstrap_only {
+            WeightVerificationMode::KmsBootstrapPinned
+        } else {
+            WeightVerificationMode::PinnedLocalDir
+        },
+        model_id: "meta-llama-3-8b".to_owned(),
+        image_digest: None,
+        model_manifest_sha256: manifest_sha,
+        tls_spki_sha256: spki.to_owned(),
+        hpke_public_key_base64: Some(hpke_key.public_key_base64()),
+        receipt_verifying_key_base64: signer.verifying_key_base64(),
+        nonce: nonce.to_owned(),
+        issued_at_unix: now,
+        tee_quote_base64: Some(STANDARD.encode(quote)),
+        gpu_attestation: None,
+        additional_gpu_attestations: None,
+    };
+    let sig = sign_attestation(signer, &payload)?;
+    Ok(payload.into_signed(sig))
+}
+
+async fn spawn_custom_attest_server<F>(
+    builder: F,
+) -> Result<(SocketAddr, String, tokio::task::JoinHandle<()>), Box<dyn Error>>
+where
+    F: Fn(
+            &str,
+            &str,
+            &Ed25519Keypair,
+            &VerifiedHpkeKey,
+            u64,
+        ) -> Result<AttestationBundleV1, Box<dyn Error>>
+        + Send
+        + Sync
+        + 'static,
+{
+    let tls = build_tls_server_config(LEAF_PEM, LEAF_KEY_PEM, false)?;
+    let spki = tls.spki_sha256().to_owned();
+    let signer = Arc::new(Ed25519Keypair::generate()?);
+    let hpke_kp = Arc::new(RecipientKeypair::generate()?);
+    let builder = Arc::new(builder);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let acceptor = TlsAcceptor::from(Arc::clone(tls.config()));
+
+    let spki_outer = spki.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let signer = Arc::clone(&signer);
+            let hpke_kp = Arc::clone(&hpke_kp);
+            let builder = Arc::clone(&builder);
+            let spki_inner = spki_outer.clone();
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let io = TokioIo::new(tls_stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let signer = Arc::clone(&signer);
+                    let hpke_kp = Arc::clone(&hpke_kp);
+                    let builder = Arc::clone(&builder);
+                    let spki_req = spki_inner.clone();
+                    async move {
+                        let nonce = req
+                            .uri()
+                            .query()
+                            .and_then(|q| q.strip_prefix("nonce="))
+                            .unwrap_or("");
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(1_780_000_000, |d| d.as_secs());
+                        match builder(nonce, &spki_req, &signer, hpke_kp.public_key(), now) {
+                            Ok(bundle) => {
+                                let json = serde_json::to_vec(&bundle).unwrap_or_default();
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(json)))
+                            }
+                            Err(_) => Response::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .body(Full::new(Bytes::from_static(b"{}"))),
+                        }
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+    Ok((addr, spki, handle))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_attest_rejects_kms_bootstrap_pinned() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let ca_path = tmp.path().join("ca.pem");
+    std::fs::write(&ca_path, CA_PEM)?;
+
+    let (boot_addr, boot_spki, boot_server) =
+        spawn_custom_attest_server(|n, s, k, h, t| build_cli_pcs_tdx_bundle(n, s, k, h, t, true))
+            .await?;
+    let boot_url = format!(
+        "https://localhost:{}/.well-known/attestation",
+        boot_addr.port()
+    );
+    let boot_out = run_attest_cmd(vec![
+        "attest".into(),
+        "--url".into(),
+        boot_url,
+        "--ca-cert".into(),
+        ca_path.display().to_string(),
+        "--pin-spki".into(),
+        boot_spki,
+    ])
+    .await?;
+    assert!(!boot_out.status.success());
+    boot_server.abort();
+    Ok(())
+}
+
+struct PcsCliFiles {
+    _dir: tempfile::TempDir,
+    ca_path: std::path::PathBuf,
+    intel_root_path: std::path::PathBuf,
+    crl_path: std::path::PathBuf,
+    tcb_info_path: std::path::PathBuf,
+    qe_id_path: std::path::PathBuf,
+    tcb_signing_path: std::path::PathBuf,
+    policy_path: std::path::PathBuf,
+}
+
+fn write_pcs_cli_files() -> Result<PcsCliFiles, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, CA_PEM)?;
+    let intel_root_path = dir.path().join("intel-pcs-root.pem");
+    std::fs::write(
+        &intel_root_path,
+        read_attest_fixture("intel-pcs-root-cert.pem")?,
+    )?;
+    let crl_path = dir.path().join("intel-pcs-crls.pem");
+    std::fs::write(
+        &crl_path,
+        [
+            read_attest_fixture("intel-pcs-root.crl.pem")?,
+            read_attest_fixture("intel-pcs-platform.crl.pem")?,
+        ]
+        .concat(),
+    )?;
+    let tcb_info_path = dir.path().join("tcb-info.json");
+    std::fs::write(&tcb_info_path, read_attest_fixture("tcb-info-golden.json")?)?;
+    let qe_id_path = dir.path().join("qe-identity.json");
+    std::fs::write(&qe_id_path, read_attest_fixture("qe-identity-golden.json")?)?;
+    let tcb_signing_path = dir.path().join("tcb-signing.pem");
+    std::fs::write(
+        &tcb_signing_path,
+        read_attest_fixture("intel-tcb-signing-cert.pem")?,
+    )?;
+    let policy_path = dir.path().join("policy.json");
+    std::fs::write(&policy_path, read_attest_fixture("tee-policy-golden.json")?)?;
+    Ok(PcsCliFiles {
+        _dir: dir,
+        ca_path,
+        intel_root_path,
+        crl_path,
+        tcb_info_path,
+        qe_id_path,
+        tcb_signing_path,
+        policy_path,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_attest_verifies_intel_pcs_and_tcb_override() -> Result<(), Box<dyn Error>> {
+    let files = write_pcs_cli_files()?;
+
+    let (tdx_addr, tdx_spki, tdx_server) =
+        spawn_custom_attest_server(|n, s, k, h, t| build_cli_pcs_tdx_bundle(n, s, k, h, t, false))
+            .await?;
+    let tdx_url = format!(
+        "https://localhost:{}/.well-known/attestation",
+        tdx_addr.port()
+    );
+
+    let pcs_ok = run_attest_cmd(vec![
+        "attest".into(),
+        "--url".into(),
+        tdx_url.clone(),
+        "--ca-cert".into(),
+        files.ca_path.display().to_string(),
+        "--pin-spki".into(),
+        tdx_spki.clone(),
+        "--require-pki".into(),
+        "--intel-root-pem".into(),
+        files.intel_root_path.display().to_string(),
+        "--crl-pem".into(),
+        files.crl_path.display().to_string(),
+        "--intel-tcb-info-json".into(),
+        files.tcb_info_path.display().to_string(),
+        "--intel-qe-identity-json".into(),
+        files.qe_id_path.display().to_string(),
+        "--intel-tcb-signing-chain-pem".into(),
+        files.tcb_signing_path.display().to_string(),
+        "--policy-file".into(),
+        files.policy_path.display().to_string(),
+    ])
+    .await?;
+    assert!(
+        pcs_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pcs_ok.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&pcs_ok.stderr).contains("tcb: unevaluated"));
+
+    let missing_tcb = run_attest_cmd(vec![
+        "attest".into(),
+        "--url".into(),
+        tdx_url.clone(),
+        "--ca-cert".into(),
+        files.ca_path.display().to_string(),
+        "--pin-spki".into(),
+        tdx_spki.clone(),
+        "--require-pki".into(),
+        "--intel-root-pem".into(),
+        files.intel_root_path.display().to_string(),
+        "--crl-pem".into(),
+        files.crl_path.display().to_string(),
+        "--policy-file".into(),
+        files.policy_path.display().to_string(),
+    ])
+    .await?;
+    assert!(!missing_tcb.status.success());
+
+    let uneval_tcb = run_attest_cmd(vec![
+        "attest".into(),
+        "--url".into(),
+        tdx_url,
+        "--ca-cert".into(),
+        files.ca_path.display().to_string(),
+        "--pin-spki".into(),
+        tdx_spki,
+        "--require-pki".into(),
+        "--intel-root-pem".into(),
+        files.intel_root_path.display().to_string(),
+        "--crl-pem".into(),
+        files.crl_path.display().to_string(),
+        "--accept-unevaluated-tcb".into(),
+        "--policy-file".into(),
+        files.policy_path.display().to_string(),
+    ])
+    .await?;
+    assert!(
+        uneval_tcb.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&uneval_tcb.stderr)
+    );
+    assert!(String::from_utf8_lossy(&uneval_tcb.stderr).contains("tcb: unevaluated"));
+
+    tdx_server.abort();
+    Ok(())
+}
+
+#[test]
+fn cli_serve_rejects_invalid_kms_and_oags_export_flag_combinations() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let weights_dir = tmp.path().join("weights");
+    std::fs::create_dir(&weights_dir)?;
+    std::fs::write(weights_dir.join("model.bin"), b"weights")?;
+    let cert_path = tmp.path().join("leaf.pem");
+    let key_path = tmp.path().join("leaf.key");
+    let ca_path = tmp.path().join("ca.pem");
+    std::fs::write(&cert_path, LEAF_PEM)?;
+    std::fs::write(&key_path, LEAF_KEY_PEM)?;
+    std::fs::write(&ca_path, CA_PEM)?;
+    let issuer = Ed25519Keypair::generate()?;
+    let valid_pin = "8b3d82147e3072feb733bcf14273f6534b70d1a52e6ea17d8e27f7b7df52f52d";
+
+    // --oags-receipt-export-url without --receipt-log-dir fails closed.
+    let oags_out = Command::new(ballast_bin())
+        .args(["serve", "--listen", "127.0.0.1:0", "--tls-cert"])
+        .arg(&cert_path)
+        .arg("--tls-key")
+        .arg(&key_path)
+        .args([
+            "--backend",
+            "vllm",
+            "--upstream-loopback",
+            "127.0.0.1:8000",
+            "--allow-loopback-upstream",
+            "--model-id",
+            "meta-llama-3-8b",
+            "--weights-path",
+        ])
+        .arg(&weights_dir)
+        .args([
+            "--oags-issuer-id",
+            "issuer-1",
+            "--oags-issuer-pubkey",
+            &issuer.verifying_key_base64(),
+            "--oags-receipt-export-url",
+            "https://localhost:8443/v1/oags",
+            "--oags-receipt-ca-cert",
+        ])
+        .arg(&ca_path)
+        .output()?;
+    assert!(!oags_out.status.success());
+
+    // --weight-kms-url on sovereign-local fails closed.
+    let kms_local = Command::new(ballast_bin())
+        .args(["serve", "--listen", "127.0.0.1:0", "--tls-cert"])
+        .arg(&cert_path)
+        .arg("--tls-key")
+        .arg(&key_path)
+        .args([
+            "--backend",
+            "vllm",
+            "--upstream-loopback",
+            "127.0.0.1:8000",
+            "--allow-loopback-upstream",
+            "--model-id",
+            "meta-llama-3-8b",
+            "--sealed-weights-archive",
+        ])
+        .arg(tmp.path().join("w.blstw"))
+        .arg("--ram-weights-dir")
+        .arg(tmp.path().join("ram"))
+        .args([
+            "--expected-weight-sha256",
+            &"a".repeat(64),
+            "--weight-kms-url",
+            "https://localhost:8443",
+            "--weight-kms-ca-cert",
+        ])
+        .arg(&ca_path)
+        .args([
+            "--weight-kms-pin-spki",
+            valid_pin,
+            "--oags-issuer-id",
+            "issuer-1",
+            "--oags-issuer-pubkey",
+            &issuer.verifying_key_base64(),
+        ])
+        .output()?;
+    assert!(!kms_local.status.success());
+
     Ok(())
 }

@@ -38,7 +38,7 @@ enum Commands {
     /// Verify a signed OAGS inference receipt strictly against --pubkey.
     VerifyReceipt(VerifyReceiptArgs),
     /// Fetch and verify a remote attestation bundle over TLS 1.3-only HTTPS.
-    Attest(AttestArgs),
+    Attest(Box<AttestArgs>),
     /// Validate startup posture and run the Ballast TLS 1.3 inference proxy.
     Serve(Box<ServeArgs>),
 }

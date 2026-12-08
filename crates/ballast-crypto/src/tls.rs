@@ -183,6 +183,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "fips", allow(clippy::unnecessary_wraps))]
     fn non_fips_config_reports_no_fips_token_when_not_required(
     ) -> std::result::Result<(), Box<dyn Error>> {
         #[cfg(not(feature = "fips"))]

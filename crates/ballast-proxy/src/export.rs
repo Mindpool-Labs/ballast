@@ -40,7 +40,7 @@ pub const EXPORT_CHANNEL_CAPACITY: usize = 256;
 const WARN_RATE_LIMIT: Duration = Duration::from_secs(30);
 
 /// Configuration for an outbound TLS 1.3 telemetry or receipt sink.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SinkConfig {
     /// Target `https://` URL (no query, fragment, or userinfo).
     pub url: String,
@@ -150,6 +150,25 @@ impl ExportHandles {
                 self.oags_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_channels(
+        cap: usize,
+    ) -> (
+        Self,
+        mpsc::Receiver<OipsLocalitySignalV1>,
+        mpsc::Receiver<InferenceReceiptV1>,
+    ) {
+        let (oips_tx, oips_rx) = mpsc::channel(cap);
+        let (oags_tx, oags_rx) = mpsc::channel(cap);
+        let handles = Self {
+            oips_tx: Some(oips_tx),
+            oags_tx: Some(oags_tx),
+            oips_dropped: Arc::new(AtomicU64::new(0)),
+            oags_dropped: Arc::new(AtomicU64::new(0)),
+        };
+        (handles, oips_rx, oags_rx)
     }
 }
 

@@ -23,10 +23,10 @@ Ballast does **not** rewrite GPU kernels. It wraps best-in-class upstream comput
 1. **Honest 3-Tier Assurance Model:**
    - `sovereign-local` — FIPS 140-3 TLS 1.3, `0o600` UDS/loopback worker isolation, zero prompt/error logging, HMAC-SHA-256 `cache_salt` isolation, streaming weight SHA-256 verification, and signed software manifests (`hardware_tee: "none"`).
    - `confidential-cpu` — Adds Linux `configfs-tsm` AMD SEV-SNP / Intel TDX CPU TEE quotes, RFC 9180 HPKE end-to-end payload encryption, and RAM-only attested weight unsealing.
-   - `confidential-gpu` — Adds dual CPU + GPU hardware attestation (`sev-snp-h100`, `tdx-h100`, `sev-snp-b200`, `tdx-b200`) with DMTF SPDM 1.2 + offline vendor PKI/CRL/`TeePolicy` verification, zero disk KV offload, and full HPKE payloads.
-2. **End-to-End HPKE Inside Content-Free OIPS Envelopes:** Clients encrypt prompts and responses directly to the attested enclave X25519 key while outer OIPS metadata remains content-free for deterministic placement.
+   - `confidential-gpu` — Adds dual CPU + GPU hardware attestation (`sev-snp-h100`, `tdx-h100`, `sev-snp-b200`, `tdx-b200`, 1–16 GPUs) with DMTF SPDM 1.2 + offline vendor PKI/CRL/Intel PCS `TCBInfo`/`QEIdentity` + `TeePolicy` verification, zero disk KV offload, and full HPKE payloads.
+2. **End-to-End HPKE Inside Content-Free OIPS Envelopes:** Clients encrypt prompts and responses directly to the attested enclave X25519 key while outer OIPS metadata remains content-free for deterministic placement (with optional non-blocking TLS 1.3 OIPS & OAGS receipt sinks).
 3. **Native OAGS Receipts & Budgets:** Enforces scoped inference grants fail-closed and emits signed Ed25519 content-free `InferenceReceiptV1` records for offline OAGS audit bundles.
-4. **Zero-Internet Air-Gap Ready:** Deterministic offline startup with streaming SHA-256 weight verification and CycloneDX SBOM / Cosign supply-chain artifacts.
+4. **Zero-Internet Air-Gap Ready:** Deterministic offline startup with streaming SHA-256 weight verification, RAM-only sealed weights (local DEK or optional SPKI-pinned HPKE KMS key release), and CycloneDX SBOM / Cosign supply-chain artifacts.
 
 ## Workspace Layout
 

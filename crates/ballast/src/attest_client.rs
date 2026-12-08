@@ -5,10 +5,11 @@
 use ballast_attest::verify::parse_hardware_tee;
 use ballast_attest::{
     check_bundle_freshness, verify_quote_report_data, AttestError, OfflinePkiConfig,
-    OfflinePkiQuoteVerifier, PemInputs, TeePolicy,
+    OfflinePkiQuoteVerifier, PcsInputs, PemInputs, TeePolicy,
 };
 use ballast_core::schema::{
-    build_report_data_v2_transcript, parse_json_no_duplicate_keys, AttestationBundleV1, SchemaError,
+    build_report_data_v2_transcript, parse_json_no_duplicate_keys, AttestationBundleV1,
+    SchemaError, WeightVerificationMode,
 };
 use ballast_core::{is_valid_nonce_hex, is_valid_sha256_hex, AssuranceTier};
 use ballast_crypto::receipt::{parse_verifying_key_base64, sha512_chunks, verify_attestation};
@@ -33,8 +34,8 @@ use tokio_rustls::TlsConnector;
 
 /// Maximum CLI input file size read into memory (1 MiB).
 pub(crate) const MAX_CLI_FILE_BYTES: u64 = 1024 * 1024;
-/// Maximum attestation response payload accepted by the client (1 MiB).
-const MAX_ATTESTATION_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Maximum attestation response payload accepted by the client (2 MiB, up to 16-GPU bundles).
+const MAX_ATTESTATION_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Network I/O timeout for the attestation request.
 const ATTEST_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default attestation endpoint path.
@@ -93,6 +94,8 @@ pub enum AttestClientError {
     InvalidTeeQuote,
     #[error("attestation bundle missing required gpu_attestation")]
     MissingGpuAttestation,
+    #[error("attestation bundle uses bootstrap-only weight_verification kms-bootstrap-pinned")]
+    BootstrapBundleRejected,
     #[error("assurance tier {actual:?} is below required minimum {required:?}")]
     TierBelowMinimum {
         actual: AssuranceTier,
@@ -286,8 +289,12 @@ pub(crate) struct PkiCliInputs<'a> {
     pub intel_root_pem: Option<&'a Path>,
     pub gpu_root_pem: Option<&'a Path>,
     pub crl_pem: Option<&'a Path>,
+    pub intel_tcb_info_json: Option<&'a Path>,
+    pub intel_qe_identity_json: Option<&'a Path>,
+    pub intel_tcb_signing_chain_pem: Option<&'a Path>,
     pub policy_file: Option<&'a Path>,
     pub accept_unevaluated_revocation: bool,
+    pub accept_unevaluated_tcb: bool,
 }
 
 fn read_optional_pem(path: Option<&Path>) -> Result<Option<Vec<u8>>, AttestClientError> {
@@ -310,13 +317,35 @@ pub(crate) fn load_offline_pki_config(
         )
         .into());
     }
+    let pcs_count = [
+        inputs.intel_tcb_info_json.is_some(),
+        inputs.intel_qe_identity_json.is_some(),
+        inputs.intel_tcb_signing_chain_pem.is_some(),
+    ]
+    .iter()
+    .filter(|set| **set)
+    .count();
+    if pcs_count > 0 && inputs.accept_unevaluated_tcb {
+        return Err(AttestError::InvalidConfig(
+            "--accept-unevaluated-tcb conflicts with the Intel PCS collateral files".to_string(),
+        )
+        .into());
+    }
+    if pcs_count == 1 || pcs_count == 2 {
+        return Err(AttestError::InvalidConfig(
+            "Intel PCS collateral is partial: provide all three of --intel-tcb-info-json, --intel-qe-identity-json, and --intel-tcb-signing-chain-pem".to_string(),
+        )
+        .into());
+    }
     let any_pki = inputs.amd_ark_pem.is_some()
         || inputs.cpu_cert_chain_pem.is_some()
         || inputs.intel_root_pem.is_some()
         || inputs.gpu_root_pem.is_some()
         || inputs.crl_pem.is_some()
+        || pcs_count > 0
         || inputs.policy_file.is_some()
-        || inputs.accept_unevaluated_revocation;
+        || inputs.accept_unevaluated_revocation
+        || inputs.accept_unevaluated_tcb;
     if !any_pki {
         return Ok(None);
     }
@@ -333,8 +362,11 @@ pub(crate) fn load_offline_pki_config(
     let intel_root = read_optional_pem(inputs.intel_root_pem)?;
     let gpu_root = read_optional_pem(inputs.gpu_root_pem)?;
     let crl = read_optional_pem(inputs.crl_pem)?;
+    let tcb_info = read_optional_pem(inputs.intel_tcb_info_json)?;
+    let qe_identity = read_optional_pem(inputs.intel_qe_identity_json)?;
+    let tcb_signing_chain = read_optional_pem(inputs.intel_tcb_signing_chain_pem)?;
 
-    let pki = OfflinePkiConfig::from_pem(
+    let pki = OfflinePkiConfig::from_pem_with_pcs(
         PemInputs {
             amd_ark_pem: amd_ark.as_deref(),
             amd_cpu_chain_pem: cpu_chain.as_deref(),
@@ -342,6 +374,12 @@ pub(crate) fn load_offline_pki_config(
             gpu_root_pem: gpu_root.as_deref(),
             crl_pem: crl.as_deref(),
             accept_unevaluated_revocation: inputs.accept_unevaluated_revocation,
+        },
+        PcsInputs {
+            tcb_info_json: tcb_info.as_deref(),
+            qe_identity_json: qe_identity.as_deref(),
+            tcb_signing_chain_pem: tcb_signing_chain.as_deref(),
+            accept_unevaluated_tcb: inputs.accept_unevaluated_tcb,
         },
         policy,
     )?;
@@ -560,6 +598,9 @@ fn verify_bundle_checks_with_options(
 
     let verifying_key_bytes = parse_verifying_key_base64(&bundle.receipt_verifying_key_base64)?;
     verify_attestation(&verifying_key_bytes, bundle)?;
+    if bundle.weight_verification == WeightVerificationMode::KmsBootstrapPinned {
+        return Err(AttestClientError::BootstrapBundleRejected);
+    }
 
     if let Some(min_tier) = options.min_tier {
         if bundle.assurance_tier < min_tier {
@@ -665,13 +706,26 @@ fn verify_bundle_with_pki(
                 .ok_or(AttestClientError::MissingGpuAttestation)?;
             let verifier = OfflinePkiQuoteVerifier::for_confidential_gpu(pki_cfg, family)?;
             check_bundle_freshness(bundle.issued_at_unix, now_unix, verifier.policy())?;
-            verifier.verify_confidential_gpu(
-                &bundle.hardware_tee,
-                &v2_transcript,
-                &quote_bytes,
-                gpu_evidence,
-                now_unix,
-            )?;
+            if let Some(extra) = bundle.additional_gpu_attestations.as_deref() {
+                let mut all_gpus = Vec::with_capacity(1usize.saturating_add(extra.len()));
+                all_gpus.push(gpu_evidence.clone());
+                all_gpus.extend(extra.iter().cloned());
+                verifier.verify_confidential_gpus(
+                    &bundle.hardware_tee,
+                    &v2_transcript,
+                    &quote_bytes,
+                    &all_gpus,
+                    now_unix,
+                )?;
+            } else {
+                verifier.verify_confidential_gpu(
+                    &bundle.hardware_tee,
+                    &v2_transcript,
+                    &quote_bytes,
+                    gpu_evidence,
+                    now_unix,
+                )?;
+            }
         }
         AssuranceTier::SovereignLocal => {
             return Err(AttestError::UnsupportedTeeProvider.into());
@@ -1451,7 +1505,7 @@ mod tests {
         .concat();
         let policy: TeePolicy =
             parse_json_no_duplicate_keys(&read_fixture("tee-policy-golden.json")?)?;
-        Ok(OfflinePkiConfig::from_pem(
+        Ok(OfflinePkiConfig::from_pem_with_pcs(
             PemInputs {
                 amd_ark_pem: Some(&amd_ark),
                 amd_cpu_chain_pem: Some(&amd_chain),
@@ -1459,6 +1513,10 @@ mod tests {
                 gpu_root_pem: Some(&gpu_root),
                 crl_pem: if unevaluated { None } else { Some(&crls) },
                 accept_unevaluated_revocation: unevaluated,
+            },
+            PcsInputs {
+                accept_unevaluated_tcb: true,
+                ..PcsInputs::default()
             },
             policy,
         )?)
@@ -1873,6 +1931,531 @@ mod tests {
             ..PkiCliInputs::default()
         });
         assert!(matches!(dup_err, Err(AttestClientError::Schema(_))));
+
+        // Partial and conflicting PCS inputs fail closed.
+        let tcb_info_path = tmp.path().join("tcb-info.json");
+        std::fs::write(&tcb_info_path, read_fixture("tcb-info-golden.json")?)?;
+        let qe_id_path = tmp.path().join("qe-identity.json");
+        std::fs::write(&qe_id_path, read_fixture("qe-identity-golden.json")?)?;
+        let tcb_signing_path = tmp.path().join("tcb-signing.pem");
+        std::fs::write(
+            &tcb_signing_path,
+            read_fixture("intel-tcb-signing-cert.pem")?,
+        )?;
+        let intel_pcs_root_path = tmp.path().join("intel-pcs-root.pem");
+        std::fs::write(
+            &intel_pcs_root_path,
+            read_fixture("intel-pcs-root-cert.pem")?,
+        )?;
+
+        assert!(load_offline_pki_config(&PkiCliInputs {
+            intel_root_pem: Some(&intel_pcs_root_path),
+            intel_tcb_info_json: Some(&tcb_info_path),
+            policy_file: Some(&policy_path),
+            accept_unevaluated_revocation: true,
+            ..PkiCliInputs::default()
+        })
+        .is_err());
+
+        assert!(load_offline_pki_config(&PkiCliInputs {
+            intel_root_pem: Some(&intel_pcs_root_path),
+            intel_tcb_info_json: Some(&tcb_info_path),
+            intel_qe_identity_json: Some(&qe_id_path),
+            intel_tcb_signing_chain_pem: Some(&tcb_signing_path),
+            policy_file: Some(&policy_path),
+            accept_unevaluated_revocation: true,
+            accept_unevaluated_tcb: true,
+            ..PkiCliInputs::default()
+        })
+        .is_err());
+
+        let loaded_pcs = load_offline_pki_config(&PkiCliInputs {
+            intel_root_pem: Some(&intel_pcs_root_path),
+            intel_tcb_info_json: Some(&tcb_info_path),
+            intel_qe_identity_json: Some(&qe_id_path),
+            intel_tcb_signing_chain_pem: Some(&tcb_signing_path),
+            policy_file: Some(&policy_path),
+            accept_unevaluated_revocation: true,
+            accept_unevaluated_tcb: false,
+            ..PkiCliInputs::default()
+        })?
+        .ok_or("expected PCS config")?;
+        assert!(loaded_pcs.tcb_evaluated());
+
+        Ok(())
+    }
+
+    #[test]
+    fn verify_bundle_checks_rejects_kms_bootstrap_pinned() -> Result<(), Box<dyn Error>> {
+        let signer = Ed25519Keypair::generate()?;
+        let hpke_kp = ballast_crypto::hpke::RecipientKeypair::generate()?;
+        let nonce = "0123456789abcdef".repeat(2);
+        let spki = "a".repeat(64);
+        let mut payload = signed_test_bundle(
+            &signer,
+            AssuranceTier::ConfidentialCpu,
+            "tdx",
+            &nonce,
+            &spki,
+            Some(hpke_kp.public_key()),
+            Some(&vec![0u8; 1024]),
+        )?
+        .payload();
+        payload.weight_verification = WeightVerificationMode::KmsBootstrapPinned;
+        let sig = ballast_crypto::receipt::sign_attestation(&signer, &payload)?;
+        let bootstrap_bundle = payload.into_signed(sig);
+
+        let err = verify_bundle_checks(&bootstrap_bundle, &nonce, &spki, None, true);
+        assert!(matches!(
+            err,
+            Err(AttestClientError::BootstrapBundleRejected)
+        ));
+        Ok(())
+    }
+
+    fn build_pcs_tdx_quote(report_data: &[u8; 64]) -> Result<Vec<u8>, Box<dyn Error>> {
+        let pck_der = read_fixture("intel-pcs-pck-key.der")?;
+        let pck_chain = [
+            read_fixture("intel-pcs-pck-cert.pem")?,
+            read_fixture("intel-pcs-platform-cert.pem")?,
+            read_fixture("intel-pcs-root-cert.pem")?,
+        ]
+        .concat();
+        let att_xy = p256_public_xy_from_pkcs8(pck_der.clone())?;
+        let mut head = vec![0u8; 632];
+        put_slice(&mut head, 0, &4u16.to_le_bytes())?;
+        put_slice(&mut head, 2, &2u16.to_le_bytes())?;
+        put_slice(&mut head, 4, &0x81u32.to_le_bytes())?;
+        put_slice(
+            &mut head,
+            12,
+            &[
+                0x93, 0x9a, 0x72, 0x33, 0xf7, 0x9c, 0x4c, 0xa9, 0x94, 0x0a, 0x0d, 0xb3, 0x95, 0x7f,
+                0x06, 0x07,
+            ],
+        )?;
+        put_slice(
+            &mut head,
+            48,
+            &[4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        )?;
+        put_slice(&mut head, 64, &[0x22u8; 48])?;
+        put_slice(&mut head, 112, &[0x23u8; 48])?;
+        put_slice(&mut head, 184, &[0x21u8; 48])?;
+        put_slice(&mut head, 568, report_data)?;
+        let att_sig = sign_ecdsa_fixed(
+            pck_der.clone(),
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            32,
+            &head,
+        )?;
+        let auth = [0x60u8, 0x61, 0x62, 0x63];
+        let mut binding = att_xy.to_vec();
+        binding.extend_from_slice(&auth);
+        let binding_sha = sha256_bytes(&binding)?;
+        let mut qe = vec![0u8; 384];
+        put_slice(&mut qe, 48, &[0x04])?;
+        put_slice(&mut qe, 128, &[0x33u8; 32])?;
+        put_slice(&mut qe, 256, &2u16.to_le_bytes())?;
+        put_slice(&mut qe, 258, &3u16.to_le_bytes())?;
+        put_slice(&mut qe, 320, &binding_sha)?;
+        let qe_sig = sign_ecdsa_fixed(
+            pck_der,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            32,
+            &qe,
+        )?;
+        let mut qe_cert = qe;
+        qe_cert.extend_from_slice(&qe_sig);
+        qe_cert.extend_from_slice(&u16::try_from(auth.len())?.to_le_bytes());
+        qe_cert.extend_from_slice(&auth);
+        qe_cert.extend_from_slice(&5u16.to_le_bytes());
+        qe_cert.extend_from_slice(&u32::try_from(pck_chain.len())?.to_le_bytes());
+        qe_cert.extend_from_slice(&pck_chain);
+        let mut sig_data = att_sig;
+        sig_data.extend_from_slice(&att_xy);
+        sig_data.extend_from_slice(&6u16.to_le_bytes());
+        sig_data.extend_from_slice(&u32::try_from(qe_cert.len())?.to_le_bytes());
+        sig_data.extend_from_slice(&qe_cert);
+        let mut pcs_tdx_quote = head;
+        pcs_tdx_quote.extend_from_slice(&u32::try_from(sig_data.len())?.to_le_bytes());
+        pcs_tdx_quote.extend_from_slice(&sig_data);
+        Ok(pcs_tdx_quote)
+    }
+
+    #[test]
+    fn verify_bundle_checks_verifies_pcs_tdx_bundle() -> Result<(), Box<dyn Error>> {
+        use ballast_crypto::receipt::sign_attestation;
+
+        let signer = Ed25519Keypair::generate()?;
+        let hpke_kp = ballast_crypto::hpke::RecipientKeypair::generate()?;
+        let nonce = "0123456789abcdef".repeat(2);
+        let decoded_nonce = hex::decode(&nonce)?;
+        let spki = "a".repeat(64);
+        let manifest_sha = "b".repeat(64);
+        let now = 1_780_000_000u64;
+
+        let hpke_pub = hpke_kp.public_key().public_key_bytes();
+        let v2_transcript = build_report_data_v2_transcript(
+            &decoded_nonce,
+            &spki,
+            &manifest_sha,
+            &signer.verifying_key_bytes(),
+            Some(&hpke_pub),
+        )?;
+        let report_data_v2 = sha512_chunks(&[&v2_transcript]);
+        let pcs_tdx_quote = build_pcs_tdx_quote(&report_data_v2)?;
+
+        let mut pcs_payload = signed_test_bundle(
+            &signer,
+            AssuranceTier::ConfidentialCpu,
+            "tdx",
+            &nonce,
+            &spki,
+            Some(hpke_kp.public_key()),
+            Some(&pcs_tdx_quote),
+        )?
+        .payload();
+        pcs_payload.issued_at_unix = now;
+        let pcs_sig = sign_attestation(&signer, &pcs_payload)?;
+        let pcs_bundle = pcs_payload.into_signed(pcs_sig);
+
+        let policy: TeePolicy =
+            parse_json_no_duplicate_keys(&read_fixture("tee-policy-golden.json")?)?;
+        let pcs_crl = [
+            read_fixture("intel-pcs-root.crl.pem")?,
+            read_fixture("intel-pcs-platform.crl.pem")?,
+        ]
+        .concat();
+        let pcs_pki = OfflinePkiConfig::from_pem_with_pcs(
+            PemInputs {
+                intel_root_pem: Some(&read_fixture("intel-pcs-root-cert.pem")?),
+                crl_pem: Some(&pcs_crl),
+                ..PemInputs::default()
+            },
+            PcsInputs {
+                tcb_info_json: Some(&read_fixture("tcb-info-golden.json")?),
+                qe_identity_json: Some(&read_fixture("qe-identity-golden.json")?),
+                tcb_signing_chain_pem: Some(&read_fixture("intel-tcb-signing-cert.pem")?),
+                accept_unevaluated_tcb: false,
+            },
+            policy,
+        )?;
+        let pcs_opts = AttestVerifyOptions {
+            require_hpke: true,
+            require_pki: true,
+            min_tier: Some(AssuranceTier::ConfidentialCpu),
+            pki_config: Some(pcs_pki),
+        };
+        verify_bundle_checks_with_options(&pcs_bundle, &nonce, &spki, None, &pcs_opts, now)?;
+        Ok(())
+    }
+
+    struct BuiltMultiGpu {
+        evidence: ballast_core::schema::GpuAttestationEvidenceV1,
+        spdm_l1_l2: Vec<u8>,
+        leaf_der: Vec<u8>,
+    }
+
+    struct MultiGpuTestPki {
+        _dir: tempfile::TempDir,
+        root_pem: Vec<u8>,
+        leaf_a_pem: Vec<u8>,
+        leaf_a_key_der: Vec<u8>,
+        leaf_b_pem: Vec<u8>,
+        leaf_b_key_der: Vec<u8>,
+    }
+
+    fn run_openssl(args: &[&str]) -> Result<(), Box<dyn Error>> {
+        let out = std::process::Command::new("openssl").args(args).output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "openssl {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn generate_multi_gpu_test_pki() -> Result<MultiGpuTestPki, Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let leaf_ext = p("leaf.ext");
+        std::fs::write(
+            &leaf_ext,
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n1.3.6.1.4.1.5703.1.1=ASN1:NULL\n",
+        )?;
+
+        run_openssl(&[
+            "ecparam",
+            "-name",
+            "secp384r1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &p("root.key"),
+        ])?;
+        run_openssl(&[
+            "req",
+            "-new",
+            "-x509",
+            "-sha384",
+            "-key",
+            &p("root.key"),
+            "-subj",
+            "/CN=Test NVIDIA Multi Root",
+            "-days",
+            "365",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-out",
+            &p("root.pem"),
+        ])?;
+
+        for (tag, serial) in [("a", "101"), ("b", "102")] {
+            let key_pem = p(&format!("{tag}.key"));
+            let key_der = p(&format!("{tag}.der"));
+            let csr = p(&format!("{tag}.csr"));
+            let cert = p(&format!("{tag}.pem"));
+            let subj = format!("/CN=Test NVIDIA Multi Leaf {tag}");
+            run_openssl(&[
+                "ecparam",
+                "-name",
+                "secp384r1",
+                "-genkey",
+                "-noout",
+                "-out",
+                &key_pem,
+            ])?;
+            run_openssl(&[
+                "pkcs8", "-topk8", "-nocrypt", "-in", &key_pem, "-outform", "DER", "-out", &key_der,
+            ])?;
+            run_openssl(&[
+                "req", "-new", "-key", &key_pem, "-subj", &subj, "-out", &csr,
+            ])?;
+            run_openssl(&[
+                "x509",
+                "-req",
+                "-sha384",
+                "-in",
+                &csr,
+                "-CA",
+                &p("root.pem"),
+                "-CAkey",
+                &p("root.key"),
+                "-set_serial",
+                serial,
+                "-days",
+                "365",
+                "-extfile",
+                &leaf_ext,
+                "-out",
+                &cert,
+            ])?;
+        }
+
+        Ok(MultiGpuTestPki {
+            root_pem: std::fs::read(p("root.pem"))?,
+            leaf_a_pem: std::fs::read(p("a.pem"))?,
+            leaf_a_key_der: std::fs::read(p("a.der"))?,
+            leaf_b_pem: std::fs::read(p("b.pem"))?,
+            leaf_b_key_der: std::fs::read(p("b.der"))?,
+            _dir: dir,
+        })
+    }
+
+    fn build_multi_gpu_entry(
+        gpu_nonce: &[u8; 32],
+        leaf_pem_bytes: &[u8],
+        leaf_key_der: Vec<u8>,
+    ) -> Result<BuiltMultiGpu, Box<dyn Error>> {
+        use ballast_core::schema::{
+            GpuArchitecture, GpuAttestationEvidenceV1, GPU_ATTESTATION_SCHEMA_VERSION,
+        };
+
+        let mut request = vec![0x12u8, 0xE0, 0x01, 0xFF];
+        request.extend_from_slice(gpu_nonce);
+        request.push(0x00);
+        let mut record = vec![0x01u8, 0x01];
+        record.extend_from_slice(&51u16.to_le_bytes());
+        record.push(0x00);
+        record.extend_from_slice(&48u16.to_le_bytes());
+        record.extend(0xA0u8..0xD0);
+        let driver = b"535.86.10";
+        let vbios = b"96.00.5E.00.01";
+        let mut opaque = vec![0x01u8, 1, 0, 1, 0x02, 1, 0, 0x01];
+        opaque.push(0x03);
+        opaque.extend_from_slice(&u16::try_from(driver.len())?.to_le_bytes());
+        opaque.extend_from_slice(driver);
+        opaque.push(0x04);
+        opaque.extend_from_slice(&u16::try_from(vbios.len())?.to_le_bytes());
+        opaque.extend_from_slice(vbios);
+        let mut body = vec![0x12u8, 0x60, 0x00, 0x00, 0x01];
+        let rec_len = u32::try_from(record.len())?.to_le_bytes();
+        body.extend_from_slice(rec_len.get(..3).ok_or("rec len")?);
+        body.extend_from_slice(&record);
+        body.extend((0..32u8).map(|i| 0x40u8.wrapping_add(i)));
+        body.extend_from_slice(&u16::try_from(opaque.len())?.to_le_bytes());
+        body.extend_from_slice(&opaque);
+        let m_sign = ballast_attest::spdm::build_m_sign(&request, &body);
+        let sig = sign_ecdsa_fixed(
+            leaf_key_der,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            48,
+            &m_sign,
+        )?;
+        let mut response = body;
+        response.extend_from_slice(&sig);
+        let leaf_der = parse_first_pem_cert_der(leaf_pem_bytes)?;
+        let mut spdm_l1_l2 = Vec::with_capacity(request.len().saturating_add(response.len()));
+        spdm_l1_l2.extend_from_slice(&request);
+        spdm_l1_l2.extend_from_slice(&response);
+        let evidence = GpuAttestationEvidenceV1 {
+            schema_version: GPU_ATTESTATION_SCHEMA_VERSION.to_owned(),
+            device_count: 2,
+            gpu_architecture: GpuArchitecture::HopperH100,
+            spdm_request_base64: STANDARD.encode(request),
+            spdm_response_base64: STANDARD.encode(response),
+            cert_chain_pem: String::from_utf8(leaf_pem_bytes.to_vec())?,
+        };
+        Ok(BuiltMultiGpu {
+            evidence,
+            spdm_l1_l2,
+            leaf_der,
+        })
+    }
+
+    fn multi_gpu_verify_opts(
+        gpu_root_pem: &[u8],
+        expected_gpu_count: u8,
+    ) -> Result<AttestVerifyOptions, Box<dyn Error>> {
+        let mut policy: TeePolicy =
+            parse_json_no_duplicate_keys(&read_fixture("tee-policy-golden.json")?)?;
+        if let Some(gpu_pol) = policy.gpu.as_mut() {
+            gpu_pol.expected_gpu_count = expected_gpu_count;
+        }
+        let amd_chain = [
+            read_fixture("amd-vcek-cert.pem")?,
+            read_fixture("amd-ask-cert.pem")?,
+        ]
+        .concat();
+        let pki = OfflinePkiConfig::from_pem(
+            PemInputs {
+                amd_ark_pem: Some(&read_fixture("amd-ark-cert.pem")?),
+                amd_cpu_chain_pem: Some(&amd_chain),
+                gpu_root_pem: Some(gpu_root_pem),
+                accept_unevaluated_revocation: true,
+                ..PemInputs::default()
+            },
+            policy,
+        )?;
+        Ok(AttestVerifyOptions {
+            require_hpke: true,
+            require_pki: true,
+            min_tier: Some(AssuranceTier::ConfidentialGpu),
+            pki_config: Some(pki),
+        })
+    }
+
+    #[test]
+    fn verify_bundle_checks_verifies_multi_gpu_bundle() -> Result<(), Box<dyn Error>> {
+        use ballast_attest::verify::{derive_gpu_nonce, gpu_hardware_tee_label, CpuFamily};
+        use ballast_core::schema::{
+            build_gpu_binding_multi_input, build_report_data_v3_transcript,
+            AttestationBundlePayloadV1, GpuArchitecture, ATTESTATION_SCHEMA_VERSION,
+        };
+        use ballast_crypto::receipt::sign_attestation;
+
+        let pki_files = generate_multi_gpu_test_pki()?;
+        let signer = Ed25519Keypair::generate()?;
+        let hpke_kp = ballast_crypto::hpke::RecipientKeypair::generate()?;
+        let nonce = "0123456789abcdef".repeat(2);
+        let decoded_nonce = hex::decode(&nonce)?;
+        let spki = "a".repeat(64);
+        let manifest_sha = "b".repeat(64);
+        let now = wall_clock_unix()?;
+
+        let hpke_pub = hpke_kp.public_key().public_key_bytes();
+        let v2_transcript = build_report_data_v2_transcript(
+            &decoded_nonce,
+            &spki,
+            &manifest_sha,
+            &signer.verifying_key_bytes(),
+            Some(&hpke_pub),
+        )?;
+        let gpu_nonce = derive_gpu_nonce(&v2_transcript);
+        let gpu_a =
+            build_multi_gpu_entry(&gpu_nonce, &pki_files.leaf_a_pem, pki_files.leaf_a_key_der)?;
+        let gpu_b =
+            build_multi_gpu_entry(&gpu_nonce, &pki_files.leaf_b_pem, pki_files.leaf_b_key_der)?;
+        let mut sorted = vec![
+            (gpu_a.spdm_l1_l2.as_slice(), gpu_a.leaf_der.as_slice()),
+            (gpu_b.spdm_l1_l2.as_slice(), gpu_b.leaf_der.as_slice()),
+        ];
+        sorted.sort_by(|x, y| x.1.cmp(y.1));
+        let bind_multi = build_gpu_binding_multi_input(&sorted)?;
+        let bind_sha = sha256_bytes(&bind_multi)?;
+        let v3_transcript = build_report_data_v3_transcript(&v2_transcript, &bind_sha)?;
+        let report_data_v3 = sha512_chunks(&[&v3_transcript]);
+        let snp_quote = build_signed_snp_quote(&report_data_v3)?;
+
+        let multi_payload = AttestationBundlePayloadV1 {
+            schema_version: ATTESTATION_SCHEMA_VERSION.to_owned(),
+            assurance_tier: AssuranceTier::ConfidentialGpu,
+            hardware_tee: gpu_hardware_tee_label(CpuFamily::SevSnp, GpuArchitecture::HopperH100)
+                .to_owned(),
+            fips_mode: true,
+            weight_verification: WeightVerificationMode::PinnedLocalDir,
+            model_id: "meta-llama-3-8b".to_owned(),
+            image_digest: None,
+            model_manifest_sha256: manifest_sha,
+            tls_spki_sha256: spki.clone(),
+            hpke_public_key_base64: Some(hpke_kp.public_key().public_key_base64()),
+            receipt_verifying_key_base64: signer.verifying_key_base64(),
+            nonce: nonce.clone(),
+            issued_at_unix: now,
+            tee_quote_base64: Some(STANDARD.encode(snp_quote)),
+            gpu_attestation: Some(gpu_a.evidence),
+            additional_gpu_attestations: Some(vec![gpu_b.evidence]),
+        };
+        let multi_sig = sign_attestation(&signer, &multi_payload)?;
+        let multi_bundle = multi_payload.into_signed(multi_sig);
+
+        let multi_opts = multi_gpu_verify_opts(&pki_files.root_pem, 2)?;
+        verify_bundle_checks_with_options(&multi_bundle, &nonce, &spki, None, &multi_opts, now)?;
+
+        let wrong_count_opts = multi_gpu_verify_opts(&pki_files.root_pem, 1)?;
+        assert!(verify_bundle_checks_with_options(
+            &multi_bundle,
+            &nonce,
+            &spki,
+            None,
+            &wrong_count_opts,
+            now
+        )
+        .is_err());
+
+        // Cloned/duplicate GPU cert leaf across two entries must fail closed.
+        let mut cloned_payload = multi_bundle.payload();
+        cloned_payload.additional_gpu_attestations = cloned_payload
+            .gpu_attestation
+            .as_ref()
+            .map(|first| vec![first.clone()]);
+        let cloned_sig = sign_attestation(&signer, &cloned_payload)?;
+        let cloned_bundle = cloned_payload.into_signed(cloned_sig);
+        assert!(verify_bundle_checks_with_options(
+            &cloned_bundle,
+            &nonce,
+            &spki,
+            None,
+            &multi_opts,
+            now
+        )
+        .is_err());
 
         Ok(())
     }

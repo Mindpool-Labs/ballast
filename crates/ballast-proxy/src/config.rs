@@ -2,6 +2,8 @@
 
 //! Operator-supplied proxy configuration and its fail-closed bounds check.
 
+use crate::export::SinkConfig;
+use crate::kms::KmsConfig;
 use crate::ProxyError;
 use ballast_attest::{AttestError, OfflinePkiConfig};
 use ballast_core::endpoint::BackendEndpoint;
@@ -58,6 +60,14 @@ pub enum WeightSource {
         ram_dir: PathBuf,
         dek_path: PathBuf,
         expected_sha256: String,
+    },
+    /// An AES-256-GCM sealed archive unsealed into swap-free `ramfs` using a DEK
+    /// retrieved from an attested TLS 1.3 KMS endpoint.
+    KmsSealedRamArchive {
+        archive_path: PathBuf,
+        ram_dir: PathBuf,
+        expected_sha256: String,
+        kms: KmsConfig,
     },
 }
 
@@ -117,6 +127,10 @@ pub struct ProxyConfig {
     pub gpu_attest_socket: Option<PathBuf>,
     /// Offline vendor PKI anchors, CRLs, and `TeePolicy` (`confidential-gpu`).
     pub gpu_pki_config: Option<OfflinePkiConfig>,
+    /// Optional content-free OIPS locality signal export sink.
+    pub oips_export: Option<SinkConfig>,
+    /// Optional signed OAGS inference receipt export sink (requires `receipt_log_dir`).
+    pub oags_receipt_export: Option<SinkConfig>,
 }
 
 impl ProxyConfig {
@@ -157,6 +171,8 @@ impl ProxyConfig {
             attestation_timeout: DEFAULT_ATTESTATION_TIMEOUT,
             gpu_attest_socket: None,
             gpu_pki_config: None,
+            oips_export: None,
+            oags_receipt_export: None,
         }
     }
 
@@ -190,16 +206,79 @@ impl ProxyConfig {
         if self.tls_cert_pem.is_empty() || self.tls_key_pem.is_empty() {
             return Err(ProxyError::Config("TLS certificate and key are required"));
         }
-        if let Some(WeightSource::SealedRamArchive {
-            expected_sha256, ..
-        }) = &self.weight_source
-        {
-            if !is_valid_sha256_hex(expected_sha256) {
+        self.validate_weight_source()?;
+        self.validate_exports()?;
+        self.validate_tier_posture()
+    }
+
+    fn validate_weight_source(&self) -> Result<(), ProxyError> {
+        match &self.weight_source {
+            Some(WeightSource::SealedRamArchive {
+                expected_sha256, ..
+            }) => {
+                if !is_valid_sha256_hex(expected_sha256) {
+                    return Err(ProxyError::Config(
+                        "sealed weight digest must be 64 lowercase hex",
+                    ));
+                }
+            }
+            Some(WeightSource::KmsSealedRamArchive {
+                expected_sha256,
+                kms,
+                ..
+            }) => {
+                if self.assurance_tier == AssuranceTier::SovereignLocal {
+                    return Err(ProxyError::Config(
+                        "KmsSealedRamArchive is not permitted on sovereign-local",
+                    ));
+                }
+                if !is_valid_sha256_hex(expected_sha256) {
+                    return Err(ProxyError::Config(
+                        "sealed weight digest must be 64 lowercase hex",
+                    ));
+                }
+                if !kms.require_fips {
+                    return Err(ProxyError::Config(
+                        "confidential tiers require FIPS TLS on KMS weight key release",
+                    ));
+                }
+                kms.validate()?;
+            }
+            Some(WeightSource::LocalDir { .. }) | None => {}
+        }
+        Ok(())
+    }
+
+    fn validate_exports(&self) -> Result<(), ProxyError> {
+        let is_confidential = matches!(
+            self.assurance_tier,
+            AssuranceTier::ConfidentialCpu | AssuranceTier::ConfidentialGpu
+        );
+        if let Some(oips) = &self.oips_export {
+            if is_confidential && !oips.require_fips {
                 return Err(ProxyError::Config(
-                    "sealed weight digest must be 64 lowercase hex",
+                    "confidential tiers require FIPS TLS on OIPS export",
                 ));
             }
+            oips.validate()?;
         }
+        if let Some(oags) = &self.oags_receipt_export {
+            if self.receipt_log_dir.is_none() {
+                return Err(ProxyError::Config(
+                    "oags_receipt_export requires receipt_log_dir",
+                ));
+            }
+            if is_confidential && !oags.require_fips {
+                return Err(ProxyError::Config(
+                    "confidential tiers require FIPS TLS on OAGS receipt export",
+                ));
+            }
+            oags.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_tier_posture(&self) -> Result<(), ProxyError> {
         if matches!(
             self.assurance_tier,
             AssuranceTier::ConfidentialCpu | AssuranceTier::ConfidentialGpu
@@ -370,5 +449,94 @@ mod tests {
             expected_sha256: "a".repeat(64),
         });
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn kms_sealed_archive_rejects_sovereign_local_and_invalid_inputs() {
+        let ca_pem = include_bytes!("../../ballast-crypto/tests/fixtures/test-ca-cert.pem");
+        let valid_pin =
+            "8b3d82147e3072feb733bcf14273f6534b70d1a52e6ea17d8e27f7b7df52f52d".to_string();
+
+        let mut local = config(AssuranceTier::SovereignLocal, loopback());
+        local.weight_source = Some(WeightSource::KmsSealedRamArchive {
+            archive_path: PathBuf::from("/w.bin"),
+            ram_dir: PathBuf::from("/ram"),
+            expected_sha256: "a".repeat(64),
+            kms: KmsConfig::new(
+                "https://localhost:8443".to_string(),
+                ca_pem.to_vec(),
+                valid_pin.clone(),
+                true,
+            ),
+        });
+        assert!(local.validate().is_err());
+
+        let mut bad_hex = config(AssuranceTier::ConfidentialCpu, uds());
+        bad_hex.hpke_mode = HpkeMode::Required;
+        bad_hex.weight_source = Some(WeightSource::KmsSealedRamArchive {
+            archive_path: PathBuf::from("/w.bin"),
+            ram_dir: PathBuf::from("/ram"),
+            expected_sha256: "BAD".to_string(),
+            kms: KmsConfig::new(
+                "https://localhost:8443".to_string(),
+                ca_pem.to_vec(),
+                valid_pin.clone(),
+                true,
+            ),
+        });
+        assert!(bad_hex.validate().is_err());
+
+        let mut no_fips = config(AssuranceTier::ConfidentialCpu, uds());
+        no_fips.hpke_mode = HpkeMode::Required;
+        no_fips.weight_source = Some(WeightSource::KmsSealedRamArchive {
+            archive_path: PathBuf::from("/w.bin"),
+            ram_dir: PathBuf::from("/ram"),
+            expected_sha256: "a".repeat(64),
+            kms: KmsConfig::new(
+                "https://localhost:8443".to_string(),
+                ca_pem.to_vec(),
+                valid_pin,
+                false,
+            ),
+        });
+        assert!(no_fips.validate().is_err());
+    }
+
+    #[test]
+    fn export_sinks_require_receipt_log_dir_and_confidential_fips() {
+        let ca_pem = include_bytes!("../../ballast-crypto/tests/fixtures/test-ca-cert.pem");
+
+        let mut oags_no_log = config(AssuranceTier::SovereignLocal, loopback());
+        oags_no_log.oags_receipt_export = Some(SinkConfig::new(
+            "https://localhost:8443/v1/oags".to_string(),
+            ca_pem.to_vec(),
+            None,
+            false,
+        ));
+        assert!(oags_no_log.validate().is_err());
+
+        oags_no_log.receipt_log_dir = Some(PathBuf::from("/tmp/receipts"));
+        assert!(oags_no_log.validate().is_ok());
+
+        let mut conf_oips_no_fips = config(AssuranceTier::ConfidentialCpu, uds());
+        conf_oips_no_fips.hpke_mode = HpkeMode::Required;
+        conf_oips_no_fips.oips_export = Some(SinkConfig::new(
+            "https://localhost:8443/v1/oips".to_string(),
+            ca_pem.to_vec(),
+            None,
+            false,
+        ));
+        assert!(conf_oips_no_fips.validate().is_err());
+
+        let mut conf_oags_no_fips = config(AssuranceTier::ConfidentialCpu, uds());
+        conf_oags_no_fips.hpke_mode = HpkeMode::Required;
+        conf_oags_no_fips.receipt_log_dir = Some(PathBuf::from("/tmp/receipts"));
+        conf_oags_no_fips.oags_receipt_export = Some(SinkConfig::new(
+            "https://localhost:8443/v1/oags".to_string(),
+            ca_pem.to_vec(),
+            None,
+            false,
+        ));
+        assert!(conf_oags_no_fips.validate().is_err());
     }
 }

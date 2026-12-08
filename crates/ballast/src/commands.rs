@@ -6,7 +6,9 @@ use crate::attest_client::{
     fetch_and_verify_attestation_with_options, load_offline_pki_config, read_file_capped,
     AttestClientError, AttestVerifyOptions, PkiCliInputs, MAX_CLI_FILE_BYTES,
 };
-use ballast_attest::{AttestError, OfflinePkiConfig, RevocationPolicy, DEFAULT_MAX_CONCURRENCY};
+use ballast_attest::{
+    AttestError, OfflinePkiConfig, RevocationPolicy, TcbCollateralPolicy, DEFAULT_MAX_CONCURRENCY,
+};
 use ballast_core::endpoint::{BackendEndpoint, EndpointError};
 use ballast_core::schema::{
     parse_json_no_duplicate_keys, InferenceReceiptV1, ReceiptOutcome, SchemaError,
@@ -18,7 +20,8 @@ use ballast_crypto::receipt::{parse_verifying_key_base64, verify_receipt, Ed2551
 use ballast_crypto::weights::verify_weights_path;
 use ballast_crypto::CryptoError;
 use ballast_proxy::{
-    serve_tls, verify_upstream_model, HpkeMode, ProxyConfig, ProxyError, ProxyState, WeightSource,
+    serve_tls, verify_upstream_model, HpkeMode, KmsConfig, ProxyConfig, ProxyError, ProxyState,
+    SinkConfig, WeightSource,
 };
 use clap::{Args, ValueEnum};
 use serde::Serialize;
@@ -118,6 +121,7 @@ pub struct VerifyReceiptArgs {
 
 /// Arguments for `ballast attest`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AttestArgs {
     /// HTTPS URL of the Ballast attestation endpoint.
     #[arg(long)]
@@ -149,6 +153,15 @@ pub struct AttestArgs {
     /// Path to PEM-encoded X.509 CRL(s) covering the verified chain(s).
     #[arg(long)]
     pub crl_pem: Option<PathBuf>,
+    /// Path to signed Intel PCS `TCBInfo` v3 JSON (`tdx` / `confidential-gpu` on TDX).
+    #[arg(long)]
+    pub intel_tcb_info_json: Option<PathBuf>,
+    /// Path to signed Intel PCS `enclaveIdentity` v2 JSON for `TD_QE`.
+    #[arg(long)]
+    pub intel_qe_identity_json: Option<PathBuf>,
+    /// Path to PEM-encoded Intel TCB Signing certificate.
+    #[arg(long)]
+    pub intel_tcb_signing_chain_pem: Option<PathBuf>,
     /// Path to fail-closed JSON `TeePolicy` file.
     #[arg(long)]
     pub policy_file: Option<PathBuf>,
@@ -158,6 +171,9 @@ pub struct AttestArgs {
     /// Explicitly accept verification without CRL evaluation (prints `revocation: unevaluated`).
     #[arg(long, default_value_t = false)]
     pub accept_unevaluated_revocation: bool,
+    /// Explicitly accept TDX verification without Intel PCS TCB evaluation (prints `tcb: unevaluated`).
+    #[arg(long, default_value_t = false)]
+    pub accept_unevaluated_tcb: bool,
     /// Minimum accepted assurance tier.
     #[arg(long, value_enum)]
     pub min_tier: Option<CliAssuranceTier>,
@@ -223,6 +239,15 @@ pub struct ServeArgs {
     /// Path to a `0o600` 32-byte DEK file used to unseal `--sealed-weights-archive`.
     #[arg(long)]
     pub weight_dek_file: Option<PathBuf>,
+    /// Base `https://` URL for two-step attested KMS weight key release (confidential tiers only).
+    #[arg(long)]
+    pub weight_kms_url: Option<String>,
+    /// Path to PEM-encoded CA certificate(s) for `--weight-kms-url`.
+    #[arg(long)]
+    pub weight_kms_ca_cert: Option<PathBuf>,
+    /// Mandatory 64-character lowercase hex SPKI SHA-256 pin for `--weight-kms-url`.
+    #[arg(long)]
+    pub weight_kms_pin_spki: Option<String>,
     /// Trusted OAGS grant issuer identifier.
     #[arg(long)]
     pub oags_issuer_id: String,
@@ -235,6 +260,24 @@ pub struct ServeArgs {
     /// Optional directory for durable fsynced JSONL receipt logs.
     #[arg(long)]
     pub receipt_log_dir: Option<PathBuf>,
+    /// Optional `https://` URL for content-free OIPS locality signal export.
+    #[arg(long)]
+    pub oips_export_url: Option<String>,
+    /// Path to PEM-encoded CA certificate(s) for `--oips-export-url`.
+    #[arg(long)]
+    pub oips_ca_cert: Option<PathBuf>,
+    /// Optional 64-character lowercase hex SPKI SHA-256 pin for `--oips-export-url`.
+    #[arg(long)]
+    pub oips_pin_spki: Option<String>,
+    /// Optional `https://` URL for signed OAGS inference receipt export (requires `--receipt-log-dir`).
+    #[arg(long)]
+    pub oags_receipt_export_url: Option<String>,
+    /// Path to PEM-encoded CA certificate(s) for `--oags-receipt-export-url`.
+    #[arg(long)]
+    pub oags_receipt_ca_cert: Option<PathBuf>,
+    /// Optional 64-character lowercase hex SPKI SHA-256 pin for `--oags-receipt-export-url`.
+    #[arg(long)]
+    pub oags_receipt_pin_spki: Option<String>,
     /// Path to the `0o700` directory containing the `0o600` `gpu-attest.sock` UDS (`confidential-gpu`).
     #[arg(long)]
     pub gpu_attest_socket: Option<PathBuf>,
@@ -253,12 +296,24 @@ pub struct ServeArgs {
     /// Path to PEM-encoded X.509 CRL(s) covering the verified chains (`confidential-gpu`).
     #[arg(long)]
     pub crl_pem: Option<PathBuf>,
+    /// Path to signed Intel PCS `TCBInfo` v3 JSON (`confidential-gpu` on TDX).
+    #[arg(long)]
+    pub intel_tcb_info_json: Option<PathBuf>,
+    /// Path to signed Intel PCS `enclaveIdentity` v2 JSON for `TD_QE` (`confidential-gpu` on TDX).
+    #[arg(long)]
+    pub intel_qe_identity_json: Option<PathBuf>,
+    /// Path to PEM-encoded Intel TCB Signing certificate (`confidential-gpu` on TDX).
+    #[arg(long)]
+    pub intel_tcb_signing_chain_pem: Option<PathBuf>,
     /// Path to fail-closed JSON `TeePolicy` file (`confidential-gpu`).
     #[arg(long)]
     pub policy_file: Option<PathBuf>,
     /// Explicitly allow `confidential-gpu` startup without CRL evaluation (`revocation: unevaluated`).
     #[arg(long, default_value_t = false)]
     pub accept_unevaluated_revocation: bool,
+    /// Explicitly allow `confidential-gpu` TDX startup without Intel PCS TCB evaluation (`tcb: unevaluated`).
+    #[arg(long, default_value_t = false)]
+    pub accept_unevaluated_tcb: bool,
 }
 
 /// Errors returned by CLI subcommands.
@@ -431,12 +486,20 @@ pub async fn run_attest(args: &AttestArgs) -> Result<(), CliError> {
         intel_root_pem: args.intel_root_pem.as_deref(),
         gpu_root_pem: args.gpu_root_pem.as_deref(),
         crl_pem: args.crl_pem.as_deref(),
+        intel_tcb_info_json: args.intel_tcb_info_json.as_deref(),
+        intel_qe_identity_json: args.intel_qe_identity_json.as_deref(),
+        intel_tcb_signing_chain_pem: args.intel_tcb_signing_chain_pem.as_deref(),
         policy_file: args.policy_file.as_deref(),
         accept_unevaluated_revocation: args.accept_unevaluated_revocation,
+        accept_unevaluated_tcb: args.accept_unevaluated_tcb,
     })?;
     let revocation_unevaluated = matches!(
         pki_config.as_ref().map(OfflinePkiConfig::revocation),
         Some(RevocationPolicy::Unevaluated)
+    );
+    let tcb_unevaluated = matches!(
+        pki_config.as_ref().and_then(OfflinePkiConfig::tcb),
+        Some(TcbCollateralPolicy::AcceptUnevaluated)
     );
     let options = AttestVerifyOptions {
         require_hpke: args.require_hpke,
@@ -455,11 +518,69 @@ pub async fn run_attest(args: &AttestArgs) -> Result<(), CliError> {
     if revocation_unevaluated {
         eprintln!("revocation: unevaluated");
     }
+    if tcb_unevaluated {
+        eprintln!("tcb: unevaluated");
+    }
     println!("{}", serde_json::to_string_pretty(&bundle)?);
     Ok(())
 }
 
-fn build_weight_source(args: &ServeArgs) -> Result<WeightSource, CliError> {
+fn build_weight_source(
+    args: &ServeArgs,
+    tier: AssuranceTier,
+    require_fips: bool,
+) -> Result<WeightSource, CliError> {
+    let any_kms = args.weight_kms_url.is_some()
+        || args.weight_kms_ca_cert.is_some()
+        || args.weight_kms_pin_spki.is_some();
+
+    if any_kms {
+        if tier == AssuranceTier::SovereignLocal {
+            return Err(CliError::InvalidArgument(
+                "--weight-kms-url is rejected on sovereign-local",
+            ));
+        }
+        if args.weight_dek_file.is_some() {
+            return Err(CliError::InvalidArgument(
+                "--weight-kms-url and --weight-dek-file are mutually exclusive",
+            ));
+        }
+        let (
+            Some(kms_url),
+            Some(kms_ca_path),
+            Some(kms_pin),
+            Some(archive_path),
+            Some(ram_dir),
+            Some(expected_sha256),
+        ) = (
+            args.weight_kms_url.as_ref(),
+            args.weight_kms_ca_cert.as_ref(),
+            args.weight_kms_pin_spki.as_ref(),
+            args.sealed_weights_archive.as_ref(),
+            args.ram_weights_dir.as_ref(),
+            args.expected_weight_sha256.as_ref(),
+        )
+        else {
+            return Err(CliError::InvalidArgument(
+                "--weight-kms-url requires --weight-kms-ca-cert, --weight-kms-pin-spki, --sealed-weights-archive, --ram-weights-dir, and --expected-weight-sha256",
+            ));
+        };
+        if args.weights_path.is_some() {
+            return Err(CliError::InvalidArgument(
+                "--weights-path cannot be combined with KMS sealed-weights flags",
+            ));
+        }
+        let ca_cert_pem = read_file_capped(kms_ca_path, MAX_CLI_FILE_BYTES)?;
+        let kms = KmsConfig::new(kms_url.clone(), ca_cert_pem, kms_pin.clone(), require_fips);
+        kms.validate()?;
+        return Ok(WeightSource::KmsSealedRamArchive {
+            archive_path: archive_path.clone(),
+            ram_dir: ram_dir.clone(),
+            expected_sha256: expected_sha256.clone(),
+            kms,
+        });
+    }
+
     let any_sealed = args.sealed_weights_archive.is_some()
         || args.ram_weights_dir.is_some()
         || args.weight_dek_file.is_some();
@@ -501,15 +622,41 @@ fn build_weight_source(args: &ServeArgs) -> Result<WeightSource, CliError> {
     })
 }
 
-/// Builds and validates [`ProxyState`] fail-closed from [`ServeArgs`].
-///
-/// # Errors
-/// Returns [`CliError`] if any argument, endpoint, TLS/FIPS check, weight digest,
-/// or assurance-tier startup check fails.
-pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> {
+fn build_sink_config(
+    url: Option<&str>,
+    ca_cert: Option<&PathBuf>,
+    pin_spki: Option<&str>,
+    require_fips: bool,
+    missing_url_msg: &'static str,
+    missing_ca_msg: &'static str,
+) -> Result<Option<SinkConfig>, CliError> {
+    match url {
+        None => {
+            if ca_cert.is_some() || pin_spki.is_some() {
+                return Err(CliError::InvalidArgument(missing_url_msg));
+            }
+            Ok(None)
+        }
+        Some(url) => {
+            let ca_path = ca_cert.ok_or(CliError::InvalidArgument(missing_ca_msg))?;
+            let ca_cert_pem = read_file_capped(ca_path, MAX_CLI_FILE_BYTES)?;
+            let cfg = SinkConfig::new(
+                url.to_owned(),
+                ca_cert_pem,
+                pin_spki.map(str::to_owned),
+                require_fips,
+            );
+            cfg.validate()?;
+            Ok(Some(cfg))
+        }
+    }
+}
+
+fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliError> {
     let tier: AssuranceTier = args.assurance_tier.into();
     let backend: BackendKind = args.backend.into();
-    let weight_source = build_weight_source(args)?;
+    let require_fips = args.require_fips || tier != AssuranceTier::SovereignLocal;
+    let weight_source = build_weight_source(args, tier, require_fips)?;
 
     let hpke_mode = if tier != AssuranceTier::SovereignLocal || args.require_hpke {
         HpkeMode::Required
@@ -538,6 +685,28 @@ pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> 
         }
     };
 
+    let oips_export = build_sink_config(
+        args.oips_export_url.as_deref(),
+        args.oips_ca_cert.as_ref(),
+        args.oips_pin_spki.as_deref(),
+        require_fips,
+        "--oips-ca-cert and --oips-pin-spki require --oips-export-url",
+        "--oips-export-url requires --oips-ca-cert",
+    )?;
+    if args.oags_receipt_export_url.is_some() && args.receipt_log_dir.is_none() {
+        return Err(CliError::InvalidArgument(
+            "--oags-receipt-export-url requires --receipt-log-dir",
+        ));
+    }
+    let oags_receipt_export = build_sink_config(
+        args.oags_receipt_export_url.as_deref(),
+        args.oags_receipt_ca_cert.as_ref(),
+        args.oags_receipt_pin_spki.as_deref(),
+        require_fips,
+        "--oags-receipt-ca-cert and --oags-receipt-pin-spki require --oags-receipt-export-url",
+        "--oags-receipt-export-url requires --oags-receipt-ca-cert",
+    )?;
+
     let cert_pem = read_file_capped(&args.tls_cert, MAX_CLI_FILE_BYTES)?;
     let key_pem = SecretBytes::new(read_file_capped(&args.tls_key, MAX_CLI_FILE_BYTES)?);
 
@@ -558,31 +727,12 @@ pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> 
     proxy_cfg
         .expected_weights_sha256
         .clone_from(&args.expected_weight_sha256);
-    proxy_cfg.require_fips = args.require_fips || tier != AssuranceTier::SovereignLocal;
+    proxy_cfg.require_fips = require_fips;
     proxy_cfg.max_concurrency = args.max_concurrency;
     proxy_cfg.receipt_log_dir.clone_from(&args.receipt_log_dir);
-    if tier != AssuranceTier::ConfidentialGpu {
-        for (present, flag) in [
-            (args.gpu_attest_socket.is_some(), "--gpu-attest-socket"),
-            (args.gpu_root_pem.is_some(), "--gpu-root-pem"),
-            (args.amd_ark_pem.is_some(), "--amd-ark-pem"),
-            (args.cpu_cert_chain_pem.is_some(), "--cpu-cert-chain-pem"),
-            (args.intel_root_pem.is_some(), "--intel-root-pem"),
-            (args.crl_pem.is_some(), "--crl-pem"),
-            (args.policy_file.is_some(), "--policy-file"),
-            (
-                args.accept_unevaluated_revocation,
-                "--accept-unevaluated-revocation",
-            ),
-        ] {
-            if present {
-                return Err(CliError::Attest(AttestError::InvalidConfig(format!(
-                    "{flag} is only valid with --assurance-tier confidential-gpu (selected tier: {:?})",
-                    args.assurance_tier
-                ))));
-            }
-        }
-    }
+    proxy_cfg.oips_export = oips_export;
+    proxy_cfg.oags_receipt_export = oags_receipt_export;
+    reject_non_gpu_pki_flags(args, tier)?;
     proxy_cfg
         .gpu_attest_socket
         .clone_from(&args.gpu_attest_socket);
@@ -593,13 +743,65 @@ pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> 
             intel_root_pem: args.intel_root_pem.as_deref(),
             gpu_root_pem: args.gpu_root_pem.as_deref(),
             crl_pem: args.crl_pem.as_deref(),
+            intel_tcb_info_json: args.intel_tcb_info_json.as_deref(),
+            intel_qe_identity_json: args.intel_qe_identity_json.as_deref(),
+            intel_tcb_signing_chain_pem: args.intel_tcb_signing_chain_pem.as_deref(),
             policy_file: args.policy_file.as_deref(),
             accept_unevaluated_revocation: args.accept_unevaluated_revocation,
+            accept_unevaluated_tcb: args.accept_unevaluated_tcb,
         })?
     } else {
         None
     };
 
+    Ok(proxy_cfg)
+}
+
+fn reject_non_gpu_pki_flags(args: &ServeArgs, tier: AssuranceTier) -> Result<(), CliError> {
+    if tier == AssuranceTier::ConfidentialGpu {
+        return Ok(());
+    }
+    for (present, flag) in [
+        (args.gpu_attest_socket.is_some(), "--gpu-attest-socket"),
+        (args.gpu_root_pem.is_some(), "--gpu-root-pem"),
+        (args.amd_ark_pem.is_some(), "--amd-ark-pem"),
+        (args.cpu_cert_chain_pem.is_some(), "--cpu-cert-chain-pem"),
+        (args.intel_root_pem.is_some(), "--intel-root-pem"),
+        (args.crl_pem.is_some(), "--crl-pem"),
+        (args.intel_tcb_info_json.is_some(), "--intel-tcb-info-json"),
+        (
+            args.intel_qe_identity_json.is_some(),
+            "--intel-qe-identity-json",
+        ),
+        (
+            args.intel_tcb_signing_chain_pem.is_some(),
+            "--intel-tcb-signing-chain-pem",
+        ),
+        (args.policy_file.is_some(), "--policy-file"),
+        (
+            args.accept_unevaluated_revocation,
+            "--accept-unevaluated-revocation",
+        ),
+        (args.accept_unevaluated_tcb, "--accept-unevaluated-tcb"),
+    ] {
+        if present {
+            return Err(CliError::Attest(AttestError::InvalidConfig(format!(
+                "{flag} is only valid with --assurance-tier confidential-gpu (selected tier: {:?})",
+                args.assurance_tier
+            ))));
+        }
+    }
+    Ok(())
+}
+
+/// Builds and validates [`ProxyState`] fail-closed from [`ServeArgs`].
+///
+/// # Errors
+/// Returns [`CliError`] if any argument, endpoint, TLS/FIPS check, weight digest,
+/// or assurance-tier startup check fails.
+#[cfg(test)]
+pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> {
+    let proxy_cfg = build_proxy_config(args)?;
     Ok(Arc::new(ProxyState::new(proxy_cfg)?))
 }
 
@@ -610,12 +812,19 @@ pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> 
 /// Returns [`CliError`] on startup validation, upstream model verification, listener bind, or
 /// server runtime failure.
 pub async fn run_serve(args: &ServeArgs) -> Result<(), CliError> {
-    let state = build_proxy_state(args)?;
+    let proxy_cfg = build_proxy_config(args)?;
+    let mut state = ProxyState::new(proxy_cfg)?;
+    state.spawn_configured_exporters()?;
+    let state = Arc::new(state);
     if args.assurance_tier == CliAssuranceTier::ConfidentialGpu
         && args.accept_unevaluated_revocation
     {
         tracing::warn!("revocation: unevaluated");
         eprintln!("revocation: unevaluated");
+    }
+    if args.assurance_tier == CliAssuranceTier::ConfidentialGpu && args.accept_unevaluated_tcb {
+        tracing::warn!("tcb: unevaluated");
+        eprintln!("tcb: unevaluated");
     }
     verify_upstream_model(&state).await?;
 
@@ -850,18 +1059,31 @@ mod tests {
             sealed_weights_archive: None,
             ram_weights_dir: None,
             weight_dek_file: None,
+            weight_kms_url: None,
+            weight_kms_ca_cert: None,
+            weight_kms_pin_spki: None,
             oags_issuer_id: "oags-issuer-1".to_owned(),
             oags_issuer_pubkey: issuer.verifying_key_base64(),
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             receipt_log_dir: None,
+            oips_export_url: None,
+            oips_ca_cert: None,
+            oips_pin_spki: None,
+            oags_receipt_export_url: None,
+            oags_receipt_ca_cert: None,
+            oags_receipt_pin_spki: None,
             gpu_attest_socket: None,
             gpu_root_pem: None,
             amd_ark_pem: None,
             cpu_cert_chain_pem: None,
             intel_root_pem: None,
             crl_pem: None,
+            intel_tcb_info_json: None,
+            intel_qe_identity_json: None,
+            intel_tcb_signing_chain_pem: None,
             policy_file: None,
             accept_unevaluated_revocation: false,
+            accept_unevaluated_tcb: false,
         };
 
         let cpu_res = build_proxy_state(&make_args(CliAssuranceTier::ConfidentialCpu));
@@ -965,18 +1187,31 @@ mod tests {
             sealed_weights_archive: None,
             ram_weights_dir: None,
             weight_dek_file: None,
+            weight_kms_url: None,
+            weight_kms_ca_cert: None,
+            weight_kms_pin_spki: None,
             oags_issuer_id: "oags-issuer-1".to_owned(),
             oags_issuer_pubkey: issuer.verifying_key_base64(),
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             receipt_log_dir: None,
+            oips_export_url: None,
+            oips_ca_cert: None,
+            oips_pin_spki: None,
+            oags_receipt_export_url: None,
+            oags_receipt_ca_cert: None,
+            oags_receipt_pin_spki: None,
             gpu_attest_socket: None,
             gpu_root_pem: None,
             amd_ark_pem: None,
             cpu_cert_chain_pem: None,
             intel_root_pem: None,
             crl_pem: None,
+            intel_tcb_info_json: None,
+            intel_qe_identity_json: None,
+            intel_tcb_signing_chain_pem: None,
             policy_file: None,
             accept_unevaluated_revocation: false,
+            accept_unevaluated_tcb: false,
         };
 
         // Neither --weights-path nor sealed-weights flags.
@@ -1009,6 +1244,150 @@ mod tests {
         conflict.weights_path = Some(tmp.path().join("weights"));
         assert!(matches!(
             build_proxy_state(&conflict),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // KMS flags rejected on sovereign-local, mutually exclusive with --weight-dek-file,
+        // and require mandatory pin + CA cert + archive + ram_dir + expected_sha256.
+        Ok(())
+    }
+
+    fn make_test_serve_args(sock_path: PathBuf, issuer_pubkey: String) -> ServeArgs {
+        let fixtures = test_fixtures_dir();
+        ServeArgs {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443),
+            tls_cert: fixtures.join("test-leaf-cert.pem"),
+            tls_key: fixtures.join("test-leaf-key.pem"),
+            backend: CliBackendKind::Vllm,
+            upstream_uds: Some(sock_path),
+            upstream_loopback: None,
+            allow_loopback_upstream: false,
+            model_id: "meta-llama-3-8b".to_owned(),
+            weights_path: None,
+            expected_weight_sha256: None,
+            assurance_tier: CliAssuranceTier::SovereignLocal,
+            require_fips: false,
+            enable_hpke: false,
+            require_hpke: false,
+            sealed_weights_archive: None,
+            ram_weights_dir: None,
+            weight_dek_file: None,
+            weight_kms_url: None,
+            weight_kms_ca_cert: None,
+            weight_kms_pin_spki: None,
+            oags_issuer_id: "oags-issuer-1".to_owned(),
+            oags_issuer_pubkey: issuer_pubkey,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            receipt_log_dir: None,
+            oips_export_url: None,
+            oips_ca_cert: None,
+            oips_pin_spki: None,
+            oags_receipt_export_url: None,
+            oags_receipt_ca_cert: None,
+            oags_receipt_pin_spki: None,
+            gpu_attest_socket: None,
+            gpu_root_pem: None,
+            amd_ark_pem: None,
+            cpu_cert_chain_pem: None,
+            intel_root_pem: None,
+            crl_pem: None,
+            intel_tcb_info_json: None,
+            intel_qe_identity_json: None,
+            intel_tcb_signing_chain_pem: None,
+            policy_file: None,
+            accept_unevaluated_revocation: false,
+            accept_unevaluated_tcb: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_validates_kms_and_export_flags() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir()?;
+        let sock_dir = tmp.path().join("run");
+        std::fs::create_dir(&sock_dir)?;
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))?;
+        let sock_path = sock_dir.join("backend.sock");
+        let _listener = UnixListener::bind(&sock_path)?;
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+
+        let issuer = Ed25519Keypair::generate()?;
+        let base_args = || make_test_serve_args(sock_path.clone(), issuer.verifying_key_base64());
+
+        let ca_path = tmp.path().join("ca.pem");
+        std::fs::write(
+            &ca_path,
+            std::fs::read(test_fixtures_dir().join("test-ca-cert.pem"))?,
+        )?;
+        let valid_pin =
+            "8b3d82147e3072feb733bcf14273f6534b70d1a52e6ea17d8e27f7b7df52f52d".to_string();
+
+        let mut kms_local = base_args();
+        kms_local.weight_kms_url = Some("https://localhost:8443".to_string());
+        kms_local.weight_kms_ca_cert = Some(ca_path.clone());
+        kms_local.weight_kms_pin_spki = Some(valid_pin.clone());
+        kms_local.sealed_weights_archive = Some(tmp.path().join("weights.blstw"));
+        kms_local.ram_weights_dir = Some(tmp.path().join("ram"));
+        kms_local.expected_weight_sha256 = Some("a".repeat(64));
+        assert!(matches!(
+            build_proxy_state(&kms_local),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        let mut kms_with_dek = base_args();
+        kms_with_dek.assurance_tier = CliAssuranceTier::ConfidentialCpu;
+        kms_with_dek.weight_kms_url = Some("https://localhost:8443".to_string());
+        kms_with_dek.weight_kms_ca_cert = Some(ca_path.clone());
+        kms_with_dek.weight_kms_pin_spki = Some(valid_pin);
+        kms_with_dek.sealed_weights_archive = Some(tmp.path().join("weights.blstw"));
+        kms_with_dek.ram_weights_dir = Some(tmp.path().join("ram"));
+        kms_with_dek.expected_weight_sha256 = Some("a".repeat(64));
+        kms_with_dek.weight_dek_file = Some(tmp.path().join("dek"));
+        assert!(matches!(
+            build_proxy_state(&kms_with_dek),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        let mut kms_no_pin = base_args();
+        kms_no_pin.assurance_tier = CliAssuranceTier::ConfidentialCpu;
+        kms_no_pin.weight_kms_url = Some("https://localhost:8443".to_string());
+        kms_no_pin.weight_kms_ca_cert = Some(ca_path.clone());
+        kms_no_pin.sealed_weights_archive = Some(tmp.path().join("weights.blstw"));
+        kms_no_pin.ram_weights_dir = Some(tmp.path().join("ram"));
+        kms_no_pin.expected_weight_sha256 = Some("a".repeat(64));
+        assert!(matches!(
+            build_proxy_state(&kms_no_pin),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // --oags-receipt-export-url requires --receipt-log-dir.
+        let weights_dir = tmp.path().join("local-weights");
+        std::fs::create_dir(&weights_dir)?;
+        std::fs::write(weights_dir.join("w.bin"), b"weights")?;
+
+        let mut oags_no_log = base_args();
+        oags_no_log.weights_path = Some(weights_dir.clone());
+        oags_no_log.oags_receipt_export_url = Some("https://localhost:8443/v1/oags".to_string());
+        oags_no_log.oags_receipt_ca_cert = Some(ca_path.clone());
+        assert!(matches!(
+            build_proxy_state(&oags_no_log),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        let log_dir = tmp.path().join("receipts");
+        std::fs::create_dir(&log_dir)?;
+        oags_no_log.receipt_log_dir = Some(log_dir);
+        assert!(build_proxy_state(&oags_no_log).is_ok());
+
+        // --oips-export-url requires --oips-ca-cert.
+        let mut oips_no_ca = base_args();
+        oips_no_ca.weights_path = Some(weights_dir);
+        oips_no_ca.oips_export_url = Some("https://localhost:8443/v1/oips".to_string());
+        assert!(matches!(
+            build_proxy_state(&oips_no_ca),
             Err(CliError::InvalidArgument(_))
         ));
 

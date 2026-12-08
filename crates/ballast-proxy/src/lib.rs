@@ -26,6 +26,8 @@ mod upstream;
 
 pub use config::{HpkeMode, ProxyConfig, WeightSource};
 pub use error::ProxyError;
+pub use export::{spawn_exporters, ExportHandles, SinkConfig};
+pub use kms::KmsConfig;
 pub use router::build_router;
 pub use server::serve_tls;
 pub use state::ProxyState;

@@ -4,6 +4,8 @@
 
 use crate::chat::PromptLimits;
 use crate::config::{HpkeMode, WeightSource};
+use crate::export::ExportHandles;
+use crate::kms::{BootstrapBundleBuilder, HttpAttestedKeyProvider};
 use crate::ledger::{OagsLedger, LEDGER_MAX_ENTRIES};
 use crate::receipt::{ReceiptChain, ReceiptLog};
 use crate::replay::HpkeReplayCache;
@@ -11,9 +13,9 @@ use crate::upstream::UpstreamClient;
 use crate::{ProxyConfig, ProxyError};
 use ballast_attest::verify::parse_hardware_tee;
 use ballast_attest::{
-    AttestError, AttestationConfig, AttestationProvider, AttestationService, BundleSigner,
-    ConfigfsTsmProvider, GpuCcProvider, NvidiaCcSocketCollector, OfflinePkiQuoteVerifier,
-    SovereignLocalProvider,
+    build_kms_bootstrap_bundle, AttestError, AttestationConfig, AttestationProvider,
+    AttestationService, BundleSigner, ConfigfsTsmProvider, GpuCcProvider, NvidiaCcSocketCollector,
+    OfflinePkiQuoteVerifier, SovereignLocalProvider,
 };
 use ballast_core::endpoint::validate_endpoint;
 use ballast_core::schema::{assurance_tier_str, WeightVerificationMode};
@@ -21,7 +23,7 @@ use ballast_core::{
     backend_isolation_mode, disable_core_dumps, validate_startup, AssuranceTier,
     BackendIsolationMode, BackendKind, GuardrailConfig,
 };
-use ballast_crypto::hpke::RecipientKeypair;
+use ballast_crypto::hpke::{RecipientKeypair, VerifiedHpkeKey};
 use ballast_crypto::keys::BootSecret;
 use ballast_crypto::receipt::Ed25519Keypair;
 use ballast_crypto::sealed_weights::{
@@ -90,14 +92,21 @@ pub struct ProxyState {
     pub(crate) hpke_mode: HpkeMode,
     pub(crate) hpke: Option<RecipientKeypair>,
     pub(crate) hpke_replay: HpkeReplayCache,
+    oips_export: Option<crate::export::SinkConfig>,
+    oags_receipt_export: Option<crate::export::SinkConfig>,
+    pub(crate) exporters: ExportHandles,
 }
 
 impl ProxyState {
-    /// Validates the configuration and builds the per-boot state.
+    /// Validates the configuration and builds the per-boot state without outbound exporters.
     ///
-    /// Checks, in order: field bounds and tier rules, core dump policy, TLS 1.3 build (FIPS
-    /// forced on for confidential tiers), weight load, TEE probe, startup guardrails, upstream
-    /// endpoint policy, the attestation service, and the optional durable receipt log.
+    /// Checks, in order: field bounds and tier rules, core dump policy, upstream endpoint policy,
+    /// TLS 1.3 build (FIPS forced on for confidential tiers), hardware TEE probe, instance key
+    /// generation, weight load (including staged KMS key release when configured), startup
+    /// guardrails, serving HPKE keypair and attestation service, and optional durable receipt log.
+    ///
+    /// Call [`Self::spawn_configured_exporters`] inside an async runtime before serving to activate
+    /// any validated OIPS/OAGS sinks declared in `config`.
     ///
     /// # Errors
     /// Returns [`ProxyError`] on the first failed startup invariant. No listener is bound here.
@@ -105,17 +114,25 @@ impl ProxyState {
         config.validate()?;
         disable_core_dumps()?;
         let tier = config.assurance_tier;
+        validate_endpoint(&config.upstream, tier, config.allow_loopback_upstream)?;
+
         let require_fips = config.require_fips || tier != AssuranceTier::SovereignLocal;
         let tls = build_tls_server_config(
             &config.tls_cert_pem,
             config.tls_key_pem.as_slice(),
             require_fips,
         )?;
-        let (weights, ram_weights) = load_weights(&config)?;
         let provider = select_provider(&config)?;
         let mut startup_challenge = [0u8; 64];
         ballast_crypto::fill_random(&mut startup_challenge)?;
         let tee = provider.collect_evidence_for_transcript(&startup_challenge)?;
+
+        let boot_unix = now_unix()?;
+        let boot_secret = BootSecret::generate()?;
+        let instance_key = Arc::new(Ed25519Keypair::generate()?);
+        let audience = instance_key.verifying_key_sha256_hex();
+
+        let (weights, ram_weights) = load_weights(&config, &tls, &provider, &instance_key)?;
         validate_startup(&GuardrailConfig {
             assurance_tier: tier,
             backend: config.backend,
@@ -125,12 +142,7 @@ impl ProxyState {
             weight_verification: weights.verification_mode(),
             verified_weight_sha256: Some(weights.manifest_sha256().to_string()),
         })?;
-        validate_endpoint(&config.upstream, tier, config.allow_loopback_upstream)?;
 
-        let boot_unix = now_unix()?;
-        let boot_secret = BootSecret::generate()?;
-        let instance_key = Arc::new(Ed25519Keypair::generate()?);
-        let audience = instance_key.verifying_key_sha256_hex();
         let hpke = match config.hpke_mode {
             HpkeMode::Disabled => None,
             HpkeMode::Optional | HpkeMode::Required => Some(RecipientKeypair::generate()?),
@@ -199,7 +211,41 @@ impl ProxyState {
             hpke_mode: config.hpke_mode,
             hpke,
             hpke_replay: HpkeReplayCache::new(),
+            oips_export: config.oips_export,
+            oags_receipt_export: config.oags_receipt_export,
+            exporters: ExportHandles::default(),
         })
+    }
+
+    /// Spawns background TLS 1.3 OIPS and OAGS export tasks strictly from the validated
+    /// [`ProxyConfig`] held by this state.
+    ///
+    /// OAGS receipt export is only activated when the durable receipt log is enabled.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError`] if exporter TLS configuration fails.
+    pub fn spawn_configured_exporters(&mut self) -> Result<(), ProxyError> {
+        let oips = self.oips_export.take();
+        let oags = if self.receipt_log_enabled {
+            self.oags_receipt_export.take()
+        } else {
+            let _ = self.oags_receipt_export.take();
+            None
+        };
+        self.exporters = crate::export::spawn_exporters(oips, oags)?;
+        Ok(())
+    }
+
+    /// Test-only hook for injecting in-memory export channels.
+    #[cfg(test)]
+    pub(crate) fn set_exporters_for_test(&mut self, handles: ExportHandles) {
+        self.exporters = handles;
+    }
+
+    /// Returns the non-blocking OIPS and OAGS export handles.
+    #[must_use]
+    pub const fn exporters(&self) -> &ExportHandles {
+        &self.exporters
     }
 
     /// Returns the directory that holds unsealed weights in RAM, when the weights are sealed.
@@ -303,6 +349,9 @@ impl ProxyState {
 /// Loads the weights named by the configuration and returns the RAM guard when unsealed.
 fn load_weights(
     config: &ProxyConfig,
+    tls: &TlsServerConfig,
+    provider: &Arc<dyn AttestationProvider>,
+    instance_key: &Arc<Ed25519Keypair>,
 ) -> Result<(VerifiedWeights, Option<RamWeightsGuard>), ProxyError> {
     match &config.weight_source {
         None => Ok((
@@ -327,7 +376,79 @@ fn load_weights(
             let verified = guard.verified().clone();
             Ok((verified, Some(guard)))
         }
+        Some(WeightSource::KmsSealedRamArchive {
+            archive_path,
+            ram_dir,
+            expected_sha256,
+            kms,
+        }) => {
+            let tier = config.assurance_tier;
+            let mut kms_cfg = kms.clone();
+            if tier != AssuranceTier::SovereignLocal {
+                kms_cfg.require_fips = true;
+            }
+            let bundle_builder = build_kms_bundle_builder(
+                tier,
+                config.model_id.clone(),
+                tls.clone(),
+                expected_sha256.clone(),
+                config.attestation_max_concurrency,
+                config.attestation_timeout,
+                config.backend,
+                config.kv_offload,
+                Arc::clone(provider),
+                instance_key.clone(),
+            );
+
+            let keys =
+                HttpAttestedKeyProvider::new(kms_cfg, expected_sha256.clone(), bundle_builder)?;
+            let guard = unseal_weights_to_ram(archive_path, ram_dir, &keys, expected_sha256)?;
+            let verified = guard.verified().clone();
+            if verified.manifest_sha256() != expected_sha256 {
+                return Err(ProxyError::Crypto(
+                    ballast_crypto::CryptoError::WeightsDigestMismatch,
+                ));
+            }
+            Ok((verified, Some(guard)))
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_kms_bundle_builder(
+    tier: AssuranceTier,
+    model_id: String,
+    tls: TlsServerConfig,
+    expected_sha256: String,
+    max_concurrency: usize,
+    request_timeout: std::time::Duration,
+    backend: BackendKind,
+    kv_offload: ballast_core::KvOffloadMode,
+    provider: Arc<dyn AttestationProvider>,
+    signer: Arc<dyn BundleSigner>,
+) -> BootstrapBundleBuilder {
+    Box::new(move |nonce_hex: &str, kms_hpke_key: &VerifiedHpkeKey| {
+        let attest_cfg = AttestationConfig::from_kms_bootstrap_pinned(
+            tier,
+            model_id.clone(),
+            &tls,
+            expected_sha256.clone(),
+            kms_hpke_key.public_key_bytes(),
+            max_concurrency,
+            request_timeout,
+        )
+        .map_err(|err| err.to_string())?
+        .with_runtime_posture(backend, kv_offload);
+        let issued_at_unix = now_unix().map_err(|err| err.to_string())?;
+        build_kms_bootstrap_bundle(
+            &attest_cfg,
+            provider.as_ref(),
+            signer.as_ref(),
+            nonce_hex,
+            issued_at_unix,
+        )
+        .map_err(|err| err.to_string())
+    })
 }
 
 /// Selects the attestation provider for the declared tier.
@@ -539,6 +660,50 @@ mod tests {
                 | ProxyError::Crypto(_)
                 | ProxyError::Guardrail(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn kms_bootstrap_bundle_builder_produces_signed_bootstrap_pinned_bundle(
+    ) -> Result<(), Box<dyn Error>> {
+        use ballast_core::KvOffloadMode;
+        use ballast_crypto::receipt::verify_attestation;
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ballast-crypto/tests/fixtures");
+        let cert = std::fs::read(fixtures.join("test-leaf-cert.pem"))?;
+        let key = std::fs::read(fixtures.join("test-leaf-key.pem"))?;
+        let tls = build_tls_server_config(&cert, &key, false)?;
+        let instance_key = Arc::new(Ed25519Keypair::generate()?);
+        let kms_hpke = RecipientKeypair::generate()?;
+        let expected_sha = "c".repeat(64);
+        let nonce = "ab".repeat(32);
+
+        let builder = build_kms_bundle_builder(
+            AssuranceTier::SovereignLocal,
+            "test-model".to_string(),
+            tls.clone(),
+            expected_sha.clone(),
+            16,
+            std::time::Duration::from_secs(5),
+            BackendKind::Vllm,
+            KvOffloadMode::Disabled,
+            Arc::new(SovereignLocalProvider),
+            instance_key.clone(),
+        );
+        let bundle = builder(&nonce, kms_hpke.public_key()).map_err(|e| format!("builder: {e}"))?;
+        assert_eq!(
+            bundle.weight_verification,
+            WeightVerificationMode::KmsBootstrapPinned
+        );
+        assert_eq!(bundle.model_manifest_sha256, expected_sha);
+        assert_eq!(bundle.nonce, nonce);
+        assert_eq!(bundle.tls_spki_sha256, tls.spki_sha256());
+        assert_eq!(
+            bundle.hpke_public_key_base64.as_deref(),
+            Some(kms_hpke.public_key().public_key_base64().as_str())
+        );
+        verify_attestation(&instance_key.verifying_key_bytes(), &bundle)?;
         Ok(())
     }
 }

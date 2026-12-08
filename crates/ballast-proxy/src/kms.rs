@@ -65,7 +65,7 @@ pub type BootstrapBundleFn = dyn Fn(&str, &VerifiedHpkeKey) -> std::result::Resu
 pub type BootstrapBundleBuilder = Box<BootstrapBundleFn>;
 
 /// Configuration for [`HttpAttestedKeyProvider`].
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KmsConfig {
     /// Base `https://` URL for the KMS endpoint (no query, fragment, or userinfo).
     pub url: String,

@@ -187,7 +187,19 @@ impl ProxyState {
         }
         chain.seq = seq;
         chain.prev = Some(sha256_hex(&line)?);
+        if self.receipt_log_enabled {
+            self.exporters.try_send_receipt(receipt.clone());
+        }
         Ok(receipt)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_log_for_test(&self) -> Result<(), ProxyError> {
+        let mut chain = lock(&self.receipts)?;
+        if let Some(log) = chain.log.as_mut() {
+            log.poisoned = true;
+        }
+        Ok(())
     }
 }
 
@@ -298,6 +310,7 @@ impl Drop for Settlement {
     fn drop(&mut self) {
         if let Some(ctx) = self.ctx.take() {
             // The full charge is kept. The receipt is best effort because no response is pending.
+            // `issue_receipt` enqueues to OAGS export strictly after durable append succeeds.
             let _ = ctx.state.issue_receipt(
                 &ctx.base,
                 ctx.reserved,

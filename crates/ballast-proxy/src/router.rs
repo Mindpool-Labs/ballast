@@ -102,7 +102,10 @@ async fn oips_signal(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -
     };
     let signal = locality_signal(&state, observed_at_unix);
     match serde_json::to_value(&signal) {
-        Ok(value) => json_response(StatusCode::OK, &value, Some(&request_id)),
+        Ok(value) => {
+            state.exporters().try_send_oips(signal);
+            json_response(StatusCode::OK, &value, Some(&request_id))
+        }
         Err(_) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -473,10 +476,12 @@ async fn forward_chat(state: Arc<ProxyState>, dispatch: ChatDispatch) -> Respons
             return error_response(StatusCode::BAD_GATEWAY, "upstream_unavailable", &request_id);
         }
         Err(UpstreamError::Timeout) => {
-            return upstream_failure(settlement, StatusCode::GATEWAY_TIMEOUT, &request_id).await;
+            return upstream_failure(&state, settlement, StatusCode::GATEWAY_TIMEOUT, &request_id)
+                .await;
         }
         Err(UpstreamError::Protocol) => {
-            return upstream_failure(settlement, StatusCode::BAD_GATEWAY, &request_id).await;
+            return upstream_failure(&state, settlement, StatusCode::BAD_GATEWAY, &request_id)
+                .await;
         }
     };
     if !response.status().is_success() {
@@ -486,7 +491,7 @@ async fn forward_chat(state: Arc<ProxyState>, dispatch: ChatDispatch) -> Respons
             collect_limited(response.into_body(), MAX_ERROR_DRAIN_BYTES),
         )
         .await;
-        return upstream_failure(settlement, status, &request_id).await;
+        return upstream_failure(&state, settlement, status, &request_id).await;
     }
     if stream {
         stream_response(
@@ -517,13 +522,15 @@ async fn complete_response(
         Ok(Ok(bytes)) => match sanitize_completion(&bytes) {
             Ok(completion) => completion,
             Err(_) => {
-                return upstream_failure(settlement, StatusCode::BAD_GATEWAY, request_id).await
+                return upstream_failure(state, settlement, StatusCode::BAD_GATEWAY, request_id)
+                    .await
             }
         },
-        _ => return upstream_failure(settlement, StatusCode::BAD_GATEWAY, request_id).await,
+        _ => return upstream_failure(state, settlement, StatusCode::BAD_GATEWAY, request_id).await,
     };
     let Some(reply) = hpke else {
         let receipt = match finish_blocking(
+            state,
             settlement,
             ReceiptOutcome::Succeeded,
             completion.usage,
@@ -547,7 +554,7 @@ async fn complete_response(
     let completion_body = zeroize::Zeroizing::new(completion.body);
     let Ok(sealed) = reply.seal(&completion_body) else {
         // The upstream exchange succeeded, but no sealed body can leave. The full charge stays.
-        let _ = finish_blocking(settlement, ReceiptOutcome::UpstreamError, None, None).await;
+        let _ = finish_blocking(state, settlement, ReceiptOutcome::UpstreamError, None, None).await;
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -555,6 +562,7 @@ async fn complete_response(
         );
     };
     let receipt = match finish_blocking(
+        state,
         settlement,
         ReceiptOutcome::Succeeded,
         completion.usage,
@@ -573,6 +581,7 @@ async fn complete_response(
     );
     attach_receipt_header(&mut out, &receipt);
     attach_locality_header(&mut out, &locality);
+    state.exporters().try_send_oips(locality);
     out
 }
 
@@ -675,6 +684,7 @@ async fn next_stream_chunk(
 
 /// Settles a failed upstream exchange, withholding the response if the receipt cannot persist.
 async fn upstream_failure(
+    state: &ProxyState,
     settlement: Settlement,
     status: StatusCode,
     request_id: &str,
@@ -688,7 +698,7 @@ async fn upstream_failure(
         status = status.as_u16(),
         "upstream exchange failed; charge retained"
     );
-    match finish_blocking(settlement, ReceiptOutcome::UpstreamError, None, None).await {
+    match finish_blocking(state, settlement, ReceiptOutcome::UpstreamError, None, None).await {
         Ok(_) => upstream_error_response(status, request_id),
         Err(response) => response,
     }
@@ -696,6 +706,7 @@ async fn upstream_failure(
 
 /// Runs the settlement on a blocking thread so the durable fsync does not stall the reactor.
 async fn finish_blocking(
+    _state: &ProxyState,
     settlement: Settlement,
     outcome: ReceiptOutcome,
     usage: Option<crate::chat::UpstreamUsage>,
@@ -1194,6 +1205,114 @@ mod hpke_router_tests {
         .await?;
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
         assert_eq!(error_type(&value), Some("invalid_envelope"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oips_and_oags_exporter_hooks_enforce_durable_log_ordering() -> TestResult {
+        use crate::receipt::{ReceiptBase, Settlement};
+        use ballast_core::schema::{OipsLocalitySignalV1, ReceiptOutcome};
+
+        let log_dir = tempfile::tempdir()?;
+        let log_path = log_dir.path().to_path_buf();
+        let (handles, mut oips_rx, mut oags_rx) = crate::export::ExportHandles::test_channels(16);
+
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ballast-crypto/tests/fixtures");
+        let cert = std::fs::read(fixtures.join("test-leaf-cert.pem"))?;
+        let key = std::fs::read(fixtures.join("test-leaf-key.pem"))?;
+        let weights = tempfile::tempdir()?;
+        std::fs::write(weights.path().join("w.bin"), b"weights")?;
+        let issuer = Ed25519Keypair::generate()?;
+        let mut trusted = std::collections::HashMap::new();
+        trusted.insert("issuer-1".to_string(), issuer.verifying_key_bytes());
+        let endpoint = ballast_core::endpoint::BackendEndpoint::LoopbackTcp(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
+        );
+        let mut cfg = crate::ProxyConfig::sovereign_local(
+            BackendKind::Vllm,
+            endpoint,
+            "test-model".to_string(),
+            trusted,
+            weights.path().to_path_buf(),
+            cert,
+            ballast_core::secrets::SecretBytes::new(key),
+        );
+        cfg.allow_loopback_upstream = true;
+        cfg.receipt_log_dir = Some(log_path);
+        let mut raw_state = ProxyState::new(cfg)?;
+        raw_state.set_exporters_for_test(handles);
+        let state = Arc::new(raw_state);
+
+        // 1. GET /v1/oips/signal enqueues a content-free locality signal.
+        let grant_text = grant_envelope(&state, &issuer, "tenant-export")?;
+        let app = build_router(Arc::clone(&state));
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/oips/signal")
+            .header("x-oags-grant", &grant_text)
+            .body(Body::empty())?;
+        let resp = app.oneshot(req).await?;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let exported_oips: OipsLocalitySignalV1 = oips_rx.try_recv()?;
+        assert_eq!(exported_oips.model_id, "test-model");
+
+        // 2. Healthy durable log append emits receipt to OAGS exporter.
+        let k_ok = ledger_key("grt_export_ok");
+        state.ledger.reserve(
+            &k_ok,
+            100,
+            1000,
+            now()?.saturating_add(600),
+            &state.clock,
+            now()?,
+        )?;
+        let settle_ok = Settlement::new(
+            Arc::clone(&state),
+            k_ok,
+            100,
+            ReceiptBase {
+                request_id: "req_ok".to_string(),
+                grant_id: "grt_export_ok".to_string(),
+                tenant_id: "tenant-export".to_string(),
+                model_id: "test-model".to_string(),
+            },
+        );
+        let receipt =
+            super::finish_blocking(&state, settle_ok, ReceiptOutcome::Succeeded, None, None)
+                .await
+                .map_err(|_| "expected finish_blocking to succeed")?;
+        let exported_receipt = oags_rx.try_recv()?;
+        assert_eq!(exported_receipt, receipt);
+
+        // 3. Failed durable log append must emit ZERO outbound receipt records.
+        state.poison_log_for_test()?;
+        let k_fail = ledger_key("grt_export_fail");
+        state.ledger.reserve(
+            &k_fail,
+            100,
+            1000,
+            now()?.saturating_add(600),
+            &state.clock,
+            now()?,
+        )?;
+        let settle_fail = Settlement::new(
+            Arc::clone(&state),
+            k_fail,
+            100,
+            ReceiptBase {
+                request_id: "req_fail".to_string(),
+                grant_id: "grt_export_fail".to_string(),
+                tenant_id: "tenant-export".to_string(),
+                model_id: "test-model".to_string(),
+            },
+        );
+        let fail_res =
+            super::finish_blocking(&state, settle_fail, ReceiptOutcome::Succeeded, None, None)
+                .await;
+        assert!(fail_res.is_err());
+        assert!(oags_rx.try_recv().is_err());
+
         Ok(())
     }
 }
