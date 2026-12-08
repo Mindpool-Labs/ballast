@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "ballast"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ballast-attest",
  "ballast-core",
@@ -218,6 +218,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rustix",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -233,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "ballast-attest"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -255,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "ballast-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "hex",
@@ -269,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "ballast-crypto"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "ballast-core",
@@ -285,8 +286,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ballast-gpu-collector"
+version = "0.4.0"
+dependencies = [
+ "ballast-attest",
+ "ballast-core",
+ "ballast-crypto",
+ "clap",
+ "hex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ballast-proxy"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "ballast-attest",

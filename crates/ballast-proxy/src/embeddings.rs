@@ -219,16 +219,15 @@ fn sanitize_vector(
         }
         Value::String(text) => {
             let raw = Zeroizing::new(STANDARD.decode(text).map_err(|_| SanitizeRejection)?);
-            let chunks = raw.chunks_exact(4);
-            if !chunks.remainder().is_empty() {
+            let (chunks, remainder) = raw.as_chunks::<4>();
+            if !remainder.is_empty() {
                 return Err(SanitizeRejection);
             }
             let count = chunks.len();
             if count == 0 || expected.is_some_and(|dims| dims != count) {
                 return Err(SanitizeRejection);
             }
-            for chunk in chunks {
-                let bytes = <[u8; 4]>::try_from(chunk).map_err(|_| SanitizeRejection)?;
+            for &bytes in chunks {
                 if !f32::from_le_bytes(bytes).is_finite() {
                     return Err(SanitizeRejection);
                 }

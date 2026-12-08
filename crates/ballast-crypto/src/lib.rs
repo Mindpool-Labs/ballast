@@ -40,6 +40,28 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(sha256(data))
 }
 
+/// Computes lowercase hex-encoded SHA-256 by streaming from a [`std::io::Read`] source.
+///
+/// # Errors
+/// Returns [`CryptoError::Io`] if reading from `reader` fails.
+pub fn sha256_reader<R: std::io::Read>(reader: &mut R) -> Result<String> {
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut buf = [0u8; 8 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| CryptoError::Io(err.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        let Some(slice) = buf.get(..n) else {
+            return Err(CryptoError::Io("short read buffer slice".to_string()));
+        };
+        ctx.update(slice);
+    }
+    Ok(hex::encode(fixed::<32>(ctx.finish().as_ref())))
+}
+
 /// Fills `dest` with cryptographically secure random bytes from the OS CSPRNG.
 ///
 /// # Errors

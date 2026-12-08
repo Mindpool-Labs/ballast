@@ -1,0 +1,28 @@
+[package]
+name = "ballast-gpu-collector"
+description = "Reference Linux NVIDIA Confidential Computing GPU SPDM attestation collector over 0o600 UDS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ballast-core.workspace = true
+ballast-crypto.workspace = true
+clap.workspace = true
+hex.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+ballast-attest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

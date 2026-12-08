@@ -29,6 +29,8 @@ pub enum EndpointError {
     NonLoopbackAddress,
     #[error("upstream Unix socket path must be absolute and have a parent directory")]
     InvalidUnixSocketPath,
+    #[error("upstream Unix socket path does not exist")]
+    SocketNotFound,
     #[error("upstream Unix socket validation failed: {0}")]
     UnixSocketIo(String),
     #[error("upstream Unix socket parent directory must not be a symlink")]
@@ -84,14 +86,68 @@ pub fn validate_endpoint(
     }
 }
 
-/// Re-validates a Unix domain socket path immediately before connect (mitigating path-swap races).
+/// Validates a [`BackendEndpoint`] prior to spawning a supervised local backend.
+///
+/// For `LoopbackTcp`, enforces the exact same rules as [`validate_endpoint`]. For `UnixSocket`,
+/// validates the `0o700` euid-owned parent directory and rejects existing symlinks, non-sockets,
+/// or sockets owned by another UID, without requiring the socket file to already exist.
 ///
 /// # Errors
-/// Returns [`EndpointError`] if the parent directory is not `0o700` euid-owned or the socket is a
-/// symlink, not a socket, wrong owner, or not `0o600`.
+/// Returns [`EndpointError`] if transport policy or pre-spawn Unix socket directory/file
+/// invariants are violated.
+pub fn validate_endpoint_pre_spawn(
+    endpoint: &BackendEndpoint,
+    tier: AssuranceTier,
+    allow_loopback_upstream: bool,
+) -> Result<(), EndpointError> {
+    match endpoint {
+        BackendEndpoint::LoopbackTcp(_) => {
+            validate_endpoint(endpoint, tier, allow_loopback_upstream)
+        }
+        BackendEndpoint::UnixSocket(path) => validate_unix_socket_pre_spawn(path),
+    }
+}
+
+/// Validates a Unix socket's `0o700` parent directory and any existing stale socket prior to spawn.
+///
+/// # Errors
+/// Returns [`EndpointError`] if the parent directory is invalid or an existing path is a symlink,
+/// non-socket, or owned by another UID.
 #[cfg(unix)]
-pub fn validate_unix_socket_path(path: &Path) -> Result<(), EndpointError> {
+pub fn validate_unix_socket_pre_spawn(path: &Path) -> Result<(), EndpointError> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let euid = validate_unix_socket_parent(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(sock_meta) => {
+            if sock_meta.file_type().is_symlink() {
+                return Err(EndpointError::SocketIsSymlink);
+            }
+            if !sock_meta.file_type().is_socket() {
+                return Err(EndpointError::NotAUnixSocket);
+            }
+            if sock_meta.uid() != euid {
+                return Err(EndpointError::InsecureSocketPermissions);
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(EndpointError::UnixSocketIo(err.to_string())),
+    }
+}
+
+/// Non-Unix stub: fails closed.
+///
+/// # Errors
+/// Always returns [`EndpointError::UnixSocketsUnsupported`].
+#[cfg(not(unix))]
+pub fn validate_unix_socket_pre_spawn(_path: &Path) -> Result<(), EndpointError> {
+    Err(EndpointError::UnixSocketsUnsupported)
+}
+
+#[cfg(unix)]
+fn validate_unix_socket_parent(path: &Path) -> Result<u32, EndpointError> {
+    use std::os::unix::fs::MetadataExt;
 
     if !path.is_absolute() {
         return Err(EndpointError::InvalidUnixSocketPath);
@@ -111,9 +167,27 @@ pub fn validate_unix_socket_path(path: &Path) -> Result<(), EndpointError> {
     if !parent_meta.file_type().is_dir() || parent_meta.uid() != euid || parent_mode != 0o700 {
         return Err(EndpointError::InsecureParentDirectory);
     }
+    Ok(euid)
+}
 
-    let sock_meta = std::fs::symlink_metadata(path)
-        .map_err(|err| EndpointError::UnixSocketIo(err.to_string()))?;
+/// Re-validates a Unix domain socket path immediately before connect (mitigating path-swap races).
+///
+/// # Errors
+/// Returns [`EndpointError`] if the parent directory is not `0o700` euid-owned or the socket is
+/// missing, a symlink, not a socket, wrong owner, or not `0o600`.
+#[cfg(unix)]
+pub fn validate_unix_socket_path(path: &Path) -> Result<(), EndpointError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let euid = validate_unix_socket_parent(path)?;
+
+    let sock_meta = std::fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            EndpointError::SocketNotFound
+        } else {
+            EndpointError::UnixSocketIo(err.to_string())
+        }
+    })?;
     if sock_meta.file_type().is_symlink() {
         return Err(EndpointError::SocketIsSymlink);
     }

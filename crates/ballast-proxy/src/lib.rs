@@ -38,5 +38,5 @@ pub use export::{spawn_exporters, ExportHandles, SinkConfig};
 pub use kms::KmsConfig;
 pub use router::build_router;
 pub use server::serve_tls;
-pub use state::ProxyState;
+pub use state::{PendingProxyState, ProxyState};
 pub use upstream::verify_upstream_model;

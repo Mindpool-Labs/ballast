@@ -5,15 +5,16 @@ members = [
     "crates/ballast-crypto",
     "crates/ballast-attest",
     "crates/ballast-proxy",
+    "crates/ballast-gpu-collector",
     "crates/ballast",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Mindpool-Labs/ballast"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 aws-lc-rs = "1.12"
@@ -37,7 +38,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
 tokio-stream = "0.1"
 tower = "0.5"

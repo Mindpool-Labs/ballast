@@ -13,8 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
+
+/// Maximum time to wait for active connections to finish after shutdown is signaled.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Deadline for the TLS handshake on one connection.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -52,14 +56,16 @@ where
     let acceptor = TlsAcceptor::from(state.tls_config());
     let app: Router = build_router(Arc::clone(&state));
     let slots = Arc::new(Semaphore::new(connection_slots(state.max_concurrency)));
+    let mut tasks = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            () = &mut shutdown => return Ok(()),
+            () = &mut shutdown => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((tcp, _peer)) => match Arc::clone(&slots).try_acquire_owned() {
                     Ok(permit) => {
-                        tokio::spawn(serve_connection(acceptor.clone(), tcp, app.clone(), permit));
+                        tasks.spawn(serve_connection(acceptor.clone(), tcp, app.clone(), permit));
                     }
                     Err(_) => drop(tcp),
                 },
@@ -67,6 +73,13 @@ where
             },
         }
     }
+    let _ = timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    Ok(())
 }
 
 async fn serve_connection(

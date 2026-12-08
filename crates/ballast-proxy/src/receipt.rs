@@ -325,6 +325,7 @@ impl Settlement {
                     .charge_excess(&ctx.key, actual.saturating_sub(ctx.reserved));
             }
         }
+        let _guard = ctx.state.begin_pending_receipt();
         ctx.state.issue_receipt(
             &ctx.base,
             ctx.reserved,
@@ -342,7 +343,9 @@ impl Drop for Settlement {
             // `issue_receipt` enqueues to OAGS export strictly after durable append succeeds.
             // Offload to a blocking thread whenever a Tokio runtime is active so durable fsync
             // never stalls an async worker (whether dropped before upstream headers or mid-stream).
+            let pending_guard = ctx.state.begin_pending_receipt();
             let issue = move || {
+                let _guard = pending_guard;
                 let _ = ctx.state.issue_receipt(
                     &ctx.base,
                     ctx.reserved,

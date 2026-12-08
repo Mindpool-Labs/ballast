@@ -17,7 +17,7 @@ use ballast_attest::{
     AttestationService, BundleSigner, ConfigfsTsmProvider, GpuCcProvider, NvidiaCcSocketCollector,
     OfflinePkiQuoteVerifier, SovereignLocalProvider,
 };
-use ballast_core::endpoint::validate_endpoint;
+use ballast_core::endpoint::{validate_endpoint, validate_endpoint_pre_spawn, BackendEndpoint};
 use ballast_core::schema::{assurance_tier_str, WeightVerificationMode};
 use ballast_core::{
     backend_isolation_mode, disable_core_dumps, validate_startup, AssuranceTier,
@@ -32,10 +32,11 @@ use ballast_crypto::sealed_weights::{
 use ballast_crypto::tls::{build_tls_server_config, TlsServerConfig};
 use ballast_crypto::weights::{verify_weights_path, VerifiedWeights};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, Semaphore};
 
 /// Monotonic effective clock: `effective_now = max(system_now, max_seen)`.
 #[derive(Debug)]
@@ -57,6 +58,19 @@ impl MonotonicClock {
     pub fn effective_now(&self, system_now: u64) -> u64 {
         let previous = self.max_seen.fetch_max(system_now, Ordering::SeqCst);
         previous.max(system_now)
+    }
+}
+
+/// RAII guard that tracks an in-flight receipt write on [`ProxyState`].
+pub(crate) struct PendingReceiptGuard {
+    pub(crate) state: Arc<ProxyState>,
+}
+
+impl Drop for PendingReceiptGuard {
+    fn drop(&mut self) {
+        if self.state.pending_receipts.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.state.receipts_drained.notify_waiters();
+        }
     }
 }
 
@@ -86,9 +100,11 @@ pub struct ProxyState {
     pub(crate) attestation: Arc<AttestationService>,
     pub(crate) tls: TlsServerConfig,
     pub(crate) weights: VerifiedWeights,
-    /// Unsealed RAM weights. Dropping the state removes the unsealed files.
+    /// Unsealed RAM weights. Dropping the guard removes the unsealed files.
     #[cfg(unix)]
-    pub(crate) ram_weights: Option<RamWeightsGuard>,
+    pub(crate) ram_weights: Mutex<Option<RamWeightsGuard>>,
+    pub(crate) pending_receipts: AtomicUsize,
+    pub(crate) receipts_drained: Notify,
     pub(crate) embeddings_enabled: bool,
     pub(crate) hpke_mode: HpkeMode,
     pub(crate) hpke: Option<RecipientKeypair>,
@@ -96,6 +112,43 @@ pub struct ProxyState {
     oips_export: Option<crate::export::SinkConfig>,
     oags_receipt_export: Option<crate::export::SinkConfig>,
     pub(crate) exporters: ExportHandles,
+}
+
+/// A validated `sovereign-local` proxy state whose supervised upstream socket has not yet been
+/// bound by the spawned backend process.
+///
+/// This typestate cannot be passed to [`crate::serve_tls`] or [`crate::build_router`] until
+/// [`Self::verify_and_finalize`] validates the bound upstream endpoint fail-closed.
+#[derive(Debug)]
+pub struct PendingProxyState {
+    state: ProxyState,
+    endpoint: BackendEndpoint,
+    tier: AssuranceTier,
+    allow_loopback_upstream: bool,
+    effective_weights_dir: PathBuf,
+}
+
+impl PendingProxyState {
+    /// Returns the effective weights directory for `{BALLAST_WEIGHTS_DIR}` substitution
+    /// (the unsealed `weights/` subdirectory when sealed RAM weights are active, else `--weights-path`).
+    #[must_use]
+    pub fn weights_dir(&self) -> &Path {
+        &self.effective_weights_dir
+    }
+
+    /// Deterministically wipes any unsealed RAM weights held by this pending state.
+    pub fn wipe_ram_weights(&self) {
+        self.state.wipe_ram_weights();
+    }
+
+    /// Runs full fail-closed [`validate_endpoint`] and transitions into a serve-ready [`ProxyState`].
+    ///
+    /// # Errors
+    /// Returns [`ProxyError`] if the upstream endpoint fails validation.
+    pub fn verify_and_finalize(self) -> Result<ProxyState, ProxyError> {
+        validate_endpoint(&self.endpoint, self.tier, self.allow_loopback_upstream)?;
+        Ok(self.state)
+    }
 }
 
 impl ProxyState {
@@ -112,10 +165,57 @@ impl ProxyState {
     /// # Errors
     /// Returns [`ProxyError`] on the first failed startup invariant. No listener is bound here.
     pub fn new(config: ProxyConfig) -> Result<Self, ProxyError> {
+        Self::new_inner(config, false)
+    }
+
+    /// Builds a `sovereign-local` [`PendingProxyState`] for supervised local backend startup.
+    ///
+    /// Validates the upstream parent directory (without requiring the socket file to exist yet),
+    /// builds TLS/attestation/weights state, and returns a [`PendingProxyState`] that cannot be
+    /// served until [`PendingProxyState::verify_and_finalize`] passes full endpoint validation.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError`] if `config.assurance_tier != AssuranceTier::SovereignLocal` or any
+    /// startup invariant fails.
+    pub fn new_pending_upstream(config: ProxyConfig) -> Result<PendingProxyState, ProxyError> {
+        if config.assurance_tier != AssuranceTier::SovereignLocal {
+            return Err(ProxyError::Config(
+                "supervised pending-upstream startup is only permitted in sovereign-local tier",
+            ));
+        }
+        let endpoint = config.upstream.clone();
+        let tier = config.assurance_tier;
+        let allow_loopback_upstream = config.allow_loopback_upstream;
+        let fallback_weights_dir = match &config.weight_source {
+            Some(WeightSource::LocalDir { path, .. }) => path.clone(),
+            _ => config.weights_dir.clone(),
+        };
+        let state = Self::new_inner(config, true)?;
+        #[cfg(unix)]
+        let effective_weights_dir = state
+            .unsealed_weights_path()
+            .unwrap_or(fallback_weights_dir);
+        #[cfg(not(unix))]
+        let effective_weights_dir = fallback_weights_dir;
+        Ok(PendingProxyState {
+            state,
+            endpoint,
+            tier,
+            allow_loopback_upstream,
+            effective_weights_dir,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn new_inner(config: ProxyConfig, pre_spawn: bool) -> Result<Self, ProxyError> {
         config.validate()?;
         disable_core_dumps()?;
         let tier = config.assurance_tier;
-        validate_endpoint(&config.upstream, tier, config.allow_loopback_upstream)?;
+        if pre_spawn {
+            validate_endpoint_pre_spawn(&config.upstream, tier, config.allow_loopback_upstream)?;
+        } else {
+            validate_endpoint(&config.upstream, tier, config.allow_loopback_upstream)?;
+        }
 
         let require_fips = config.require_fips || tier != AssuranceTier::SovereignLocal;
         let tls = build_tls_server_config(
@@ -209,7 +309,9 @@ impl ProxyState {
             tls,
             weights,
             #[cfg(unix)]
-            ram_weights,
+            ram_weights: Mutex::new(ram_weights),
+            pending_receipts: AtomicUsize::new(0),
+            receipts_drained: Notify::new(),
             embeddings_enabled: config.embeddings_enabled,
             hpke_mode: config.hpke_mode,
             hpke,
@@ -255,7 +357,41 @@ impl ProxyState {
     #[cfg(unix)]
     #[must_use]
     pub fn unsealed_weights_path(&self) -> Option<std::path::PathBuf> {
-        self.ram_weights.as_ref().map(RamWeightsGuard::weights_path)
+        self.ram_weights
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(RamWeightsGuard::weights_path))
+    }
+
+    /// Deterministically wipes any unsealed RAM weights guard held by this state.
+    pub fn wipe_ram_weights(&self) {
+        #[cfg(unix)]
+        if let Ok(mut guard) = self.ram_weights.lock() {
+            let _ = guard.take();
+        }
+    }
+
+    /// Waits up to `timeout` for all in-flight blocking receipt writes to complete.
+    pub async fn wait_pending_receipts(&self, timeout: Duration) {
+        let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
+            return;
+        };
+        loop {
+            let notified = self.receipts_drained.notified();
+            if self.pending_receipts.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn begin_pending_receipt(self: &Arc<Self>) -> PendingReceiptGuard {
+        self.pending_receipts.fetch_add(1, Ordering::AcqRel);
+        PendingReceiptGuard {
+            state: Arc::clone(self),
+        }
     }
 
     /// Returns the raw X25519 public key clients seal requests to, when HPKE is enabled.
