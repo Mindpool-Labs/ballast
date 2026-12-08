@@ -5,6 +5,8 @@
 use crate::{
     is_valid_nonce_hex, is_valid_sha256_hex, is_valid_tenant_id, AssuranceTier, BackendKind,
 };
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -39,6 +41,126 @@ pub const HPKE_REQUEST_AAD_DOMAIN: &[u8] = b"ballast:hpke:req:v1\0";
 pub const HPKE_RESPONSE_AAD_DOMAIN: &[u8] = b"ballast:hpke:resp:v1\0";
 /// Domain separator prefix for v2 hardware quote `report_data` transcript hashing.
 pub const REPORT_DATA_V2_DOMAIN: &[u8] = b"ballast:report-data:v2\0";
+/// Domain separator prefix for v3 dual CPU+GPU hardware quote `report_data` transcript hashing.
+pub const REPORT_DATA_V3_DOMAIN: &[u8] = b"ballast:report-data:v3\0";
+/// Domain separator prefix for deriving 32-byte GPU SPDM challenge nonces from v2 digest.
+pub const GPU_NONCE_V1_DOMAIN: &[u8] = b"ballast:gpu-nonce:v1\0";
+/// Domain separator prefix for binding verified GPU SPDM evidence and leaf cert DER into v3 `report_data`.
+pub const GPU_BIND_V1_DOMAIN: &[u8] = b"ballast:gpu-bind:v1\0";
+/// Schema version constant for [`GpuAttestationEvidenceV1`].
+pub const GPU_ATTESTATION_SCHEMA_VERSION: &str = "ballast.gpu-attestation.v1";
+/// Schema version constant for [`GpuAttestRequestV1`].
+pub const GPU_ATTEST_REQ_SCHEMA_VERSION: &str = "ballast.gpu-attest-req.v1";
+
+/// Supported Confidential Computing GPU architectures for Phase 3 (`confidential-gpu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuArchitecture {
+    /// NVIDIA Hopper H100 Confidential Computing.
+    HopperH100,
+    /// NVIDIA Blackwell B200 Confidential Computing.
+    BlackwellB200,
+}
+
+/// DMTF SPDM 1.2 GPU hardware attestation evidence carried in `confidential-gpu` bundles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuAttestationEvidenceV1 {
+    pub schema_version: String,
+    pub device_count: u8,
+    pub gpu_architecture: GpuArchitecture,
+    pub spdm_request_base64: String,
+    pub spdm_response_base64: String,
+    pub cert_chain_pem: String,
+}
+
+impl GpuAttestationEvidenceV1 {
+    /// Validates structural bounds of the SPDM GPU attestation evidence.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] on invalid schema version, unsupported device count, malformed
+    /// base64/length bounds, or malformed PEM header.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != GPU_ATTESTATION_SCHEMA_VERSION {
+            return Err(SchemaError::InvalidSchemaVersion {
+                expected: GPU_ATTESTATION_SCHEMA_VERSION,
+                actual: self.schema_version.clone(),
+            });
+        }
+        if self.device_count != 1 {
+            return Err(SchemaError::InvalidField {
+                field: "device_count",
+                reason: "Phase 3 confidential-gpu requires single-GPU CVM (device_count == 1)",
+            });
+        }
+        let req_bytes =
+            STANDARD
+                .decode(&self.spdm_request_base64)
+                .map_err(|_| SchemaError::InvalidField {
+                    field: "spdm_request_base64",
+                    reason: "must be valid standard base64",
+                })?;
+        if !(4..=256).contains(&req_bytes.len()) {
+            return Err(SchemaError::InvalidField {
+                field: "spdm_request_base64",
+                reason: "decoded SPDM request must be 4-256 bytes",
+            });
+        }
+        let resp_bytes =
+            STANDARD
+                .decode(&self.spdm_response_base64)
+                .map_err(|_| SchemaError::InvalidField {
+                    field: "spdm_response_base64",
+                    reason: "must be valid standard base64",
+                })?;
+        if !(140..=49_152).contains(&resp_bytes.len()) {
+            return Err(SchemaError::InvalidField {
+                field: "spdm_response_base64",
+                reason: "decoded SPDM response must be 140-49152 bytes",
+            });
+        }
+        if self.cert_chain_pem.is_empty()
+            || self.cert_chain_pem.len() > 32_768
+            || !self.cert_chain_pem.contains("-----BEGIN CERTIFICATE-----")
+        {
+            return Err(SchemaError::InvalidField {
+                field: "cert_chain_pem",
+                reason: "must be 1-32768 bytes of PEM certificate chain",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Request sent over the `0o600` UDS to the local GPU attestation collector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuAttestRequestV1 {
+    pub schema_version: String,
+    pub gpu_nonce_hex: String,
+}
+
+impl GpuAttestRequestV1 {
+    /// Validates the UDS collector request fields.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if schema version or nonce hex is invalid.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != GPU_ATTEST_REQ_SCHEMA_VERSION {
+            return Err(SchemaError::InvalidSchemaVersion {
+                expected: GPU_ATTEST_REQ_SCHEMA_VERSION,
+                actual: self.schema_version.clone(),
+            });
+        }
+        if !is_valid_sha256_hex(&self.gpu_nonce_hex) {
+            return Err(SchemaError::InvalidField {
+                field: "gpu_nonce_hex",
+                reason: "must be 64 lowercase hex characters",
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Honest description of how local weights were verified at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +305,8 @@ pub struct AttestationBundlePayloadV1 {
     pub nonce: String,
     pub issued_at_unix: u64,
     pub tee_quote_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_attestation: Option<GpuAttestationEvidenceV1>,
 }
 
 impl AttestationBundlePayloadV1 {
@@ -229,6 +353,64 @@ impl AttestationBundlePayloadV1 {
             });
         }
         check_safe_int("issued_at_unix", self.issued_at_unix)?;
+        match self.assurance_tier {
+            AssuranceTier::ConfidentialGpu => {
+                if !self.fips_mode {
+                    return Err(SchemaError::InvalidField {
+                        field: "fips_mode",
+                        reason: "confidential-gpu requires fips_mode == true",
+                    });
+                }
+                if self.weight_verification == WeightVerificationMode::MeasuredLocalDir {
+                    return Err(SchemaError::InvalidField {
+                        field: "weight_verification",
+                        reason: "confidential-gpu requires pinned or RAM-only unsealed weights",
+                    });
+                }
+                if self.hpke_public_key_base64.is_none() {
+                    return Err(SchemaError::InvalidField {
+                        field: "hpke_public_key_base64",
+                        reason: "confidential-gpu requires an attested HPKE public key",
+                    });
+                }
+                if self.tee_quote_base64.is_none() {
+                    return Err(SchemaError::InvalidField {
+                        field: "tee_quote_base64",
+                        reason: "confidential-gpu requires a CPU TEE quote",
+                    });
+                }
+                let gpu = self
+                    .gpu_attestation
+                    .as_ref()
+                    .ok_or(SchemaError::InvalidField {
+                        field: "gpu_attestation",
+                        reason: "confidential-gpu requires gpu_attestation evidence",
+                    })?;
+                gpu.validate()?;
+                let valid_label = match gpu.gpu_architecture {
+                    GpuArchitecture::HopperH100 => {
+                        matches!(self.hardware_tee.as_str(), "sev-snp-h100" | "tdx-h100")
+                    }
+                    GpuArchitecture::BlackwellB200 => {
+                        matches!(self.hardware_tee.as_str(), "sev-snp-b200" | "tdx-b200")
+                    }
+                };
+                if !valid_label {
+                    return Err(SchemaError::InvalidField {
+                        field: "hardware_tee",
+                        reason: "hardware_tee label does not match gpu_architecture",
+                    });
+                }
+            }
+            AssuranceTier::SovereignLocal | AssuranceTier::ConfidentialCpu => {
+                if self.gpu_attestation.is_some() {
+                    return Err(SchemaError::InvalidField {
+                        field: "gpu_attestation",
+                        reason: "gpu_attestation is only permitted for confidential-gpu tier",
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -251,6 +433,7 @@ impl AttestationBundlePayloadV1 {
             issued_at_unix: self.issued_at_unix,
             tee_quote_base64: self.tee_quote_base64,
             signature_base64,
+            gpu_attestation: self.gpu_attestation,
         }
     }
 }
@@ -274,6 +457,8 @@ pub struct AttestationBundleV1 {
     pub issued_at_unix: u64,
     pub tee_quote_base64: Option<String>,
     pub signature_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_attestation: Option<GpuAttestationEvidenceV1>,
 }
 
 impl AttestationBundleV1 {
@@ -295,6 +480,7 @@ impl AttestationBundleV1 {
             nonce: self.nonce.clone(),
             issued_at_unix: self.issued_at_unix,
             tee_quote_base64: self.tee_quote_base64.clone(),
+            gpu_attestation: self.gpu_attestation.clone(),
         }
     }
 }
@@ -772,6 +958,60 @@ pub fn build_report_data_v2_transcript(
     Ok(out)
 }
 
+/// Builds the 85-byte domain-separated input hashed with SHA-256 to derive the 32-byte GPU SPDM
+/// challenge nonce from `v2_digest = SHA-512(v2_transcript)`.
+#[must_use]
+pub fn build_gpu_nonce_input(v2_digest: &[u8; 64]) -> [u8; 85] {
+    let mut out = [0u8; 85];
+    out[..21].copy_from_slice(GPU_NONCE_V1_DOMAIN);
+    out[21..].copy_from_slice(v2_digest);
+    out
+}
+
+/// Builds the canonical length-prefixed input hashed with SHA-256 to form `gpu_binding_sha256`,
+/// committing the CPU quote to the exact SPDM `L1 || L2` transcript and GPU leaf certificate DER.
+///
+/// # Errors
+/// Returns [`SchemaError`] if either slice exceeds `u32` byte length.
+pub fn build_gpu_binding_input(
+    spdm_l1_l2: &[u8],
+    leaf_cert_der: &[u8],
+) -> Result<Vec<u8>, SchemaError> {
+    let mut out = Vec::with_capacity(
+        GPU_BIND_V1_DOMAIN
+            .len()
+            .saturating_add(8)
+            .saturating_add(spdm_l1_l2.len())
+            .saturating_add(leaf_cert_der.len()),
+    );
+    out.extend_from_slice(GPU_BIND_V1_DOMAIN);
+    push_len_prefixed(&mut out, spdm_l1_l2)?;
+    push_len_prefixed(&mut out, leaf_cert_der)?;
+    Ok(out)
+}
+
+/// Builds the canonical length-prefixed v3 transcript hashed with SHA-512 to form 64-byte CPU
+/// hardware quote `report_data` for `confidential-gpu` (binding CPU quote over GPU evidence).
+///
+/// # Errors
+/// Returns [`SchemaError`] if `v2_transcript` exceeds `u32` byte length.
+pub fn build_report_data_v3_transcript(
+    v2_transcript: &[u8],
+    gpu_binding_sha256: &[u8; 32],
+) -> Result<Vec<u8>, SchemaError> {
+    let mut out = Vec::with_capacity(
+        REPORT_DATA_V3_DOMAIN
+            .len()
+            .saturating_add(8)
+            .saturating_add(v2_transcript.len())
+            .saturating_add(32),
+    );
+    out.extend_from_slice(REPORT_DATA_V3_DOMAIN);
+    push_len_prefixed(&mut out, v2_transcript)?;
+    push_len_prefixed(&mut out, gpu_binding_sha256)?;
+    Ok(out)
+}
+
 /// Allowlisted `OpenAI` chat message roles in Phase 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -986,6 +1226,107 @@ mod tests {
         )?;
         assert_ne!(t_without, t_with);
         assert!(t_with.starts_with(REPORT_DATA_V2_DOMAIN));
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_attestation_and_v3_transcript_enforce_c3_invariants(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let valid_gpu = GpuAttestationEvidenceV1 {
+            schema_version: GPU_ATTESTATION_SCHEMA_VERSION.to_string(),
+            device_count: 1,
+            gpu_architecture: GpuArchitecture::HopperH100,
+            spdm_request_base64: STANDARD.encode([0x12u8; 36]),
+            spdm_response_base64: STANDARD.encode([0x60u8; 160]),
+            cert_chain_pem: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+                .to_string(),
+        };
+        assert_eq!(valid_gpu.validate(), Ok(()));
+
+        let mut bad_count = valid_gpu.clone();
+        bad_count.device_count = 2;
+        assert!(matches!(
+            bad_count.validate(),
+            Err(SchemaError::InvalidField {
+                field: "device_count",
+                ..
+            })
+        ));
+
+        // C1 bundle omits gpu_attestation (backward-compatible JSON).
+        let c1_payload = AttestationBundlePayloadV1 {
+            schema_version: ATTESTATION_SCHEMA_VERSION.to_string(),
+            assurance_tier: AssuranceTier::SovereignLocal,
+            hardware_tee: "none".to_string(),
+            fips_mode: false,
+            weight_verification: WeightVerificationMode::PinnedLocalDir,
+            model_id: "llama-3".to_string(),
+            image_digest: None,
+            model_manifest_sha256: hex64('a'),
+            tls_spki_sha256: hex64('b'),
+            hpke_public_key_base64: None,
+            receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
+            nonce: "0123456789abcdef".repeat(2),
+            issued_at_unix: 1_765_200_000,
+            tee_quote_base64: None,
+            gpu_attestation: None,
+        };
+        let c1_bytes = c1_payload.signing_bytes()?;
+        assert!(!String::from_utf8_lossy(&c1_bytes).contains("gpu_attestation"));
+
+        // C3 bundle enforces all C3 invariants and pins gpu_attestation as last field.
+        let mut c3_payload = AttestationBundlePayloadV1 {
+            schema_version: ATTESTATION_SCHEMA_VERSION.to_string(),
+            assurance_tier: AssuranceTier::ConfidentialGpu,
+            hardware_tee: "sev-snp-h100".to_string(),
+            fips_mode: true,
+            weight_verification: WeightVerificationMode::RamOnlyUnsealed,
+            model_id: "llama-3".to_string(),
+            image_digest: None,
+            model_manifest_sha256: hex64('a'),
+            tls_spki_sha256: hex64('b'),
+            hpke_public_key_base64: Some(STANDARD.encode([2u8; 32])),
+            receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
+            nonce: "0123456789abcdef".repeat(2),
+            issued_at_unix: 1_765_200_000,
+            tee_quote_base64: Some(STANDARD.encode([0xAAu8; 1184])),
+            gpu_attestation: Some(valid_gpu.clone()),
+        };
+        let c3_bytes = c3_payload.signing_bytes()?;
+        let c3_json = String::from_utf8_lossy(&c3_bytes);
+        let tee_pos = c3_json
+            .find("\"tee_quote_base64\"")
+            .ok_or("missing tee_quote")?;
+        let gpu_pos = c3_json
+            .find("\"gpu_attestation\"")
+            .ok_or("missing gpu_attestation")?;
+        assert!(gpu_pos > tee_pos);
+
+        // Label/architecture mismatch rejected.
+        c3_payload.hardware_tee = "sev-snp-b200".to_string();
+        assert!(matches!(
+            c3_payload.validate(),
+            Err(SchemaError::InvalidField {
+                field: "hardware_tee",
+                ..
+            })
+        ));
+        c3_payload.hardware_tee = "sev-snp-h100".to_string();
+
+        // Round-trip into_signed -> payload preserves gpu_attestation.
+        let signed = c3_payload.clone().into_signed("SIG".to_string());
+        assert_eq!(signed.payload(), c3_payload);
+
+        // v3 transcript and gpu_nonce_input are deterministic and domain-separated.
+        let nonce_in = build_gpu_nonce_input(&[0x55u8; 64]);
+        assert!(nonce_in.starts_with(GPU_NONCE_V1_DOMAIN));
+        assert_eq!(nonce_in.len(), 85);
+
+        let bind_in = build_gpu_binding_input(b"l1l2", b"der")?;
+        assert!(bind_in.starts_with(GPU_BIND_V1_DOMAIN));
+
+        let v3 = build_report_data_v3_transcript(b"v2-transcript", &[0x99u8; 32])?;
+        assert!(v3.starts_with(REPORT_DATA_V3_DOMAIN));
         Ok(())
     }
 }

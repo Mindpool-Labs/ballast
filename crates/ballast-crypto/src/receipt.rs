@@ -321,6 +321,7 @@ mod tests {
             nonce: "00112233445566778899aabbccddeeff".to_owned(),
             issued_at_unix: 1_765_200_000,
             tee_quote_base64: None,
+            gpu_attestation: None,
         }
     }
 
