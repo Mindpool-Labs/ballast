@@ -2,7 +2,7 @@
 
 //! Attestation bundle signing trait, immutable verified startup configuration, and bounded-concurrency service.
 
-use crate::provider::AttestationProvider;
+use crate::provider::{random_startup_challenge, AttestationProvider};
 use crate::AttestError;
 use ballast_core::schema::{
     build_report_data_v2_transcript, AttestationBundlePayloadV1, AttestationBundleV1,
@@ -257,8 +257,10 @@ impl AttestationService {
             ));
         }
 
-        // Probe provider at startup so confidential tiers fail closed before serving any traffic.
-        let startup_tee = provider.collect_evidence(&[0u8; 64])?;
+        // Probe provider with a fresh random challenge so confidential tiers fail closed before
+        // serving any traffic.
+        let challenge = random_startup_challenge()?;
+        let startup_tee = provider.collect_evidence_for_transcript(&challenge)?;
         if startup_tee.tier() != config.assurance_tier
             || startup_tee.hardware_tee_label() != provider.hardware_tee_label()
         {
@@ -350,9 +352,7 @@ impl AttestationService {
             &verifying_key_raw,
             self.config.hpke_public_key.as_ref(),
         )?;
-        let report_data = self.signer.sha512_chunks(&[&transcript]);
-
-        let verified_tee = self.provider.collect_evidence(&report_data)?;
+        let verified_tee = self.provider.collect_evidence_for_transcript(&transcript)?;
         if verified_tee.tier() != self.config.assurance_tier
             || verified_tee.hardware_tee_label() != self.provider.hardware_tee_label()
         {
@@ -376,7 +376,7 @@ impl AttestationService {
             nonce: nonce_hex.to_string(),
             issued_at_unix,
             tee_quote_base64: verified_tee.quote_base64().map(ToOwned::to_owned),
-            gpu_attestation: None,
+            gpu_attestation: verified_tee.gpu_attestation().cloned(),
         };
 
         let signature_base64 = self.signer.sign_attestation(&payload)?;

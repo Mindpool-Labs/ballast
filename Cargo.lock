@@ -235,6 +235,7 @@ dependencies = [
 name = "ballast-attest"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "ballast-core",
  "ballast-crypto",
@@ -242,11 +243,14 @@ dependencies = [
  "hex",
  "http-body-util",
  "rustix",
+ "rustls-pemfile",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
  "tower",
+ "x509-parser",
 ]
 
 [[package]]

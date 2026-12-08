@@ -5,15 +5,25 @@
 pub mod http;
 pub mod provider;
 pub mod service;
+pub mod spdm;
+#[cfg(test)]
+mod test_support;
+pub mod verify;
 
 pub use http::{router, MAX_ATTESTATION_QUERY_BYTES};
 pub use provider::{
-    verify_quote_report_data, AttestationProvider, ConfigfsTsmProvider, GpuCcStubProvider,
-    SovereignLocalProvider, VerifiedTee,
+    verify_quote_report_data, AttestationProvider, ConfigfsTsmProvider, GpuCcProvider,
+    GpuCcStubProvider, GpuEvidenceCollector, NvidiaCcSocketCollector, SovereignLocalProvider,
+    VerifiedTee,
 };
 pub use service::{
     AttestationConfig, AttestationService, BundleSigner, DEFAULT_MAX_CONCURRENCY,
     DEFAULT_REQUEST_TIMEOUT,
+};
+pub use verify::{
+    check_bundle_freshness, CertRole, CpuFamily, GpuPolicy, OfflinePkiConfig,
+    OfflinePkiQuoteVerifier, PemInputs, RevocationPolicy, SnpPolicy, SnpTcbFloor, TdxPolicy,
+    TeePolicy,
 };
 
 use ballast_core::schema::SchemaError;
