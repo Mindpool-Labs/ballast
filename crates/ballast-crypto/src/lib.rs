@@ -34,6 +34,12 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     fixed(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref())
 }
 
+/// Computes lowercase hex-encoded SHA-256 over one byte slice.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(sha256(data))
+}
+
 /// Fills `dest` with cryptographically secure random bytes from the OS CSPRNG.
 ///
 /// # Errors

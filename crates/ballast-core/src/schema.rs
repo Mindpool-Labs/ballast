@@ -26,6 +26,8 @@ pub const RECEIPT_SCHEMA_VERSION: &str = "oags.inference-receipt.v1";
 pub const OIPS_SCHEMA_VERSION: &str = "oips.locality-signal.v1";
 /// Schema version constant for [`HpkeRequestEnvelopeV1`] and [`HpkeResponseEnvelopeV1`].
 pub const HPKE_SCHEMA_VERSION: &str = "ballast.hpke.v1";
+/// Schema version constant for [`HpkeStreamChunkV1`].
+pub const HPKE_STREAM_SCHEMA_VERSION: &str = "ballast.hpke.stream.v1";
 /// HTTP media type for HPKE-encrypted inference requests and responses.
 pub const HPKE_MEDIA_TYPE: &str = "application/vnd.ballast.hpke+json";
 
@@ -35,10 +37,14 @@ pub const ATTESTATION_DOMAIN: &[u8] = b"ballast:attestation:v1\0";
 pub const GRANT_DOMAIN: &[u8] = b"ballast:oags:inference-grant:v1\0";
 /// Domain separator prefix for Ed25519 signing of [`InferenceReceiptV1`].
 pub const RECEIPT_DOMAIN: &[u8] = b"ballast:oags:inference-receipt:v1\0";
-/// Domain separator prefix for HPKE request AAD.
+/// Domain separator prefix for HPKE request AAD (v1, `/v1/chat/completions`).
 pub const HPKE_REQUEST_AAD_DOMAIN: &[u8] = b"ballast:hpke:req:v1\0";
+/// Domain separator prefix for HPKE request AAD (v2, route-bound for `/v1/completions` and `/v1/embeddings`).
+pub const HPKE_REQUEST_AAD_V2_DOMAIN: &[u8] = b"ballast:hpke:req:v2\0";
 /// Domain separator prefix for HPKE response AAD.
 pub const HPKE_RESPONSE_AAD_DOMAIN: &[u8] = b"ballast:hpke:resp:v1\0";
+/// Domain separator prefix for HPKE streaming chunk AAD.
+pub const HPKE_STREAM_CHUNK_AAD_DOMAIN: &[u8] = b"ballast:hpke:stream:chunk:v1\0";
 /// Domain separator prefix for v2 hardware quote `report_data` transcript hashing.
 pub const REPORT_DATA_V2_DOMAIN: &[u8] = b"ballast:report-data:v2\0";
 /// Domain separator prefix for v3 dual CPU+GPU hardware quote `report_data` transcript hashing.
@@ -1181,6 +1187,92 @@ pub fn build_hpke_request_aad(
     Ok(out)
 }
 
+/// End-to-end HPKE-encrypted streaming SSE chunk (`event: hpke_chunk`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HpkeStreamChunkV1 {
+    pub schema_version: String,
+    pub seq: u64,
+    pub fin: bool,
+    pub ciphertext_base64: String,
+}
+
+impl HpkeStreamChunkV1 {
+    /// Validates structural bounds of one encrypted HPKE stream chunk.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if `schema_version`, `seq`, or `ciphertext_base64` is invalid.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != HPKE_STREAM_SCHEMA_VERSION {
+            return Err(SchemaError::InvalidSchemaVersion {
+                expected: HPKE_STREAM_SCHEMA_VERSION,
+                actual: self.schema_version.clone(),
+            });
+        }
+        check_safe_int("seq", self.seq)?;
+        if self.ciphertext_base64.is_empty() {
+            return Err(SchemaError::InvalidField {
+                field: "ciphertext_base64",
+                reason: "HPKE stream chunk ciphertext must not be empty",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Builds length-prefixed Request AAD v2 binding `(endpoint_path, request_id, grant_id, tier, expires_at_unix, response_enc_pubkey)`.
+///
+/// Used on `/v1/completions` and `/v1/embeddings` to bind the HPKE request envelope to its exact route.
+///
+/// # Errors
+/// Returns [`SchemaError`] if `endpoint_path` is empty or any field exceeds `u32` byte length.
+pub fn build_hpke_request_aad_v2(
+    endpoint_path: &str,
+    request_id: &str,
+    grant_id: &str,
+    tier: AssuranceTier,
+    expires_at_unix: u64,
+    response_enc_pubkey: &[u8; 32],
+) -> Result<Vec<u8>, SchemaError> {
+    if endpoint_path.is_empty() {
+        return Err(SchemaError::InvalidField {
+            field: "endpoint_path",
+            reason: "must not be empty",
+        });
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(HPKE_REQUEST_AAD_V2_DOMAIN);
+    push_len_prefixed(&mut out, endpoint_path.as_bytes())?;
+    push_len_prefixed(&mut out, request_id.as_bytes())?;
+    push_len_prefixed(&mut out, grant_id.as_bytes())?;
+    push_len_prefixed(&mut out, assurance_tier_str(tier).as_bytes())?;
+    out.extend_from_slice(&expires_at_unix.to_be_bytes());
+    push_len_prefixed(&mut out, response_enc_pubkey)?;
+    Ok(out)
+}
+
+/// Builds the length-prefixed AAD prefix for HPKE streaming chunks.
+///
+/// `StreamSenderContext::seal_chunk` and `StreamRecipientContext::open_chunk` append
+/// `seq.to_be_bytes() || u8::from(fin)` internally so callers cannot drift sequence or `fin` state.
+///
+/// # Errors
+/// Returns [`SchemaError`] if any field exceeds `u32` byte length.
+pub fn build_hpke_stream_aad_prefix(
+    request_id: &str,
+    grant_id: &str,
+    tier: AssuranceTier,
+    request_enc: &[u8; 32],
+) -> Result<Vec<u8>, SchemaError> {
+    let mut out = Vec::new();
+    out.extend_from_slice(HPKE_STREAM_CHUNK_AAD_DOMAIN);
+    push_len_prefixed(&mut out, request_id.as_bytes())?;
+    push_len_prefixed(&mut out, grant_id.as_bytes())?;
+    push_len_prefixed(&mut out, assurance_tier_str(tier).as_bytes())?;
+    push_len_prefixed(&mut out, request_enc)?;
+    Ok(out)
+}
+
 /// Builds length-prefixed Response AAD binding `(request_id, grant_id, tier, request_enc)`.
 ///
 /// # Errors
@@ -1365,6 +1457,14 @@ impl fmt::Debug for ChatMessage {
     }
 }
 
+/// Allowlisted `stream_options` object for streaming completion requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamOptionsV1 {
+    #[serde(default)]
+    pub include_usage: Option<bool>,
+}
+
 /// Strict allowlisted `POST /v1/chat/completions` inbound request body.
 ///
 /// Rejects unknown fields (`n`, `best_of`, `n_predict`, `slot_id`, `logprobs`, etc.) fail-closed.
@@ -1384,6 +1484,8 @@ pub struct ChatCompletionRequestV1 {
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
+    pub stream_options: Option<StreamOptionsV1>,
+    #[serde(default)]
     pub stop: Option<Vec<String>>,
     #[serde(default)]
     pub cache_salt: Option<String>,
@@ -1396,6 +1498,171 @@ impl fmt::Debug for ChatCompletionRequestV1 {
             .field("message_count", &self.messages.len())
             .field("max_tokens", &self.max_tokens)
             .field("max_completion_tokens", &self.max_completion_tokens)
+            .field("stream", &self.stream)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Input payload for `POST /v1/embeddings` (single UTF-8 string or bounded batch).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingInput {
+    Single(String),
+    Batch(Vec<String>),
+}
+
+impl EmbeddingInput {
+    /// Returns the number of input strings in this embedding request.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Batch(items) => items.len(),
+        }
+    }
+
+    /// Returns `true` if a batch input contains zero items.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the total UTF-8 byte length across all input strings.
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        match self {
+            Self::Single(s) => s.len(),
+            Self::Batch(items) => items
+                .iter()
+                .fold(0usize, |acc, s| acc.saturating_add(s.len())),
+        }
+    }
+}
+
+impl fmt::Debug for EmbeddingInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmbeddingInput")
+            .field("count", &self.len())
+            .field("content", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Strict allowlisted `POST /v1/embeddings` inbound request body.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingRequestV1 {
+    pub model: String,
+    pub input: EmbeddingInput,
+    #[serde(default)]
+    pub encoding_format: Option<String>,
+    #[serde(default)]
+    pub dimensions: Option<u32>,
+}
+
+impl fmt::Debug for EmbeddingRequestV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmbeddingRequestV1")
+            .field("model", &self.model)
+            .field("input", &self.input)
+            .field("encoding_format", &self.encoding_format)
+            .field("dimensions", &self.dimensions)
+            .finish()
+    }
+}
+
+/// Prompt payload for `POST /v1/completions` (single UTF-8 string or bounded batch).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CompletionPrompt {
+    Single(String),
+    Batch(Vec<String>),
+}
+
+impl CompletionPrompt {
+    /// Returns the number of prompts in this completion request.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Batch(items) => items.len(),
+        }
+    }
+
+    /// Returns `true` if a batch prompt contains zero items.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the total UTF-8 byte length across all prompt strings.
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        match self {
+            Self::Single(s) => s.len(),
+            Self::Batch(items) => items
+                .iter()
+                .fold(0usize, |acc, s| acc.saturating_add(s.len())),
+        }
+    }
+}
+
+impl fmt::Debug for CompletionPrompt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletionPrompt")
+            .field("count", &self.len())
+            .field("content", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Stop sequence option for `POST /v1/completions` (single string or bounded array).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StopSequence {
+    Single(String),
+    Batch(Vec<String>),
+}
+
+impl fmt::Debug for StopSequence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = match self {
+            Self::Single(_) => 1,
+            Self::Batch(items) => items.len(),
+        };
+        f.debug_struct("StopSequence")
+            .field("count", &count)
+            .field("values", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Strict allowlisted `POST /v1/completions` inbound request body.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionRequestV1 {
+    pub model: String,
+    pub prompt: CompletionPrompt,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub stream_options: Option<StreamOptionsV1>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
+    pub stop: Option<StopSequence>,
+}
+
+impl fmt::Debug for CompletionRequestV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletionRequestV1")
+            .field("model", &self.model)
+            .field("prompt", &self.prompt)
+            .field("max_tokens", &self.max_tokens)
             .field("stream", &self.stream)
             .finish_non_exhaustive()
     }
@@ -1736,6 +2003,89 @@ mod tests {
             ciphertext_base64: STANDARD.encode([0x44u8; 48]),
         };
         assert_eq!(kms_resp.validate(), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn phase5_hpke_stream_and_route_aad_vectors_and_schemas(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let chunk = HpkeStreamChunkV1 {
+            schema_version: HPKE_STREAM_SCHEMA_VERSION.to_string(),
+            seq: 0,
+            fin: false,
+            ciphertext_base64: STANDARD.encode(b"cipher"),
+        };
+        assert_eq!(chunk.validate(), Ok(()));
+
+        let mut bad_chunk = chunk.clone();
+        bad_chunk.schema_version = "wrong".to_string();
+        assert!(bad_chunk.validate().is_err());
+
+        let pubkey = [0x11u8; 32];
+        let v1 = build_hpke_request_aad(
+            "req_1",
+            "grt_1",
+            AssuranceTier::ConfidentialCpu,
+            1_765_200_100,
+            &pubkey,
+        )?;
+        let v2_comp = build_hpke_request_aad_v2(
+            "/v1/completions",
+            "req_1",
+            "grt_1",
+            AssuranceTier::ConfidentialCpu,
+            1_765_200_100,
+            &pubkey,
+        )?;
+        let v2_emb = build_hpke_request_aad_v2(
+            "/v1/embeddings",
+            "req_1",
+            "grt_1",
+            AssuranceTier::ConfidentialCpu,
+            1_765_200_100,
+            &pubkey,
+        )?;
+        assert!(v2_comp.starts_with(HPKE_REQUEST_AAD_V2_DOMAIN));
+        assert_ne!(v1, v2_comp);
+        assert_ne!(v2_comp, v2_emb);
+        assert!(build_hpke_request_aad_v2(
+            "",
+            "req_1",
+            "grt_1",
+            AssuranceTier::ConfidentialCpu,
+            1_765_200_100,
+            &pubkey,
+        )
+        .is_err());
+
+        let prefix = build_hpke_stream_aad_prefix(
+            "req_1",
+            "grt_1",
+            AssuranceTier::ConfidentialGpu,
+            &[0x22u8; 32],
+        )?;
+        assert!(prefix.starts_with(HPKE_STREAM_CHUNK_AAD_DOMAIN));
+
+        let emb_raw = br#"{"model":"bge","input":["secret text 1","secret text 2"],"encoding_format":"float","dimensions":384}"#;
+        let emb: EmbeddingRequestV1 = parse_json_no_duplicate_keys(emb_raw)?;
+        assert_eq!(emb.input.len(), 2);
+        assert_eq!(emb.input.total_bytes(), 26);
+        let emb_dbg = format!("{emb:?}");
+        assert!(!emb_dbg.contains("secret text"));
+
+        let emb_unknown = br#"{"model":"bge","input":"hi","user":"leak"}"#;
+        assert!(parse_json_no_duplicate_keys::<EmbeddingRequestV1>(emb_unknown).is_err());
+
+        let comp_raw = br#"{"model":"llama-3","prompt":"secret prompt","max_tokens":32,"stream":true,"stream_options":{"include_usage":false},"stop":"END"}"#;
+        let comp: CompletionRequestV1 = parse_json_no_duplicate_keys(comp_raw)?;
+        assert_eq!(comp.prompt.len(), 1);
+        assert_eq!(comp.stream, Some(true));
+        let comp_dbg = format!("{comp:?}");
+        assert!(!comp_dbg.contains("secret prompt"));
+        assert!(!comp_dbg.contains("END"));
+
+        let comp_unknown = br#"{"model":"llama-3","prompt":"hi","cache_salt":"forged"}"#;
+        assert!(parse_json_no_duplicate_keys::<CompletionRequestV1>(comp_unknown).is_err());
         Ok(())
     }
 }

@@ -58,6 +58,12 @@ pub enum CryptoError {
     HpkeOpen,
     #[error("HPKE context was already used")]
     HpkeContextReused,
+    #[error("HPKE stream context is no longer active")]
+    HpkeStreamFinished,
+    #[error("HPKE stream sequence limit reached")]
+    HpkeStreamExhausted,
+    #[error("HPKE stream digest error: {0}")]
+    HpkeStreamDigest(&'static str),
     #[error("weight key file is invalid: {0}")]
     WeightKeyFile(&'static str),
     #[error("sealed weights archive is malformed: {0}")]
