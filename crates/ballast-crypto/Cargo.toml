@@ -24,6 +24,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Enables TLS 1.2 in tests only, to prove the production config rejects it.
+rustls = { workspace = true, features = ["tls12"] }
 
 [lints]
 workspace = true

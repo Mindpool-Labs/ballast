@@ -1,3 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cryptographic primitives, FIPS 140-3 TLS 1.3, weight verification, and HPKE for Ballast.
+//! FIPS 140-3 TLS 1.3, streaming weight verification, HKDF key derivation,
+//! Ed25519 receipts, and RFC 9180 HPKE primitives for Ballast.
+
+pub mod error;
+pub mod hpke;
+pub mod keys;
+pub mod receipt;
+pub mod tls;
+pub mod weights;
+
+pub use error::CryptoError;
+
+/// Convenience result alias for every fallible function in this crate.
+pub type Result<T> = std::result::Result<T, CryptoError>;
+
+/// Copies a digest or signature into a fixed array.
+///
+/// Used only for outputs whose length the algorithm fixes. Extra bytes in `src`
+/// are ignored and missing bytes leave zeros, so callers pass exact-length slices.
+pub(crate) fn fixed<const N: usize>(src: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    for (dst, byte) in out.iter_mut().zip(src) {
+        *dst = *byte;
+    }
+    out
+}
+
+/// Computes SHA-256 over one byte slice.
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    fixed(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref())
+}

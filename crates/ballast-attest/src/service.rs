@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Attestation bundle signing trait, immutable verified startup configuration, and bounded-concurrency service.
+
+use crate::provider::AttestationProvider;
+use crate::AttestError;
+use ballast_core::schema::{
+    AttestationBundlePayloadV1, AttestationBundleV1, WeightVerificationMode,
+    ATTESTATION_SCHEMA_VERSION,
+};
+use ballast_core::{
+    is_valid_nonce_hex, is_valid_sha256_hex, validate_startup, AssuranceTier, BackendKind,
+    GuardrailConfig, KvOffloadMode,
+};
+use ballast_crypto::receipt::{sha512_chunks, sign_attestation, Ed25519Keypair};
+use ballast_crypto::tls::TlsServerConfig;
+use ballast_crypto::weights::VerifiedWeights;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Default maximum concurrent attestation requests served simultaneously.
+pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
+
+/// Default timeout enforced on attestation HTTP requests.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Signing and SHA-512 hashing abstraction for [`AttestationService`].
+pub trait BundleSigner: Send + Sync {
+    /// Returns the standard base64-encoded 32-byte Ed25519 verifying key.
+    fn verifying_key_base64(&self) -> String;
+
+    /// Signs an [`AttestationBundlePayloadV1`] with the instance Ed25519 key and returns
+    /// standard base64 of the 64-byte signature.
+    ///
+    /// # Errors
+    /// Returns [`AttestError`] if payload validation or signing fails.
+    fn sign_attestation(&self, payload: &AttestationBundlePayloadV1)
+        -> Result<String, AttestError>;
+
+    /// Computes SHA-512 over the ordered slice chunks without intermediate concatenation.
+    fn sha512_chunks(&self, chunks: &[&[u8]]) -> [u8; 64];
+}
+
+impl BundleSigner for Ed25519Keypair {
+    fn verifying_key_base64(&self) -> String {
+        Self::verifying_key_base64(self)
+    }
+
+    fn sign_attestation(
+        &self,
+        payload: &AttestationBundlePayloadV1,
+    ) -> Result<String, AttestError> {
+        sign_attestation(self, payload).map_err(|err| AttestError::Signing(err.to_string()))
+    }
+
+    fn sha512_chunks(&self, chunks: &[&[u8]]) -> [u8; 64] {
+        sha512_chunks(chunks)
+    }
+}
+
+/// Immutable startup measurements bound into every [`AttestationBundleV1`].
+///
+/// Constructible only from crate-sealed [`TlsServerConfig`] and [`VerifiedWeights`] tokens
+/// so callers cannot forge FIPS mode, leaf SPKI digests, or weight verification state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttestationConfig {
+    assurance_tier: AssuranceTier,
+    fips_mode: bool,
+    weight_verification: WeightVerificationMode,
+    model_id: String,
+    model_manifest_sha256: String,
+    tls_spki_sha256: String,
+    max_concurrency: usize,
+    request_timeout: Duration,
+}
+
+impl AttestationConfig {
+    /// Constructs an [`AttestationConfig`] exclusively from verified TLS and weight measurements.
+    ///
+    /// # Errors
+    /// Returns [`AttestError::InvalidConfig`] when any parameter or bound is invalid.
+    pub fn from_verified(
+        assurance_tier: AssuranceTier,
+        model_id: String,
+        tls: &TlsServerConfig,
+        weights: &VerifiedWeights,
+        max_concurrency: usize,
+        request_timeout: Duration,
+    ) -> Result<Self, AttestError> {
+        let cfg = Self {
+            assurance_tier,
+            fips_mode: tls.fips_active(),
+            weight_verification: weights.verification_mode(),
+            model_id,
+            model_manifest_sha256: weights.manifest_sha256().to_string(),
+            tls_spki_sha256: tls.spki_sha256().to_string(),
+            max_concurrency,
+            request_timeout,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates startup configuration invariants fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`AttestError::InvalidConfig`] when any required startup measurement or bound is invalid.
+    pub fn validate(&self) -> Result<(), AttestError> {
+        if self.model_id.is_empty() {
+            return Err(AttestError::InvalidConfig(
+                "model_id must not be empty".to_string(),
+            ));
+        }
+        if !is_valid_sha256_hex(&self.model_manifest_sha256) {
+            return Err(AttestError::InvalidConfig(
+                "model_manifest_sha256 must be 64 lowercase hex characters".to_string(),
+            ));
+        }
+        if !is_valid_sha256_hex(&self.tls_spki_sha256) {
+            return Err(AttestError::InvalidConfig(
+                "tls_spki_sha256 must be 64 lowercase hex characters".to_string(),
+            ));
+        }
+        if self.max_concurrency == 0 || self.max_concurrency > Semaphore::MAX_PERMITS {
+            return Err(AttestError::InvalidConfig(
+                "max_concurrency must be between 1 and Semaphore::MAX_PERMITS".to_string(),
+            ));
+        }
+        if self.request_timeout.is_zero() {
+            return Err(AttestError::InvalidConfig(
+                "request_timeout must be non-zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the declared assurance tier.
+    #[must_use]
+    pub const fn assurance_tier(&self) -> AssuranceTier {
+        self.assurance_tier
+    }
+
+    /// Returns `true` only when `rustls::ServerConfig::fips()` reported active FIPS mode.
+    #[must_use]
+    pub const fn fips_mode(&self) -> bool {
+        self.fips_mode
+    }
+
+    /// Returns the verified weight verification mode.
+    #[must_use]
+    pub const fn weight_verification(&self) -> WeightVerificationMode {
+        self.weight_verification
+    }
+
+    /// Returns the configured model identifier.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Returns the verified streaming SHA-256 weight manifest digest.
+    #[must_use]
+    pub fn model_manifest_sha256(&self) -> &str {
+        &self.model_manifest_sha256
+    }
+
+    /// Returns the leaf TLS certificate `SubjectPublicKeyInfo` SHA-256 digest.
+    #[must_use]
+    pub fn tls_spki_sha256(&self) -> &str {
+        &self.tls_spki_sha256
+    }
+
+    /// Returns the configured concurrency bound.
+    #[must_use]
+    pub const fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
+    /// Returns the configured request timeout.
+    #[must_use]
+    pub const fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+}
+
+/// Bounded-concurrency attestation bundle builder bound to immutable startup measurements.
+pub struct AttestationService {
+    config: AttestationConfig,
+    provider: Arc<dyn AttestationProvider>,
+    signer: Arc<dyn BundleSigner>,
+    semaphore: Arc<Semaphore>,
+}
+
+impl fmt::Debug for AttestationService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttestationService")
+            .field("config", &self.config)
+            .field("provider_tier", &self.provider.tier())
+            .field("hardware_tee", &self.provider.hardware_tee_label())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AttestationService {
+    /// Creates a new [`AttestationService`] after validating configuration, provider tier alignment,
+    /// startup hardware TEE probe, and fail-closed guardrail invariants.
+    ///
+    /// # Errors
+    /// Returns [`AttestError::HardwareTeeUnavailable`] if the provider cannot produce evidence at
+    /// startup (failing confidential tiers closed before binding any listener), or
+    /// [`AttestError::InvalidConfig`] on invalid configuration or guardrail violation.
+    pub fn new(
+        config: AttestationConfig,
+        provider: Arc<dyn AttestationProvider>,
+        signer: Arc<dyn BundleSigner>,
+    ) -> Result<Self, AttestError> {
+        config.validate()?;
+        if provider.tier() != config.assurance_tier {
+            return Err(AttestError::InvalidConfig(
+                "attestation provider tier does not match configured assurance_tier".to_string(),
+            ));
+        }
+
+        // Probe provider at startup so confidential tiers fail closed before serving any traffic.
+        let startup_tee = provider.collect_evidence(&[0u8; 64])?;
+        if startup_tee.tier() != config.assurance_tier
+            || startup_tee.hardware_tee_label() != provider.hardware_tee_label()
+        {
+            return Err(AttestError::InvalidConfig(
+                "provider returned mismatched VerifiedTee metadata at startup".to_string(),
+            ));
+        }
+
+        let guardrail = GuardrailConfig {
+            assurance_tier: config.assurance_tier,
+            backend: BackendKind::Vllm,
+            fips_tls_active: config.fips_mode,
+            kv_offload: KvOffloadMode::Disabled,
+            hardware_tee: startup_tee.state(),
+            verified_weight_sha256: Some(config.model_manifest_sha256.clone()),
+        };
+        validate_startup(&guardrail).map_err(|err| AttestError::InvalidConfig(err.to_string()))?;
+
+        let semaphore = Arc::new(Semaphore::new(config.max_concurrency));
+        Ok(Self {
+            config,
+            provider,
+            signer,
+            semaphore,
+        })
+    }
+
+    /// Returns the immutable startup attestation configuration.
+    #[must_use]
+    pub const fn config(&self) -> &AttestationConfig {
+        &self.config
+    }
+
+    /// Acquires an owned concurrency permit immediately without blocking.
+    ///
+    /// # Errors
+    /// Returns [`AttestError::Busy`] when the concurrency semaphore is saturated.
+    pub fn try_acquire_owned(&self) -> Result<OwnedSemaphorePermit, AttestError> {
+        Arc::clone(&self.semaphore)
+            .try_acquire_owned()
+            .map_err(|_| AttestError::Busy)
+    }
+
+    /// Builds and signs an [`AttestationBundleV1`] bound to `nonce_hex` and `issued_at_unix`.
+    ///
+    /// # Errors
+    /// - [`AttestError::InvalidNonce`] if `nonce_hex` is not 32–128 lowercase hex chars (even length).
+    /// - [`AttestError::Busy`] if the concurrency semaphore has no available permits.
+    /// - [`AttestError::HardwareTeeUnavailable`] if the configured TEE provider fails closed.
+    /// - [`AttestError::InvalidConfig`] if provider evidence mismatches configured tier/label.
+    /// - [`AttestError::Schema`] or [`AttestError::Signing`] on payload validation or signing failure.
+    pub fn build_bundle(
+        &self,
+        nonce_hex: &str,
+        issued_at_unix: u64,
+    ) -> Result<AttestationBundleV1, AttestError> {
+        let permit = self.try_acquire_owned()?;
+        self.build_bundle_with_permit(nonce_hex, issued_at_unix, permit)
+    }
+
+    /// Builds and signs an [`AttestationBundleV1`] while holding a pre-acquired concurrency permit.
+    ///
+    /// # Errors
+    /// Returns [`AttestError`] on invalid nonce, provider failure, schema error, or signing failure.
+    pub fn build_bundle_with_permit(
+        &self,
+        nonce_hex: &str,
+        issued_at_unix: u64,
+        _permit: OwnedSemaphorePermit,
+    ) -> Result<AttestationBundleV1, AttestError> {
+        if !is_valid_nonce_hex(nonce_hex) {
+            return Err(AttestError::InvalidNonce);
+        }
+        let decoded_nonce = hex::decode(nonce_hex).map_err(|_| AttestError::InvalidNonce)?;
+
+        let verifying_key_base64 = self.signer.verifying_key_base64();
+        let report_data = self.signer.sha512_chunks(&[
+            &decoded_nonce,
+            self.config.tls_spki_sha256.as_bytes(),
+            self.config.model_manifest_sha256.as_bytes(),
+            verifying_key_base64.as_bytes(),
+        ]);
+
+        let verified_tee = self.provider.collect_evidence(&report_data)?;
+        if verified_tee.tier() != self.config.assurance_tier
+            || verified_tee.hardware_tee_label() != self.provider.hardware_tee_label()
+        {
+            return Err(AttestError::InvalidConfig(
+                "provider returned mismatched VerifiedTee metadata".to_string(),
+            ));
+        }
+
+        let payload = AttestationBundlePayloadV1 {
+            schema_version: ATTESTATION_SCHEMA_VERSION.to_string(),
+            assurance_tier: verified_tee.tier(),
+            hardware_tee: verified_tee.hardware_tee_label().to_string(),
+            fips_mode: self.config.fips_mode,
+            weight_verification: self.config.weight_verification,
+            model_id: self.config.model_id.clone(),
+            image_digest: None,
+            model_manifest_sha256: self.config.model_manifest_sha256.clone(),
+            tls_spki_sha256: self.config.tls_spki_sha256.clone(),
+            hpke_public_key_base64: None,
+            receipt_verifying_key_base64: verifying_key_base64,
+            nonce: nonce_hex.to_string(),
+            issued_at_unix,
+            tee_quote_base64: verified_tee.quote_base64().map(ToOwned::to_owned),
+        };
+
+        let signature_base64 = self.signer.sign_attestation(&payload)?;
+        Ok(payload.into_signed(signature_base64))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semaphore(&self) -> &Semaphore {
+        &self.semaphore
+    }
+}
