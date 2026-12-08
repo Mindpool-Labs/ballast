@@ -89,6 +89,7 @@ pub struct ProxyState {
     /// Unsealed RAM weights. Dropping the state removes the unsealed files.
     #[cfg(unix)]
     pub(crate) ram_weights: Option<RamWeightsGuard>,
+    pub(crate) embeddings_enabled: bool,
     pub(crate) hpke_mode: HpkeMode,
     pub(crate) hpke: Option<RecipientKeypair>,
     pub(crate) hpke_replay: HpkeReplayCache,
@@ -190,6 +191,7 @@ impl ProxyState {
             prompt_limits: PromptLimits {
                 per_message: config.template_overhead_per_message,
                 fixed: config.template_overhead_fixed,
+                max_prompt_bytes: config.max_request_body_bytes,
             },
             max_concurrency: config.max_concurrency,
             inflight: Arc::new(Semaphore::new(config.max_concurrency)),
@@ -208,6 +210,7 @@ impl ProxyState {
             weights,
             #[cfg(unix)]
             ram_weights,
+            embeddings_enabled: config.embeddings_enabled,
             hpke_mode: config.hpke_mode,
             hpke,
             hpke_replay: HpkeReplayCache::new(),

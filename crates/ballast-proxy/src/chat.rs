@@ -3,9 +3,12 @@
 //! Chat request planning: token bounds, upstream field allowlist, backend cache isolation,
 //! and sanitization of non-streaming completions.
 
+use crate::json_guard::ZeroizingValue;
+use crate::route::{Plan, Route, Shape};
 use crate::ProxyError;
 use ballast_core::schema::{
     parse_json_no_duplicate_keys, ChatCompletionRequestV1, ChatMessageRole, OagsInferenceGrantV1,
+    StreamOptionsV1,
 };
 use ballast_core::{backend_isolation_mode, BackendIsolationMode, BackendKind};
 use ballast_crypto::keys::{derive_cache_salt, BootSecret};
@@ -16,6 +19,8 @@ use serde_json::{json, Map, Value};
 pub(crate) struct PromptLimits {
     pub(crate) per_message: u64,
     pub(crate) fixed: u64,
+    /// Largest total UTF-8 prompt size accepted on any route.
+    pub(crate) max_prompt_bytes: usize,
 }
 
 /// Token usage reported by a trusted upstream.
@@ -25,57 +30,49 @@ pub(crate) struct UpstreamUsage {
     pub(crate) completion_tokens: u64,
 }
 
-/// Reasons a chat request is refused before dispatch.
+/// Reasons a request is refused before dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChatRejection {
+pub(crate) enum PlanRejection {
     Invalid(&'static str),
 }
 
-/// Validated, token-bounded plan for one chat request.
-#[derive(Debug)]
-pub(crate) struct ChatPlan {
-    pub(crate) stream: bool,
-    pub(crate) reserved: u64,
-    pub(crate) fields: Map<String, Value>,
-}
-
-/// Validates the request against the grant and builds the upstream field map.
+/// Validates the chat request against the grant and builds the upstream field map.
 ///
 /// `max_tokens` and `max_completion_tokens` are both treated as caps. The smaller value wins.
 /// The grant cap applies when neither is set. The output always carries an injected `max_tokens`.
 ///
 /// # Errors
-/// Returns [`ChatRejection::Invalid`] for an empty message list, a zero cap, a non-finite
+/// Returns [`PlanRejection::Invalid`] for an empty message list, a zero cap, a non-finite
 /// sampling value, or a prompt bound that exceeds the grant.
 pub(crate) fn plan_chat(
     req: ChatCompletionRequestV1,
     grant: &OagsInferenceGrantV1,
     limits: PromptLimits,
-) -> Result<ChatPlan, ChatRejection> {
+) -> Result<Plan, PlanRejection> {
     let requested = match (req.max_tokens, req.max_completion_tokens) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    if requested == Some(0) {
-        return Err(ChatRejection::Invalid(
-            "token cap must be greater than zero",
-        ));
-    }
-    let effective = requested
-        .unwrap_or(grant.max_completion_tokens)
-        .min(grant.max_completion_tokens);
-
+    let effective = effective_max_tokens(requested, grant)?;
     if req.messages.is_empty() {
-        return Err(ChatRejection::Invalid("messages must not be empty"));
+        return Err(PlanRejection::Invalid("messages must not be empty"));
+    }
+    let content_bytes: usize = req
+        .messages
+        .iter()
+        .fold(0usize, |acc, m| acc.saturating_add(m.content.len()));
+    if content_bytes > limits.max_prompt_bytes {
+        return Err(PlanRejection::Invalid("prompt exceeds the byte limit"));
     }
     let prompt_bound = prompt_upper_bound(&req, limits)
         .filter(|bound| *bound <= grant.max_prompt_tokens)
-        .ok_or(ChatRejection::Invalid("prompt exceeds grant prompt budget"))?;
+        .ok_or(PlanRejection::Invalid("prompt exceeds grant prompt budget"))?;
     let reserved = prompt_bound
         .checked_add(effective)
-        .ok_or(ChatRejection::Invalid("reservation overflows"))?;
+        .ok_or(PlanRejection::Invalid("reservation overflows"))?;
 
     let stream = req.stream.unwrap_or(false);
+    let include_usage = client_includes_usage(req.stream_options);
     let mut fields = Map::new();
     fields.insert("model".to_string(), Value::String(req.model.clone()));
     fields.insert(
@@ -107,11 +104,37 @@ pub(crate) fn plan_chat(
             Value::Array(stop.into_iter().map(Value::String).collect()),
         );
     }
-    Ok(ChatPlan {
+    Ok(Plan {
+        route: Route::Chat,
         stream,
         reserved,
         fields,
+        shape: Shape::Chat,
+        include_usage,
     })
+}
+
+/// Returns the output cap a request may use, clamped to the grant. A zero cap is refused.
+///
+/// # Errors
+/// Returns [`PlanRejection::Invalid`] when the requested cap is zero.
+pub(crate) fn effective_max_tokens(
+    requested: Option<u64>,
+    grant: &OagsInferenceGrantV1,
+) -> Result<u64, PlanRejection> {
+    if requested == Some(0) {
+        return Err(PlanRejection::Invalid(
+            "token cap must be greater than zero",
+        ));
+    }
+    Ok(requested
+        .unwrap_or(grant.max_completion_tokens)
+        .min(grant.max_completion_tokens))
+}
+
+/// Returns `true` unless the client explicitly declined usage with `include_usage: false`.
+pub(crate) fn client_includes_usage(options: Option<StreamOptionsV1>) -> bool {
+    options.and_then(|o| o.include_usage) != Some(false)
 }
 
 fn prompt_upper_bound(req: &ChatCompletionRequestV1, limits: PromptLimits) -> Option<u64> {
@@ -127,10 +150,10 @@ fn prompt_upper_bound(req: &ChatCompletionRequestV1, limits: PromptLimits) -> Op
         .checked_add(limits.fixed)
 }
 
-fn finite_number(value: f64) -> Result<Value, ChatRejection> {
+pub(crate) fn finite_number(value: f64) -> Result<Value, PlanRejection> {
     serde_json::Number::from_f64(value)
         .map(Value::Number)
-        .ok_or(ChatRejection::Invalid("sampling value must be finite"))
+        .ok_or(PlanRejection::Invalid("sampling value must be finite"))
 }
 
 const fn role_name(role: ChatMessageRole) -> &'static str {
@@ -170,23 +193,27 @@ pub(crate) fn apply_backend_isolation(
 
 /// Sanitized non-streaming completion plus the trusted usage it reported.
 #[derive(Debug)]
-pub(crate) struct SanitizedCompletion {
+pub(crate) struct SanitizedBody {
     pub(crate) body: Vec<u8>,
     pub(crate) usage: Option<UpstreamUsage>,
 }
 
-/// Rebuilds a non-streaming completion from the allowlisted `OpenAI` fields only.
+/// Marker for a body that must be replaced with a sanitized upstream error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SanitizeRejection;
+
+/// Rebuilds a non-streaming chat completion from the allowlisted `OpenAI` fields only.
 ///
 /// # Errors
-/// Returns [`CompletionRejection`] when the body is not strict JSON, is an error object, or
+/// Returns [`SanitizeRejection`] when the body is not strict JSON, is an error object, or
 /// has the wrong shape.
-pub(crate) fn sanitize_completion(
-    bytes: &[u8],
-) -> Result<SanitizedCompletion, CompletionRejection> {
-    let value: Value = parse_json_no_duplicate_keys(bytes).map_err(|_| CompletionRejection)?;
-    let object = value.as_object().ok_or(CompletionRejection)?;
+pub(crate) fn sanitize_completion(bytes: &[u8]) -> Result<SanitizedBody, SanitizeRejection> {
+    let value = ZeroizingValue(
+        parse_json_no_duplicate_keys::<Value>(bytes).map_err(|_| SanitizeRejection)?,
+    );
+    let object = value.as_object().ok_or(SanitizeRejection)?;
     if object.contains_key("error") {
-        return Err(CompletionRejection);
+        return Err(SanitizeRejection);
     }
     let mut out = Map::new();
     copy_string(object, "id", &mut out);
@@ -198,7 +225,7 @@ pub(crate) fn sanitize_completion(
     let choices = object
         .get("choices")
         .and_then(Value::as_array)
-        .ok_or(CompletionRejection)?;
+        .ok_or(SanitizeRejection)?;
     let sanitized_choices: Vec<Value> =
         choices.iter().filter_map(sanitize_message_choice).collect();
     out.insert("choices".to_string(), Value::Array(sanitized_choices));
@@ -206,13 +233,10 @@ pub(crate) fn sanitize_completion(
     if let Some(found) = usage {
         out.insert("usage".to_string(), usage_json(found));
     }
-    let body = serde_json::to_vec(&Value::Object(out)).map_err(|_| CompletionRejection)?;
-    Ok(SanitizedCompletion { body, usage })
+    let out = ZeroizingValue(Value::Object(out));
+    let body = serde_json::to_vec(&out.0).map_err(|_| SanitizeRejection)?;
+    Ok(SanitizedBody { body, usage })
 }
-
-/// Marker for a completion body that must be replaced with a sanitized upstream error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CompletionRejection;
 
 fn sanitize_message_choice(choice: &Value) -> Option<Value> {
     let obj = choice.as_object()?;
@@ -245,7 +269,7 @@ pub(crate) fn usage_json(usage: UpstreamUsage) -> Value {
     })
 }
 
-fn copy_string(source: &Map<String, Value>, key: &str, out: &mut Map<String, Value>) {
+pub(crate) fn copy_string(source: &Map<String, Value>, key: &str, out: &mut Map<String, Value>) {
     if let Some(value) = source.get(key).and_then(Value::as_str) {
         out.insert(key.to_string(), Value::String(value.to_string()));
     }
@@ -288,6 +312,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stream: None,
+            stream_options: None,
             stop: None,
             cache_salt: Some("client-chosen".to_string()),
         }
@@ -296,10 +321,11 @@ mod tests {
     const LIMITS: PromptLimits = PromptLimits {
         per_message: 16,
         fixed: 64,
+        max_prompt_bytes: 1 << 20,
     };
 
     #[test]
-    fn token_cap_is_clamped_to_grant_and_always_injected() -> Result<(), ChatRejection> {
+    fn token_cap_is_clamped_to_grant_and_always_injected() -> Result<(), PlanRejection> {
         let mut req = request("hello");
         req.max_tokens = Some(10_000);
         let plan = plan_chat(req, &grant(), LIMITS)?;
@@ -314,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn smaller_of_the_two_caps_wins() -> Result<(), ChatRejection> {
+    fn smaller_of_the_two_caps_wins() -> Result<(), PlanRejection> {
         let mut req = request("hello");
         req.max_tokens = Some(100);
         req.max_completion_tokens = Some(40);
@@ -341,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn include_usage_is_injected_only_for_streams() -> Result<(), ChatRejection> {
+    fn include_usage_is_injected_only_for_streams() -> Result<(), PlanRejection> {
         let mut streaming = request("hello");
         streaming.stream = Some(true);
         let plan = plan_chat(streaming, &grant(), LIMITS)?;
@@ -380,8 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_sanitizer_drops_extra_fields_and_reads_usage() -> Result<(), CompletionRejection>
-    {
+    fn completion_sanitizer_drops_extra_fields_and_reads_usage() -> Result<(), SanitizeRejection> {
         let raw = br#"{"id":"c","object":"chat.completion","created":7,"model":"m","system_fingerprint":"fp","choices":[{"index":0,"message":{"role":"assistant","content":"ok","refusal":null},"finish_reason":"stop","logprobs":{"x":1}}],"usage":{"prompt_tokens":4,"completion_tokens":2,"extra":1}}"#;
         let done = sanitize_completion(raw)?;
         let text = String::from_utf8_lossy(&done.body).to_string();

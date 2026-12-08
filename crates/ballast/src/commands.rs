@@ -6,6 +6,7 @@ use crate::attest_client::{
     fetch_and_verify_attestation_with_options, load_offline_pki_config, read_file_capped,
     AttestClientError, AttestVerifyOptions, PkiCliInputs, MAX_CLI_FILE_BYTES,
 };
+use crate::request_client::{execute_request, CliEndpoint, RequestClientError, RequestConfig};
 use ballast_attest::{
     AttestError, OfflinePkiConfig, RevocationPolicy, TcbCollateralPolicy, DEFAULT_MAX_CONCURRENCY,
 };
@@ -119,13 +120,10 @@ pub struct VerifyReceiptArgs {
     pub pubkey: String,
 }
 
-/// Arguments for `ballast attest`.
+/// Shared attestation verification flags used by `ballast attest`, `ballast request`, and `ballast chat`.
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
-pub struct AttestArgs {
-    /// HTTPS URL of the Ballast attestation endpoint.
-    #[arg(long)]
-    pub url: String,
+pub struct AttestVerificationFlags {
     /// Optional 32-128 character lowercase hex nonce (generated randomly if omitted).
     #[arg(long)]
     pub nonce: Option<String>,
@@ -177,6 +175,77 @@ pub struct AttestArgs {
     /// Minimum accepted assurance tier.
     #[arg(long, value_enum)]
     pub min_tier: Option<CliAssuranceTier>,
+}
+
+/// Arguments for `ballast attest`.
+#[derive(Debug, Args)]
+pub struct AttestArgs {
+    /// HTTPS URL of the Ballast attestation endpoint.
+    #[arg(long)]
+    pub url: String,
+    #[command(flatten)]
+    pub verify: AttestVerificationFlags,
+}
+
+/// Shared arguments for `ballast request` and `ballast chat`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RequestCommonArgs {
+    /// Base HTTPS URL of the Ballast proxy (e.g., `https://localhost:8443`).
+    #[arg(long)]
+    pub url: String,
+    /// Target model identifier (required unless `--body-file` supplies `"model"`).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Path to UTF-8 prompt text file (mutually exclusive with `--prompt-stdin` and `--body-file`).
+    #[arg(long)]
+    pub prompt_file: Option<PathBuf>,
+    /// Optional path to UTF-8 system prompt file (`--endpoint chat` only).
+    #[arg(long)]
+    pub system_file: Option<PathBuf>,
+    /// Read bounded UTF-8 prompt text from stdin (mutually exclusive with `--prompt-file` and `--body-file`).
+    #[arg(long, default_value_t = false)]
+    pub prompt_stdin: bool,
+    /// Path to raw `OpenAI` JSON request body file (mutually exclusive with `--prompt-file` and `--prompt-stdin`).
+    #[arg(long)]
+    pub body_file: Option<PathBuf>,
+    /// Maximum output tokens to request (`chat` and `completions` only).
+    #[arg(long)]
+    pub max_tokens: Option<u32>,
+    /// Request SSE streaming response (`chat` and `completions` only; rejected for `embeddings`).
+    #[arg(long, default_value_t = false)]
+    pub stream: bool,
+    /// Path to file containing the `X-OAGS-Grant` envelope (or set `BALLAST_OAGS_GRANT`).
+    #[arg(long)]
+    pub grant_file: Option<PathBuf>,
+    /// Explicitly opt into plaintext HTTP body mode (permitted ONLY on `sovereign-local`).
+    #[arg(long, default_value_t = false)]
+    pub plaintext: bool,
+    /// Skip OAGS inference receipt verification (not recommended).
+    #[arg(long, default_value_t = false)]
+    pub no_verify_receipt: bool,
+    /// Network I/O timeout in seconds for attestation and inference requests.
+    #[arg(long, default_value_t = 120)]
+    pub timeout_secs: u64,
+    #[command(flatten)]
+    pub verify: AttestVerificationFlags,
+}
+
+/// Arguments for `ballast request`.
+#[derive(Debug, Args)]
+pub struct RequestArgs {
+    /// Target inference endpoint (`chat`, `completions`, or `embeddings`).
+    #[arg(long, value_enum, default_value_t = CliEndpoint::Chat)]
+    pub endpoint: CliEndpoint,
+    #[command(flatten)]
+    pub common: RequestCommonArgs,
+}
+
+/// Arguments for `ballast chat` (convenience alias for `ballast request --endpoint chat`).
+#[derive(Debug, Args)]
+pub struct ChatArgs {
+    #[command(flatten)]
+    pub common: RequestCommonArgs,
 }
 
 /// Arguments for `ballast serve`.
@@ -314,6 +383,9 @@ pub struct ServeArgs {
     /// Explicitly allow `confidential-gpu` TDX startup without Intel PCS TCB evaluation (`tcb: unevaluated`).
     #[arg(long, default_value_t = false)]
     pub accept_unevaluated_tcb: bool,
+    /// Enable `POST /v1/embeddings` (disabled by default; returns 501 unless explicitly enabled).
+    #[arg(long, default_value_t = false)]
+    pub enable_embeddings: bool,
 }
 
 /// Errors returned by CLI subcommands.
@@ -335,6 +407,8 @@ pub enum CliError {
     Attest(#[from] AttestError),
     #[error("attestation client error: {0}")]
     AttestClient(#[from] AttestClientError),
+    #[error("request client error: {0}")]
+    RequestClient(#[from] RequestClientError),
     #[error("proxy error: {0}")]
     Proxy(#[from] ProxyError),
 }
@@ -475,23 +549,22 @@ pub fn run_verify_receipt(args: &VerifyReceiptArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Fetches and verifies a remote attestation bundle over TLS 1.3-only `HTTPS`.
-///
-/// # Errors
-/// Returns [`CliError`] if any URL, TLS, SPKI, nonce, schema, tier, freshness, PKI, or `Ed25519` check fails.
-pub async fn run_attest(args: &AttestArgs) -> Result<(), CliError> {
+fn build_attest_verify_options(
+    flags: &AttestVerificationFlags,
+    require_hpke: bool,
+) -> Result<(AttestVerifyOptions, bool, bool), CliError> {
     let pki_config = load_offline_pki_config(&PkiCliInputs {
-        amd_ark_pem: args.amd_ark_pem.as_deref(),
-        cpu_cert_chain_pem: args.cpu_cert_chain_pem.as_deref(),
-        intel_root_pem: args.intel_root_pem.as_deref(),
-        gpu_root_pem: args.gpu_root_pem.as_deref(),
-        crl_pem: args.crl_pem.as_deref(),
-        intel_tcb_info_json: args.intel_tcb_info_json.as_deref(),
-        intel_qe_identity_json: args.intel_qe_identity_json.as_deref(),
-        intel_tcb_signing_chain_pem: args.intel_tcb_signing_chain_pem.as_deref(),
-        policy_file: args.policy_file.as_deref(),
-        accept_unevaluated_revocation: args.accept_unevaluated_revocation,
-        accept_unevaluated_tcb: args.accept_unevaluated_tcb,
+        amd_ark_pem: flags.amd_ark_pem.as_deref(),
+        cpu_cert_chain_pem: flags.cpu_cert_chain_pem.as_deref(),
+        intel_root_pem: flags.intel_root_pem.as_deref(),
+        gpu_root_pem: flags.gpu_root_pem.as_deref(),
+        crl_pem: flags.crl_pem.as_deref(),
+        intel_tcb_info_json: flags.intel_tcb_info_json.as_deref(),
+        intel_qe_identity_json: flags.intel_qe_identity_json.as_deref(),
+        intel_tcb_signing_chain_pem: flags.intel_tcb_signing_chain_pem.as_deref(),
+        policy_file: flags.policy_file.as_deref(),
+        accept_unevaluated_revocation: flags.accept_unevaluated_revocation,
+        accept_unevaluated_tcb: flags.accept_unevaluated_tcb,
     })?;
     let revocation_unevaluated = matches!(
         pki_config.as_ref().map(OfflinePkiConfig::revocation),
@@ -502,16 +575,26 @@ pub async fn run_attest(args: &AttestArgs) -> Result<(), CliError> {
         Some(TcbCollateralPolicy::AcceptUnevaluated)
     );
     let options = AttestVerifyOptions {
-        require_hpke: args.require_hpke,
-        require_pki: args.require_pki,
-        min_tier: args.min_tier.map(Into::into),
+        require_hpke,
+        require_pki: flags.require_pki,
+        min_tier: flags.min_tier.map(Into::into),
         pki_config,
     };
+    Ok((options, revocation_unevaluated, tcb_unevaluated))
+}
+
+/// Fetches and verifies a remote attestation bundle over TLS 1.3-only `HTTPS`.
+///
+/// # Errors
+/// Returns [`CliError`] if any URL, TLS, SPKI, nonce, schema, tier, freshness, PKI, or `Ed25519` check fails.
+pub async fn run_attest(args: &AttestArgs) -> Result<(), CliError> {
+    let (options, revocation_unevaluated, tcb_unevaluated) =
+        build_attest_verify_options(&args.verify, args.verify.require_hpke)?;
     let bundle = fetch_and_verify_attestation_with_options(
         &args.url,
-        args.nonce.as_deref(),
-        args.ca_cert.as_deref(),
-        args.pin_spki.as_deref(),
+        args.verify.nonce.as_deref(),
+        args.verify.ca_cert.as_deref(),
+        args.verify.pin_spki.as_deref(),
         &options,
     )
     .await?;
@@ -522,6 +605,59 @@ pub async fn run_attest(args: &AttestArgs) -> Result<(), CliError> {
         eprintln!("tcb: unevaluated");
     }
     println!("{}", serde_json::to_string_pretty(&bundle)?);
+    Ok(())
+}
+
+/// Executes `ballast request`: verifies attestation, sends a pinned TLS 1.3 inference request,
+/// verifies the OAGS receipt, and prints verified output to stdout.
+///
+/// # Errors
+/// Returns [`CliError`] if any argument, attestation, TLS, HPKE, streaming, or receipt check fails.
+pub async fn run_request(args: &RequestArgs) -> Result<(), CliError> {
+    run_request_common(args.endpoint, &args.common).await
+}
+
+/// Executes `ballast chat` (`ballast request --endpoint chat`).
+///
+/// # Errors
+/// Returns [`CliError`] if any argument, attestation, TLS, HPKE, streaming, or receipt check fails.
+pub async fn run_chat(args: &ChatArgs) -> Result<(), CliError> {
+    run_request_common(CliEndpoint::Chat, &args.common).await
+}
+
+async fn run_request_common(
+    endpoint: CliEndpoint,
+    args: &RequestCommonArgs,
+) -> Result<(), CliError> {
+    let (attest_options, revocation_unevaluated, tcb_unevaluated) =
+        build_attest_verify_options(&args.verify, !args.plaintext)?;
+    if revocation_unevaluated {
+        eprintln!("revocation: unevaluated");
+    }
+    if tcb_unevaluated {
+        eprintln!("tcb: unevaluated");
+    }
+    let cfg = RequestConfig {
+        url: &args.url,
+        endpoint,
+        model: args.model.as_deref(),
+        prompt_file: args.prompt_file.as_deref(),
+        system_file: args.system_file.as_deref(),
+        prompt_stdin: args.prompt_stdin,
+        body_file: args.body_file.as_deref(),
+        max_tokens: args.max_tokens,
+        stream: args.stream,
+        grant_file: args.grant_file.as_deref(),
+        plaintext: args.plaintext,
+        verify_receipt: !args.no_verify_receipt,
+        timeout_secs: args.timeout_secs,
+        nonce: args.verify.nonce.as_deref(),
+        ca_cert: args.verify.ca_cert.as_deref(),
+        pin_spki: args.verify.pin_spki.as_deref(),
+        require_hpke_flag: args.verify.require_hpke,
+        attest_options,
+    };
+    execute_request(&cfg).await?;
     Ok(())
 }
 
@@ -732,6 +868,7 @@ fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliError> {
     proxy_cfg.receipt_log_dir.clone_from(&args.receipt_log_dir);
     proxy_cfg.oips_export = oips_export;
     proxy_cfg.oags_receipt_export = oags_receipt_export;
+    proxy_cfg.embeddings_enabled = args.enable_embeddings;
     reject_non_gpu_pki_flags(args, tier)?;
     proxy_cfg
         .gpu_attest_socket
@@ -1084,6 +1221,7 @@ mod tests {
             policy_file: None,
             accept_unevaluated_revocation: false,
             accept_unevaluated_tcb: false,
+            enable_embeddings: false,
         };
 
         let cpu_res = build_proxy_state(&make_args(CliAssuranceTier::ConfidentialCpu));
@@ -1212,6 +1350,7 @@ mod tests {
             policy_file: None,
             accept_unevaluated_revocation: false,
             accept_unevaluated_tcb: false,
+            enable_embeddings: false,
         };
 
         // Neither --weights-path nor sealed-weights flags.
@@ -1297,6 +1436,7 @@ mod tests {
             policy_file: None,
             accept_unevaluated_revocation: false,
             accept_unevaluated_tcb: false,
+            enable_embeddings: false,
         }
     }
 

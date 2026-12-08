@@ -131,6 +131,8 @@ pub struct ProxyConfig {
     pub oips_export: Option<SinkConfig>,
     /// Optional signed OAGS inference receipt export sink (requires `receipt_log_dir`).
     pub oags_receipt_export: Option<SinkConfig>,
+    /// Serve `POST /v1/embeddings`. When `false` the route returns `501 Not Implemented`.
+    pub embeddings_enabled: bool,
 }
 
 impl ProxyConfig {
@@ -173,6 +175,7 @@ impl ProxyConfig {
             gpu_pki_config: None,
             oips_export: None,
             oags_receipt_export: None,
+            embeddings_enabled: false,
         }
     }
 

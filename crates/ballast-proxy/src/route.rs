@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Route table for the three inference endpoints: request parsing, planning, and response
+//! sanitizing. Each route produces one [`Plan`] that the dispatch path consumes.
+
+use crate::chat::{
+    plan_chat, sanitize_completion, PlanRejection, PromptLimits, SanitizeRejection, SanitizedBody,
+};
+use crate::completions::{plan_completion, sanitize_text_completion};
+use crate::embeddings::{plan_embedding, sanitize_embeddings};
+use crate::envelope::RequestAad;
+use crate::sse::SseKind;
+use ballast_core::schema::{
+    parse_json_no_duplicate_keys, ChatCompletionRequestV1, CompletionRequestV1, EmbeddingRequestV1,
+    OagsInferenceGrantV1,
+};
+use serde_json::{Map, Value};
+
+/// Largest non-streaming chat or completion response accepted from the upstream.
+pub(crate) const MAX_UPSTREAM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Largest embeddings response accepted from the upstream, enforced while reading.
+pub(crate) const MAX_EMBEDDING_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// One allowlisted inference endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Chat,
+    Completions,
+    Embeddings,
+}
+
+impl Route {
+    /// Returns the path the proxy serves and forwards to the upstream.
+    pub(crate) const fn path(self) -> &'static str {
+        match self {
+            Self::Chat => "/v1/chat/completions",
+            Self::Completions => "/v1/completions",
+            Self::Embeddings => "/v1/embeddings",
+        }
+    }
+
+    /// Returns the request AAD version. Chat keeps `v1`. The other routes bind their path in `v2`.
+    pub(crate) const fn request_aad(self) -> RequestAad {
+        match self {
+            Self::Chat => RequestAad::V1,
+            Self::Completions | Self::Embeddings => RequestAad::V2(self.path()),
+        }
+    }
+}
+
+/// A decrypted or plaintext request, parsed with its route's strict schema.
+#[derive(Debug)]
+pub(crate) enum Request {
+    Chat(ChatCompletionRequestV1),
+    Completion(CompletionRequestV1),
+    Embedding(EmbeddingRequestV1),
+}
+
+impl Request {
+    /// Returns the model ID named by the request.
+    pub(crate) fn model(&self) -> &str {
+        match self {
+            Self::Chat(req) => &req.model,
+            Self::Completion(req) => &req.model,
+            Self::Embedding(req) => &req.model,
+        }
+    }
+}
+
+/// A parsed request and its streaming flag.
+#[derive(Debug)]
+pub(crate) struct Parsed {
+    pub(crate) request: Request,
+    pub(crate) stream: bool,
+}
+
+/// Parses `bytes` with the strict schema for `route`. Returns `None` on any schema violation.
+pub(crate) fn parse_request(route: Route, bytes: &[u8]) -> Option<Parsed> {
+    match route {
+        Route::Chat => {
+            let req: ChatCompletionRequestV1 = parse_json_no_duplicate_keys(bytes).ok()?;
+            let stream = req.stream.unwrap_or(false);
+            Some(Parsed {
+                request: Request::Chat(req),
+                stream,
+            })
+        }
+        Route::Completions => {
+            let req: CompletionRequestV1 = parse_json_no_duplicate_keys(bytes).ok()?;
+            let stream = req.stream.unwrap_or(false);
+            Some(Parsed {
+                request: Request::Completion(req),
+                stream,
+            })
+        }
+        Route::Embeddings => {
+            let req: EmbeddingRequestV1 = parse_json_no_duplicate_keys(bytes).ok()?;
+            Some(Parsed {
+                request: Request::Embedding(req),
+                stream: false,
+            })
+        }
+    }
+}
+
+/// Response shape the sanitizer enforces for one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Chat,
+    Completion {
+        prompts: usize,
+    },
+    Embedding {
+        inputs: usize,
+        dimensions: Option<u32>,
+    },
+}
+
+impl Shape {
+    /// Returns the response byte cap for the non-streaming read.
+    pub(crate) const fn max_response_bytes(self) -> usize {
+        match self {
+            Self::Embedding { .. } => MAX_EMBEDDING_RESPONSE_BYTES,
+            Self::Chat | Self::Completion { .. } => MAX_UPSTREAM_RESPONSE_BYTES,
+        }
+    }
+
+    /// Returns the SSE frame kind, or `None` when the route never streams.
+    pub(crate) const fn sse_kind(self) -> Option<SseKind> {
+        match self {
+            Self::Chat => Some(SseKind::Chat),
+            Self::Completion { .. } => Some(SseKind::Completion),
+            Self::Embedding { .. } => None,
+        }
+    }
+}
+
+/// Validated, budget-bounded plan for one request, ready for dispatch.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    pub(crate) route: Route,
+    pub(crate) stream: bool,
+    pub(crate) reserved: u64,
+    pub(crate) fields: Map<String, Value>,
+    pub(crate) shape: Shape,
+    /// Whether the client receives usage frames. The proxy always requests usage upstream.
+    pub(crate) include_usage: bool,
+}
+
+/// Validates the request against the grant and builds its upstream plan.
+///
+/// # Errors
+/// Returns [`PlanRejection`] for any bound, budget, or shape violation.
+pub(crate) fn plan_request(
+    request: Request,
+    grant: &OagsInferenceGrantV1,
+    limits: PromptLimits,
+) -> Result<Plan, PlanRejection> {
+    match request {
+        Request::Chat(req) => plan_chat(req, grant, limits),
+        Request::Completion(req) => plan_completion(req, grant, limits),
+        Request::Embedding(req) => plan_embedding(req, grant, limits),
+    }
+}
+
+/// Sanitizes a non-streaming upstream body against the route's shape.
+///
+/// # Errors
+/// Returns [`SanitizeRejection`] when the body does not match the shape.
+pub(crate) fn sanitize_non_stream(
+    shape: Shape,
+    bytes: &[u8],
+) -> Result<SanitizedBody, SanitizeRejection> {
+    match shape {
+        Shape::Chat => sanitize_completion(bytes),
+        Shape::Completion { prompts } => sanitize_text_completion(bytes, prompts),
+        Shape::Embedding { inputs, dimensions } => sanitize_embeddings(bytes, inputs, dimensions),
+    }
+}

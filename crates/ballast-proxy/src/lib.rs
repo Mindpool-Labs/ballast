@@ -7,21 +7,29 @@
 //! loopback TCP, and returns a sanitized response with a signed, hash-chained receipt.
 //!
 //! With `HpkeMode` enabled, the request and response bodies travel as RFC 9180 HPKE envelopes.
+//! Chat, text completions, and embeddings share one admission path. Streams may be plaintext or
+//! HPKE-encrypted SSE with a durable signed receipt.
 
 mod chat;
+mod completions;
 mod config;
+mod embeddings;
 mod envelope;
 mod error;
 pub mod export;
 mod grant;
+mod hpke_stream;
+mod json_guard;
 pub mod kms;
 mod ledger;
 mod receipt;
 mod replay;
+mod route;
 mod router;
 mod server;
 mod sse;
 mod state;
+mod stream;
 mod upstream;
 
 pub use config::{HpkeMode, ProxyConfig, WeightSource};

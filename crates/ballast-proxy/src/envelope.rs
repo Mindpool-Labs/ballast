@@ -9,12 +9,14 @@
 use crate::receipt::sha256_hex;
 use crate::ProxyError;
 use ballast_core::schema::{
-    build_hpke_request_aad, build_hpke_response_aad, parse_json_no_duplicate_keys,
-    HpkeRequestEnvelopeV1, HpkeResponseEnvelopeV1, OipsLocalitySignalV1, HPKE_SCHEMA_VERSION,
+    build_hpke_request_aad, build_hpke_request_aad_v2, build_hpke_response_aad,
+    parse_json_no_duplicate_keys, HpkeRequestEnvelopeV1, HpkeResponseEnvelopeV1,
+    OipsLocalitySignalV1, HPKE_SCHEMA_VERSION,
 };
 use ballast_core::AssuranceTier;
 use ballast_crypto::hpke::{
-    open_once, setup_base_sender, RecipientSecretKey, SenderContext, HPKE_INFO_V1,
+    open_once, setup_base_sender, setup_base_stream_sender, RecipientSecretKey, SenderContext,
+    StreamSenderContext, HPKE_INFO_V1,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -99,7 +101,14 @@ pub(crate) fn check_window(
     }
 }
 
-/// Opens the request ciphertext and binds it to the envelope fields and the grant.
+/// Request AAD version for one route. `V1` is the chat route. `V2` binds the route path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestAad {
+    V1,
+    V2(&'static str),
+}
+
+/// Opens the request ciphertext and binds it to the envelope fields, the grant, and the route.
 ///
 /// # Errors
 /// Returns [`EnvelopeRejection::DecryptFailed`] on any AEAD or key failure, or
@@ -110,14 +119,25 @@ pub(crate) fn open_request(
     grant_id: &str,
     tier: AssuranceTier,
     max_plaintext_bytes: usize,
+    aad_version: RequestAad,
 ) -> Result<Zeroizing<Vec<u8>>, EnvelopeRejection> {
-    let aad = build_hpke_request_aad(
-        &parsed.request_id,
-        grant_id,
-        tier,
-        parsed.expires_at_unix,
-        &parsed.response_enc_pubkey,
-    )
+    let aad = match aad_version {
+        RequestAad::V1 => build_hpke_request_aad(
+            &parsed.request_id,
+            grant_id,
+            tier,
+            parsed.expires_at_unix,
+            &parsed.response_enc_pubkey,
+        ),
+        RequestAad::V2(path) => build_hpke_request_aad_v2(
+            path,
+            &parsed.request_id,
+            grant_id,
+            tier,
+            parsed.expires_at_unix,
+            &parsed.response_enc_pubkey,
+        ),
+    }
     .map_err(|_| EnvelopeRejection::Malformed)?;
     let plaintext = open_once(
         secret,
@@ -141,6 +161,16 @@ pub(crate) fn prepare_response(
     response_enc_pubkey: &[u8; 32],
 ) -> Result<([u8; 32], SenderContext), EnvelopeRejection> {
     setup_base_sender(response_enc_pubkey).map_err(|_| EnvelopeRejection::InvalidResponseKey)
+}
+
+/// Builds the response sender context for a streaming response, before any upstream work.
+///
+/// # Errors
+/// Returns [`EnvelopeRejection::InvalidResponseKey`] for a malformed or all-zero key.
+pub(crate) fn prepare_stream_response(
+    response_enc_pubkey: &[u8; 32],
+) -> Result<([u8; 32], StreamSenderContext), EnvelopeRejection> {
+    setup_base_stream_sender(response_enc_pubkey).map_err(|_| EnvelopeRejection::InvalidResponseKey)
 }
 
 /// Everything the response sealer needs. Built once per admitted HPKE request.
@@ -251,9 +281,71 @@ mod tests {
     }
 
     #[test]
+    fn v2_request_aad_is_bound_to_the_route_path() -> Result<(), Box<dyn std::error::Error>> {
+        let keypair = RecipientKeypair::generate()?;
+        let (_, response_pub) = ballast_crypto::hpke::generate_recipient_key()?;
+        let aad = build_hpke_request_aad_v2(
+            "/v1/completions",
+            "req.1",
+            GRANT,
+            AssuranceTier::ConfidentialCpu,
+            2_000,
+            &response_pub,
+        )?;
+        let (enc, ciphertext) = seal_once(
+            &keypair.public_key().public_key_bytes(),
+            HPKE_INFO_V1,
+            &aad,
+            b"hello",
+        )?;
+        let envelope = HpkeRequestEnvelopeV1 {
+            schema_version: HPKE_SCHEMA_VERSION.to_string(),
+            request_id: "req.1".to_string(),
+            expires_at_unix: 2_000,
+            enc_base64: STANDARD.encode(enc),
+            ciphertext_base64: STANDARD.encode(ciphertext),
+            response_enc_pubkey_base64: STANDARD.encode(response_pub),
+        };
+        let parsed =
+            parse_envelope(&serde_json::to_vec(&envelope)?).map_err(|e| format!("{e:?}"))?;
+        let ok = open_request(
+            keypair.secret(),
+            &parsed,
+            GRANT,
+            AssuranceTier::ConfidentialCpu,
+            64,
+            RequestAad::V2("/v1/completions"),
+        );
+        assert!(ok.is_ok());
+        let swapped = open_request(
+            keypair.secret(),
+            &parsed,
+            GRANT,
+            AssuranceTier::ConfidentialCpu,
+            64,
+            RequestAad::V2("/v1/embeddings"),
+        );
+        assert_eq!(swapped.err(), Some(EnvelopeRejection::DecryptFailed));
+        let chat = open_request(
+            keypair.secret(),
+            &parsed,
+            GRANT,
+            AssuranceTier::ConfidentialCpu,
+            64,
+            RequestAad::V1,
+        );
+        assert_eq!(chat.err(), Some(EnvelopeRejection::DecryptFailed));
+        Ok(())
+    }
+
+    #[test]
     fn all_zero_and_short_response_keys_are_refused_before_sealing() {
         assert_eq!(
             prepare_response(&[0u8; 32]).err(),
+            Some(EnvelopeRejection::InvalidResponseKey)
+        );
+        assert_eq!(
+            prepare_stream_response(&[0u8; 32]).err(),
             Some(EnvelopeRejection::InvalidResponseKey)
         );
     }
@@ -272,6 +364,7 @@ mod tests {
             GRANT,
             AssuranceTier::ConfidentialCpu,
             64,
+            RequestAad::V1,
         )
         .map_err(|e| format!("{e:?}"))?;
         assert_eq!(opened.as_slice(), b"hello");
@@ -284,7 +377,8 @@ mod tests {
                 &swapped,
                 GRANT,
                 AssuranceTier::ConfidentialCpu,
-                64
+                64,
+                RequestAad::V1,
             )
             .err(),
             Some(EnvelopeRejection::DecryptFailed)
@@ -304,7 +398,8 @@ mod tests {
                 &parsed,
                 GRANT,
                 AssuranceTier::ConfidentialCpu,
-                64
+                64,
+                RequestAad::V1,
             )
             .err(),
             Some(EnvelopeRejection::PlaintextTooLarge)

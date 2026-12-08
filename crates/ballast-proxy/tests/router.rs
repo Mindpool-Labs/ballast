@@ -48,10 +48,16 @@ async fn send(
 async fn unknown_routes_return_404_and_health_is_open() -> TestResult {
     let (state, _issuer, _w) = offline_state(|_| {})?;
     let app = ballast_proxy::build_router(state);
-    for uri in ["/v1/completions", "/admin", "/"] {
+    for uri in ["/v1/files", "/admin", "/"] {
         let (status, _, _) = send(&app, request(Method::GET, uri, None, Vec::new())?).await?;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
     }
+    let (status, _, _) = send(
+        &app,
+        request(Method::GET, "/v1/completions", None, Vec::new())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     let (status, _, _) = send(&app, request(Method::GET, "/healthz", None, Vec::new())?).await?;
     assert_eq!(status, StatusCode::OK);
     Ok(())
@@ -166,7 +172,7 @@ async fn model_and_stream_policy_are_enforced_before_dispatch() -> TestResult {
 }
 
 #[tokio::test]
-async fn stream_with_receipt_log_is_refused_and_log_holds_only_boot_record() -> TestResult {
+async fn stream_with_receipt_log_is_admitted_and_refunded_when_no_backend_listens() -> TestResult {
     let log_dir = tempfile::tempdir()?;
     let path = log_dir.path().to_path_buf();
     let (state, issuer, _w) = offline_state(move |config| config.receipt_log_dir = Some(path))?;
@@ -184,9 +190,9 @@ async fn stream_with_receipt_log_is_refused_and_log_holds_only_boot_record() -> 
         )?,
     )
     .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
     let parsed: Value = serde_json::from_slice(&body)?;
-    assert_eq!(parsed["error"]["type"], "stream_unsupported");
+    assert_eq!(parsed["error"]["type"], "upstream_unavailable");
 
     let file = std::fs::read_dir(log_dir.path())?
         .filter_map(Result::ok)

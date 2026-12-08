@@ -30,7 +30,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
 
 /// Maximum CLI input file size read into memory (1 MiB).
 pub(crate) const MAX_CLI_FILE_BYTES: u64 = 1024 * 1024;
@@ -74,6 +76,8 @@ pub enum AttestClientError {
     PinSpkiMismatch,
     #[error("HTTP request failed: {0}")]
     Http(String),
+    #[error("HTTP redirects are disallowed (HTTP {0})")]
+    RedirectDisallowed(StatusCode),
     #[error("attestation endpoint returned HTTP {0}")]
     HttpStatus(StatusCode),
     #[error("attestation response exceeded size limit")]
@@ -112,14 +116,14 @@ pub enum AttestClientError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedHttpsUrl {
-    host: String,
-    port: u16,
-    path: String,
-    host_header: String,
+pub(crate) struct ParsedHttpsUrl {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) path: String,
+    pub(crate) host_header: String,
 }
 
-fn parse_https_url(raw: &str) -> Result<ParsedHttpsUrl, AttestClientError> {
+pub(crate) fn parse_https_url(raw: &str) -> Result<ParsedHttpsUrl, AttestClientError> {
     let rest = raw
         .strip_prefix("https://")
         .ok_or(AttestClientError::NonHttpsUrl)?;
@@ -235,6 +239,33 @@ fn generate_nonce_hex() -> Result<String, AttestClientError> {
     Ok(hex::encode(bytes))
 }
 
+/// Reads up to `max_bytes` from `reader` using `std::io::Read::take` into a zeroizing buffer,
+/// failing closed if larger.
+pub(crate) fn read_reader_capped<R: std::io::Read>(
+    reader: R,
+    max_bytes: u64,
+) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let limit = max_bytes.saturating_add(1);
+    let mut buf = Zeroizing::new(Vec::new());
+    reader.take(limit).read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).is_ok_and(|len| len > max_bytes) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "input exceeded 1 MiB size limit",
+        ));
+    }
+    Ok(buf)
+}
+
+/// Reads up to `max_bytes` from `path` into a zeroizing buffer, failing closed if larger.
+pub(crate) fn read_file_capped_zeroizing(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    read_reader_capped(file, max_bytes)
+}
+
 /// Reads up to `max_bytes` from `path` using `std::io::Read::take`, failing closed if larger.
 pub(crate) fn read_file_capped(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
@@ -250,7 +281,7 @@ pub(crate) fn read_file_capped(path: &Path, max_bytes: u64) -> std::io::Result<V
     Ok(buf)
 }
 
-fn load_root_store(ca_cert_path: &Path) -> Result<RootCertStore, AttestClientError> {
+pub(crate) fn load_root_store(ca_cert_path: &Path) -> Result<RootCertStore, AttestClientError> {
     let pem_bytes = read_file_capped(ca_cert_path, MAX_CLI_FILE_BYTES)
         .map_err(|err| AttestClientError::CaCertIo(err.to_string()))?;
     let mut reader = pem_bytes.as_slice();
@@ -273,12 +304,85 @@ fn load_root_store(ca_cert_path: &Path) -> Result<RootCertStore, AttestClientErr
 
 fn build_tls13_client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, AttestClientError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| AttestClientError::TlsConfig(err.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    config.enable_early_data = false;
     Ok(Arc::new(config))
+}
+
+/// Verified TLS 1.3 connection pinned to an optional leaf SPKI SHA-256 digest.
+#[derive(Debug)]
+pub(crate) struct PinnedTlsConnection {
+    pub(crate) parsed: ParsedHttpsUrl,
+    pub(crate) stream: TlsStream<TcpStream>,
+    pub(crate) peer_spki_sha256: String,
+}
+
+/// Connects over TLS 1.3-only HTTPS (no session resumption, no 0-RTT early data), validates the
+/// certificate chain and hostname against `roots`, and checks the leaf SPKI SHA-256 digest in
+/// constant time before returning.
+pub(crate) async fn connect_pinned(
+    url: &str,
+    roots: RootCertStore,
+    spki_pin_sha256: Option<&str>,
+    io_timeout: Duration,
+) -> Result<PinnedTlsConnection, AttestClientError> {
+    let parsed = parse_https_url(url)?;
+    if let Some(pin) = spki_pin_sha256 {
+        if !is_valid_sha256_hex(pin) {
+            return Err(AttestClientError::InvalidPinSpki);
+        }
+    }
+
+    let client_config = build_tls13_client_config(roots)?;
+    let server_name = ServerName::try_from(parsed.host.clone())
+        .map_err(|_| AttestClientError::InvalidUrl("invalid TLS server name"))?;
+
+    tokio::time::timeout(io_timeout, async {
+        let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port))
+            .await
+            .map_err(|err| AttestClientError::Connect(err.to_string()))?;
+
+        let connector = TlsConnector::from(client_config);
+        let tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|err| AttestClientError::TlsHandshake(err.to_string()))?;
+
+        let peer_spki_sha256 = {
+            let (_, session) = tls_stream.get_ref();
+            if session.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
+                return Err(AttestClientError::TlsHandshake(
+                    "negotiated protocol is not TLS 1.3".to_owned(),
+                ));
+            }
+            let peer_certs = session
+                .peer_certificates()
+                .ok_or(AttestClientError::MissingPeerCertificate)?;
+            let leaf = peer_certs
+                .first()
+                .ok_or(AttestClientError::MissingPeerCertificate)?;
+            compute_spki_sha256_from_der(leaf.as_ref())?
+        };
+
+        if let Some(pin) = spki_pin_sha256 {
+            if !ballast_crypto::constant_time_eq(peer_spki_sha256.as_bytes(), pin.as_bytes()) {
+                return Err(AttestClientError::PinSpkiMismatch);
+            }
+        }
+
+        Ok(PinnedTlsConnection {
+            parsed,
+            stream: tls_stream,
+            peer_spki_sha256,
+        })
+    })
+    .await
+    .map_err(|_| AttestClientError::Timeout)?
 }
 
 /// CLI file paths used to construct an [`OfflinePkiConfig`].
@@ -399,7 +503,7 @@ pub struct AttestVerifyOptions {
     pub pki_config: Option<OfflinePkiConfig>,
 }
 
-fn wall_clock_unix() -> Result<u64, AttestClientError> {
+pub(crate) fn wall_clock_unix() -> Result<u64, AttestClientError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -439,6 +543,27 @@ pub async fn fetch_and_verify_attestation_with_options(
     pin_spki: Option<&str>,
     options: &AttestVerifyOptions,
 ) -> Result<AttestationBundleV1, AttestClientError> {
+    fetch_and_verify_attestation_with_timeout(
+        url,
+        nonce,
+        ca_cert,
+        pin_spki,
+        options,
+        ATTEST_IO_TIMEOUT,
+    )
+    .await
+}
+
+/// Connects over TLS 1.3-only `HTTPS` with caller-supplied timeout, fetches
+/// `/.well-known/attestation`, and verifies the bundle according to [`AttestVerifyOptions`].
+pub(crate) async fn fetch_and_verify_attestation_with_timeout(
+    url: &str,
+    nonce: Option<&str>,
+    ca_cert: Option<&Path>,
+    pin_spki: Option<&str>,
+    options: &AttestVerifyOptions,
+    io_timeout: Duration,
+) -> Result<AttestationBundleV1, AttestClientError> {
     if (options.require_pki || options.min_tier == Some(AssuranceTier::ConfidentialGpu))
         && options.pki_config.is_none()
     {
@@ -448,8 +573,6 @@ pub async fn fetch_and_verify_attestation_with_options(
         )
         .into());
     }
-
-    let parsed = parse_https_url(url)?;
 
     let expected_nonce = match nonce {
         Some(supplied) => {
@@ -461,48 +584,15 @@ pub async fn fetch_and_verify_attestation_with_options(
         None => generate_nonce_hex()?,
     };
 
-    if let Some(pin) = pin_spki {
-        if !is_valid_sha256_hex(pin) {
-            return Err(AttestClientError::InvalidPinSpki);
-        }
-    }
-
     let ca_path = ca_cert.ok_or(AttestClientError::MissingCaCert)?;
     let roots = load_root_store(ca_path)?;
-    let client_config = build_tls13_client_config(roots)?;
+    let conn = connect_pinned(url, roots, pin_spki, io_timeout).await?;
 
-    let server_name = ServerName::try_from(parsed.host.clone())
-        .map_err(|_| AttestClientError::InvalidUrl("invalid TLS server name"))?;
+    tokio::time::timeout(io_timeout, async {
+        let live_peer_spki_sha256 = conn.peer_spki_sha256;
+        let parsed = conn.parsed;
 
-    tokio::time::timeout(ATTEST_IO_TIMEOUT, async {
-        let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port))
-            .await
-            .map_err(|err| AttestClientError::Connect(err.to_string()))?;
-
-        let connector = TlsConnector::from(client_config);
-        let tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|err| AttestClientError::TlsHandshake(err.to_string()))?;
-
-        let live_peer_spki_sha256 = {
-            let (_, session) = tls_stream.get_ref();
-            let peer_certs = session
-                .peer_certificates()
-                .ok_or(AttestClientError::MissingPeerCertificate)?;
-            let leaf = peer_certs
-                .first()
-                .ok_or(AttestClientError::MissingPeerCertificate)?;
-            compute_spki_sha256_from_der(leaf.as_ref())?
-        };
-
-        if let Some(pin) = pin_spki {
-            if live_peer_spki_sha256 != pin {
-                return Err(AttestClientError::PinSpkiMismatch);
-            }
-        }
-
-        let io = TokioIo::new(tls_stream);
+        let io = TokioIo::new(conn.stream);
         let (mut sender, conn) = http1::handshake(io)
             .await
             .map_err(|err| AttestClientError::Http(err.to_string()))?;
@@ -526,6 +616,10 @@ pub async fn fetch_and_verify_attestation_with_options(
             .map_err(|err| AttestClientError::Http(err.to_string()))?;
 
         let status = response.status();
+        if status.is_redirection() {
+            conn_task.abort();
+            return Err(AttestClientError::RedirectDisallowed(status));
+        }
         if status != StatusCode::OK {
             conn_task.abort();
             return Err(AttestClientError::HttpStatus(status));
@@ -587,11 +681,14 @@ fn verify_bundle_checks_with_options(
     if bundle.nonce != expected_nonce {
         return Err(AttestClientError::NonceMismatch);
     }
-    if bundle.tls_spki_sha256 != live_peer_spki_sha256 {
+    if !ballast_crypto::constant_time_eq(
+        bundle.tls_spki_sha256.as_bytes(),
+        live_peer_spki_sha256.as_bytes(),
+    ) {
         return Err(AttestClientError::LiveSpkiMismatch);
     }
     if let Some(pin) = pin_spki {
-        if live_peer_spki_sha256 != pin {
+        if !ballast_crypto::constant_time_eq(live_peer_spki_sha256.as_bytes(), pin.as_bytes()) {
             return Err(AttestClientError::PinSpkiMismatch);
         }
     }
@@ -2457,6 +2554,52 @@ mod tests {
         )
         .is_err());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_pinned_enforces_tls13_constant_time_pin_and_https_only(
+    ) -> Result<(), Box<dyn Error>> {
+        let (addr, spki, _wdir, server_handle) = spawn_test_attest_server(false).await?;
+        let tmp = tempfile::tempdir()?;
+        let ca_path = tmp.path().join("ca.pem");
+        std::fs::write(&ca_path, CA_PEM)?;
+
+        let insecure_url = format!("http://localhost:{}", addr.port());
+        let roots_http = load_root_store(&ca_path)?;
+        assert!(matches!(
+            connect_pinned(
+                &insecure_url,
+                roots_http,
+                Some(&spki),
+                Duration::from_secs(5)
+            )
+            .await,
+            Err(AttestClientError::NonHttpsUrl)
+        ));
+
+        let tls_url = format!("https://localhost:{}", addr.port());
+        let roots_bad_pin = load_root_store(&ca_path)?;
+        let wrong_pin = "0".repeat(64);
+        assert!(matches!(
+            connect_pinned(
+                &tls_url,
+                roots_bad_pin,
+                Some(&wrong_pin),
+                Duration::from_secs(5)
+            )
+            .await,
+            Err(AttestClientError::PinSpkiMismatch)
+        ));
+
+        let roots_ok = load_root_store(&ca_path)?;
+        let conn = connect_pinned(&tls_url, roots_ok, Some(&spki), Duration::from_secs(5)).await?;
+        assert_eq!(conn.peer_spki_sha256, spki);
+        assert_eq!(
+            conn.stream.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        server_handle.abort();
         Ok(())
     }
 }

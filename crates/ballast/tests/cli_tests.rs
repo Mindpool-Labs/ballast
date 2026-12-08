@@ -1708,3 +1708,545 @@ fn cli_serve_rejects_invalid_kms_and_oags_export_flag_combinations() -> Result<(
 
     Ok(())
 }
+
+#[test]
+fn cli_request_and_chat_help_expose_flags_without_raw_argv_secrets() -> Result<(), Box<dyn Error>> {
+    let req_out = Command::new(ballast_bin())
+        .args(["request", "--help"])
+        .output()?;
+    assert!(req_out.status.success());
+    let req_help = String::from_utf8(req_out.stdout)?;
+    for flag in [
+        "--url",
+        "--endpoint",
+        "--model",
+        "--prompt-file",
+        "--system-file",
+        "--prompt-stdin",
+        "--body-file",
+        "--max-tokens",
+        "--stream",
+        "--grant-file",
+        "--plaintext",
+        "--no-verify-receipt",
+        "--timeout-secs",
+        "--ca-cert",
+        "--pin-spki",
+        "--min-tier",
+        "--require-pki",
+        "--policy-file",
+    ] {
+        assert!(req_help.contains(flag), "missing request flag {flag}");
+    }
+    assert!(req_help.contains("--endpoint <"));
+    assert!(!req_help.contains("--prompt "));
+    assert!(!req_help.contains("--system "));
+    assert!(!req_help.contains("--grant "));
+
+    let chat_out = Command::new(ballast_bin())
+        .args(["chat", "--help"])
+        .output()?;
+    assert!(chat_out.status.success());
+    let chat_help = String::from_utf8(chat_out.stdout)?;
+    assert!(chat_help.contains("--prompt-file"));
+    assert!(chat_help.contains("--stream"));
+    assert!(!chat_help.contains("--endpoint <"));
+    Ok(())
+}
+
+async fn spawn_request_e2e_server(
+) -> Result<(SocketAddr, String, String, tokio::task::JoinHandle<()>), Box<dyn Error>> {
+    use ballast_core::schema::GRANT_SCHEMA_VERSION;
+    use ballast_crypto::receipt::sign_grant_envelope;
+
+    let tls = build_tls_server_config(LEAF_PEM, LEAF_KEY_PEM, false)?;
+    let spki = tls.spki_sha256().to_owned();
+    let signer = Arc::new(Ed25519Keypair::generate()?);
+    let issuer = Ed25519Keypair::generate()?;
+    let server_hpke = Arc::new(RecipientKeypair::generate()?);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+
+    let grant_id = "grt_cli_req_1".to_owned();
+    let raw_grant = serde_json::to_vec(&serde_json::json!({
+        "schema_version": GRANT_SCHEMA_VERSION,
+        "grant_id": grant_id,
+        "tenant_id": "tenant-cli",
+        "issuer_id": "issuer-cli",
+        "audience": signer.verifying_key_sha256_hex(),
+        "allowed_models": ["meta-llama-3-8b"],
+        "min_assurance_tier": "sovereign-local",
+        "max_prompt_tokens": 4096,
+        "max_completion_tokens": 512,
+        "max_total_tokens_budget": 10_000,
+        "not_before_unix": now.saturating_sub(60),
+        "expires_at_unix": now.saturating_add(3600),
+    }))?;
+    let grant_token = sign_grant_envelope(&issuer, &raw_grant)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let acceptor = TlsAcceptor::from(Arc::clone(tls.config()));
+    let spki_loop = spki.clone();
+    let grant_id_loop = grant_id.clone();
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let signer = Arc::clone(&signer);
+            let server_hpke = Arc::clone(&server_hpke);
+            let spki = spki_loop.clone();
+            let grant_id = grant_id_loop.clone();
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let io = TokioIo::new(tls_stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let signer = Arc::clone(&signer);
+                    let server_hpke = Arc::clone(&server_hpke);
+                    let spki = spki.clone();
+                    let grant_id = grant_id.clone();
+                    async move {
+                        handle_request_e2e_http(req, &signer, &server_hpke, &spki, &grant_id).await
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    Ok((addr, spki, grant_token, server_handle))
+}
+
+fn build_e2e_bundle(
+    signer: &Ed25519Keypair,
+    server_hpke: &RecipientKeypair,
+    spki: &str,
+    query: &str,
+    now: u64,
+) -> AttestationBundleV1 {
+    use ballast_core::schema::{AttestationBundlePayloadV1, ATTESTATION_SCHEMA_VERSION};
+    use ballast_crypto::receipt::sign_attestation;
+
+    let bundle_payload = AttestationBundlePayloadV1 {
+        schema_version: ATTESTATION_SCHEMA_VERSION.to_owned(),
+        assurance_tier: AssuranceTier::SovereignLocal,
+        hardware_tee: "none".to_owned(),
+        fips_mode: false,
+        weight_verification: WeightVerificationMode::MeasuredLocalDir,
+        model_id: "meta-llama-3-8b".to_owned(),
+        image_digest: None,
+        model_manifest_sha256: "b".repeat(64),
+        tls_spki_sha256: spki.to_owned(),
+        hpke_public_key_base64: Some(server_hpke.public_key().public_key_base64()),
+        receipt_verifying_key_base64: signer.verifying_key_base64(),
+        nonce: query
+            .strip_prefix("nonce=")
+            .unwrap_or("00112233445566778899aabbccddeeff")
+            .to_owned(),
+        issued_at_unix: now,
+        tee_quote_base64: None,
+        gpu_attestation: None,
+        additional_gpu_attestations: None,
+    };
+    let sig = sign_attestation(signer, &bundle_payload).unwrap_or_default();
+    bundle_payload.into_signed(sig)
+}
+
+async fn handle_request_e2e_http(
+    req: Request<hyper::body::Incoming>,
+    signer: &Ed25519Keypair,
+    server_hpke: &RecipientKeypair,
+    spki: &str,
+    grant_id: &str,
+) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
+    use ballast_core::schema::{
+        build_hpke_request_aad, build_hpke_request_aad_v2, HpkeRequestEnvelopeV1,
+    };
+    use ballast_crypto::hpke::{open_once, HPKE_INFO_V1};
+    use http_body_util::BodyExt as _;
+
+    let path = req.uri().path().to_owned();
+    let query = req.uri().query().unwrap_or("").to_owned();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1_765_200_000, |d| d.as_secs());
+    let bundle = build_e2e_bundle(signer, server_hpke, spki, &query, now);
+
+    if path == "/.well-known/attestation" {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&bundle).unwrap_or_default(),
+            )));
+    }
+
+    let Ok(collected) = req.into_body().collect().await else {
+        return e2e_error_response(StatusCode::BAD_REQUEST);
+    };
+    let Ok(env): Result<HpkeRequestEnvelopeV1, _> =
+        parse_json_no_duplicate_keys(&collected.to_bytes())
+    else {
+        return e2e_error_response(StatusCode::BAD_REQUEST);
+    };
+    let Ok(req_enc_bytes) = STANDARD.decode(&env.enc_base64) else {
+        return e2e_error_response(StatusCode::BAD_REQUEST);
+    };
+    let Ok(req_enc): Result<[u8; 32], _> = req_enc_bytes.try_into() else {
+        return e2e_error_response(StatusCode::BAD_REQUEST);
+    };
+    let Ok(resp_pk_bytes) = STANDARD.decode(&env.response_enc_pubkey_base64) else {
+        return e2e_error_response(StatusCode::BAD_REQUEST);
+    };
+    let Ok(resp_pk): Result<[u8; 32], _> = resp_pk_bytes.try_into() else {
+        return e2e_error_response(StatusCode::BAD_REQUEST);
+    };
+    let Ok(req_ct) = STANDARD.decode(&env.ciphertext_base64) else {
+        return e2e_error_response(StatusCode::BAD_REQUEST);
+    };
+
+    let aad = if path == "/v1/chat/completions" {
+        build_hpke_request_aad(
+            &env.request_id,
+            grant_id,
+            AssuranceTier::SovereignLocal,
+            env.expires_at_unix,
+            &resp_pk,
+        )
+    } else {
+        build_hpke_request_aad_v2(
+            &path,
+            &env.request_id,
+            grant_id,
+            AssuranceTier::SovereignLocal,
+            env.expires_at_unix,
+            &resp_pk,
+        )
+    };
+    let Ok(aad) = aad else {
+        return e2e_error_response(StatusCode::BAD_REQUEST);
+    };
+    if open_once(server_hpke.secret(), &req_enc, HPKE_INFO_V1, &aad, &req_ct).is_err() {
+        return e2e_error_response(StatusCode::BAD_REQUEST);
+    }
+
+    if path == "/v1/embeddings" {
+        build_e2e_embeddings_response(
+            signer,
+            &env.request_id,
+            grant_id,
+            &bundle.model_manifest_sha256,
+            &req_enc,
+            &resp_pk,
+            now,
+        )
+    } else {
+        build_e2e_chat_stream_response(
+            signer,
+            &env.request_id,
+            grant_id,
+            &bundle.model_manifest_sha256,
+            &req_enc,
+            &resp_pk,
+            now,
+        )
+    }
+}
+
+fn e2e_error_response(status: StatusCode) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
+    Response::builder()
+        .status(status)
+        .body(Full::new(Bytes::new()))
+}
+
+fn build_e2e_embeddings_response(
+    signer: &Ed25519Keypair,
+    request_id: &str,
+    grant_id: &str,
+    manifest_sha: &str,
+    req_enc: &[u8; 32],
+    resp_pk: &[u8; 32],
+    now: u64,
+) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
+    use ballast_core::schema::{
+        build_hpke_response_aad, HpkeResponseEnvelopeV1, HPKE_MEDIA_TYPE, HPKE_SCHEMA_VERSION,
+    };
+    use ballast_crypto::hpke::{seal_once, HPKE_INFO_V1};
+    use ballast_crypto::sha256_hex;
+
+    let resp_json = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"meta-llama-3-8b","usage":{"prompt_tokens":2,"total_tokens":2}}"#;
+    let Ok(resp_aad) =
+        build_hpke_response_aad(request_id, grant_id, AssuranceTier::SovereignLocal, req_enc)
+    else {
+        return e2e_error_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let Ok((resp_enc, resp_ct)) = seal_once(resp_pk, HPKE_INFO_V1, &resp_aad, resp_json) else {
+        return e2e_error_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let mut d_in = Vec::new();
+    d_in.extend_from_slice(&resp_enc);
+    d_in.extend_from_slice(&resp_ct);
+    let r_payload = InferenceReceiptPayloadV1 {
+        schema_version: RECEIPT_SCHEMA_VERSION.to_owned(),
+        seq: 1,
+        prev_receipt_sha256: None,
+        receipt_id: "rcp_emb_1".to_owned(),
+        request_id: request_id.to_owned(),
+        grant_id: grant_id.to_owned(),
+        tenant_id_hmac: "a".repeat(64),
+        model_id: "meta-llama-3-8b".to_owned(),
+        weight_verification: WeightVerificationMode::MeasuredLocalDir,
+        model_manifest_sha256: manifest_sha.to_owned(),
+        assurance_tier: AssuranceTier::SovereignLocal,
+        fips_mode: false,
+        reserved_tokens: 64,
+        prompt_tokens: Some(2),
+        completion_tokens: Some(0),
+        outcome: ReceiptOutcome::Succeeded,
+        response_envelope_sha256: Some(sha256_hex(&d_in)),
+        issued_at_unix: now,
+    };
+    let r_sig = sign_receipt(signer, &r_payload).unwrap_or_default();
+    let receipt = r_payload.into_signed(r_sig);
+    let out_env = HpkeResponseEnvelopeV1 {
+        schema_version: HPKE_SCHEMA_VERSION.to_owned(),
+        request_id: request_id.to_owned(),
+        enc_base64: STANDARD.encode(resp_enc),
+        ciphertext_base64: STANDARD.encode(resp_ct),
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HPKE_MEDIA_TYPE)
+        .header(
+            "x-oags-receipt",
+            serde_json::to_string(&receipt).unwrap_or_default(),
+        )
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(&out_env).unwrap_or_default(),
+        )))
+}
+
+fn build_e2e_chat_stream_response(
+    signer: &Ed25519Keypair,
+    request_id: &str,
+    grant_id: &str,
+    manifest_sha: &str,
+    req_enc: &[u8; 32],
+    resp_pk: &[u8; 32],
+    now: u64,
+) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
+    use ballast_core::schema::{
+        build_hpke_stream_aad_prefix, HpkeStreamChunkV1, HPKE_STREAM_SCHEMA_VERSION,
+    };
+    use ballast_crypto::hpke::{setup_base_stream_sender, HpkeStreamDigest};
+
+    let Ok((resp_enc, mut sender)) = setup_base_stream_sender(resp_pk) else {
+        return e2e_error_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let Ok(aad_prefix) =
+        build_hpke_stream_aad_prefix(request_id, grant_id, AssuranceTier::SovereignLocal, req_enc)
+    else {
+        return e2e_error_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let mut digest = HpkeStreamDigest::new(&resp_enc);
+    let mut sse_body = Vec::new();
+    if let Ok((s0, ct0)) = sender.seal_chunk(
+        &aad_prefix,
+        b":   \ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        false,
+    ) {
+        let _ = digest.update(s0, false, &ct0);
+        let c0 = HpkeStreamChunkV1 {
+            schema_version: HPKE_STREAM_SCHEMA_VERSION.to_owned(),
+            seq: s0,
+            fin: false,
+            ciphertext_base64: STANDARD.encode(ct0),
+        };
+        sse_body.extend_from_slice(b"event: hpke_chunk\ndata: ");
+        sse_body.extend_from_slice(&serde_json::to_vec(&c0).unwrap_or_default());
+        sse_body.extend_from_slice(b"\n\n");
+    }
+    if let Ok((s1, ct1)) = sender.seal_chunk(&aad_prefix, b"data: [DONE]\n\n", true) {
+        let _ = digest.update(s1, true, &ct1);
+        let c1 = HpkeStreamChunkV1 {
+            schema_version: HPKE_STREAM_SCHEMA_VERSION.to_owned(),
+            seq: s1,
+            fin: true,
+            ciphertext_base64: STANDARD.encode(ct1),
+        };
+        sse_body.extend_from_slice(b"event: hpke_chunk\ndata: ");
+        sse_body.extend_from_slice(&serde_json::to_vec(&c1).unwrap_or_default());
+        sse_body.extend_from_slice(b"\n\n");
+    }
+    let r_payload = InferenceReceiptPayloadV1 {
+        schema_version: RECEIPT_SCHEMA_VERSION.to_owned(),
+        seq: 1,
+        prev_receipt_sha256: None,
+        receipt_id: "rcp_chat_1".to_owned(),
+        request_id: request_id.to_owned(),
+        grant_id: grant_id.to_owned(),
+        tenant_id_hmac: "a".repeat(64),
+        model_id: "meta-llama-3-8b".to_owned(),
+        weight_verification: WeightVerificationMode::MeasuredLocalDir,
+        model_manifest_sha256: manifest_sha.to_owned(),
+        assurance_tier: AssuranceTier::SovereignLocal,
+        fips_mode: false,
+        reserved_tokens: 64,
+        prompt_tokens: Some(4),
+        completion_tokens: Some(2),
+        outcome: ReceiptOutcome::Succeeded,
+        response_envelope_sha256: digest.finalize_hex().ok(),
+        issued_at_unix: now,
+    };
+    let r_sig = sign_receipt(signer, &r_payload).unwrap_or_default();
+    let receipt = r_payload.into_signed(r_sig);
+    sse_body.extend_from_slice(b"event: oags_receipt\ndata: ");
+    sse_body.extend_from_slice(&serde_json::to_vec(&receipt).unwrap_or_default());
+    sse_body.extend_from_slice(b"\n\n");
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header("x-ballast-hpke-stream", "1")
+        .header("x-ballast-hpke-response-enc", STANDARD.encode(resp_enc))
+        .body(Full::new(Bytes::from(sse_body)))
+}
+
+async fn run_cli_async(
+    args: Vec<String>,
+    grant_env: Option<String>,
+    stdin_bytes: Option<Vec<u8>>,
+) -> Result<std::process::Output, Box<dyn Error>> {
+    use std::io::Write as _;
+
+    let out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(ballast_bin());
+        cmd.args(&args);
+        if let Some(grant) = grant_env {
+            cmd.env("BALLAST_OAGS_GRANT", grant);
+        }
+        if let Some(input) = stdin_bytes {
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&input)?;
+            }
+            child.wait_with_output()
+        } else {
+            cmd.output()
+        }
+    })
+    .await??;
+    Ok(out)
+}
+
+#[tokio::test]
+async fn cli_request_and_chat_e2e_hpke_single_shot_stream_and_fail_closed(
+) -> Result<(), Box<dyn Error>> {
+    let (addr, spki, grant_token, server_handle) = spawn_request_e2e_server().await?;
+    let tmp = tempfile::tempdir()?;
+    let ca_path = tmp.path().join("ca.pem");
+    let grant_path = tmp.path().join("grant.tok");
+    let prompt_path = tmp.path().join("prompt.txt");
+    std::fs::write(&ca_path, CA_PEM)?;
+    std::fs::write(&grant_path, &grant_token)?;
+    std::fs::write(&prompt_path, "embed this")?;
+
+    let base_url = format!("https://localhost:{}", addr.port());
+    let ca_str = ca_path.to_string_lossy().into_owned();
+    let grant_str = grant_path.to_string_lossy().into_owned();
+    let prompt_str = prompt_path.to_string_lossy().into_owned();
+
+    let emb_out = run_cli_async(
+        vec![
+            "request".into(),
+            "--url".into(),
+            base_url.clone(),
+            "--endpoint".into(),
+            "embeddings".into(),
+            "--model".into(),
+            "meta-llama-3-8b".into(),
+            "--prompt-file".into(),
+            prompt_str.clone(),
+            "--grant-file".into(),
+            grant_str.clone(),
+            "--ca-cert".into(),
+            ca_str.clone(),
+            "--pin-spki".into(),
+            spki.clone(),
+        ],
+        None,
+        None,
+    )
+    .await?;
+    assert!(
+        emb_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&emb_out.stderr)
+    );
+    let emb_json: Value = serde_json::from_slice(&emb_out.stdout)?;
+    assert_eq!(emb_json.get("object").and_then(Value::as_str), Some("list"));
+
+    let chat_out = run_cli_async(
+        vec![
+            "chat".into(),
+            "--url".into(),
+            base_url.clone(),
+            "--model".into(),
+            "meta-llama-3-8b".into(),
+            "--prompt-stdin".into(),
+            "--stream".into(),
+            "--ca-cert".into(),
+            ca_str.clone(),
+            "--pin-spki".into(),
+            spki.clone(),
+        ],
+        Some(grant_token),
+        Some(b"hello chat".to_vec()),
+    )
+    .await?;
+    assert!(
+        chat_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&chat_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(chat_out.stdout)?,
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+    );
+
+    let emb_stream_fail = run_cli_async(
+        vec![
+            "request".into(),
+            "--url".into(),
+            base_url,
+            "--endpoint".into(),
+            "embeddings".into(),
+            "--model".into(),
+            "meta-llama-3-8b".into(),
+            "--prompt-file".into(),
+            prompt_str,
+            "--stream".into(),
+            "--grant-file".into(),
+            grant_str,
+            "--ca-cert".into(),
+            ca_str,
+            "--pin-spki".into(),
+            spki,
+        ],
+        None,
+        None,
+    )
+    .await?;
+    assert!(!emb_stream_fail.status.success());
+    assert!(emb_stream_fail.stdout.is_empty());
+
+    server_handle.abort();
+    Ok(())
+}

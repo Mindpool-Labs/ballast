@@ -235,14 +235,24 @@ async fn only_allowlisted_routes_are_served() -> TestResult {
         |_| {},
     )
     .await?;
-    for (method, path) in [
-        (Method::GET, "/v1/completions"),
-        (Method::POST, "/v1/completions"),
-        (Method::GET, "/admin"),
-    ] {
+    for (method, path) in [(Method::GET, "/v1/files"), (Method::GET, "/admin")] {
         let reply = https(booted.addr, &booted.ca_der, method, path, &[], Vec::new()).await?;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path} must be 404");
     }
+    let get_completions = https(
+        booted.addr,
+        &booted.ca_der,
+        Method::GET,
+        "/v1/completions",
+        &[],
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(
+        get_completions.status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "GET /v1/completions must be 405"
+    );
     let health = https(
         booted.addr,
         &booted.ca_der,
@@ -496,7 +506,7 @@ async fn streamed_response_is_sanitized_and_ends_with_receipt() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn durable_receipt_log_rejects_stream_and_fsyncs_before_response() -> TestResult {
+async fn durable_receipt_log_fsyncs_before_response() -> TestResult {
     let log_dir = tempfile::tempdir()?;
     std::fs::set_permissions(log_dir.path(), std::fs::Permissions::from_mode(0o700))?;
     let dir = log_dir.path().to_path_buf();
@@ -509,11 +519,6 @@ async fn durable_receipt_log_rejects_stream_and_fsyncs_before_response() -> Test
     .await?;
     let key = attested_key(&booted).await?;
     let envelope = booted.grant("tenant-log")?;
-
-    let mut streaming = chat_body();
-    streaming["stream"] = json!(true);
-    let rejected = chat(&booted, &envelope, &streaming).await?;
-    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
 
     let reply = chat(&booted, &envelope, &chat_body()).await?;
     assert_eq!(reply.status, StatusCode::OK);

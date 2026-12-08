@@ -89,7 +89,7 @@ async fn plaintext_json_is_415_over_tls_when_hpke_is_required() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn replayed_envelope_over_tls_is_409_and_hpke_requests_are_not_stream() -> TestResult {
+async fn replayed_envelope_over_tls_is_409_and_hpke_stream_is_served() -> TestResult {
     let booted = boot(
         BackendKind::Vllm,
         Transport::Uds,
@@ -139,6 +139,20 @@ async fn replayed_envelope_over_tls_is_409_and_hpke_requests_are_not_stream() ->
         &streaming,
     )
     .await?;
-    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.status, StatusCode::OK);
+    assert_eq!(
+        refused
+            .headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    assert_eq!(
+        refused
+            .headers
+            .get("x-ballast-hpke-stream")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
     Ok(())
 }

@@ -16,6 +16,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
 use tokio_rustls::rustls::{CipherSuite, SupportedCipherSuite};
 
@@ -203,6 +204,33 @@ impl ProxyState {
     }
 }
 
+/// Settles one reservation on a blocking thread, so the durable `fsync` never stalls the reactor.
+///
+/// The permit moves into the same blocking task and drops only after settlement finishes. The
+/// concurrency bound therefore covers the durable write.
+///
+/// # Errors
+/// Returns [`ProxyError`] when the receipt cannot be signed or durably appended, or when the
+/// blocking task fails.
+pub(crate) async fn settle_blocking(
+    settlement: Settlement,
+    permit: Option<OwnedSemaphorePermit>,
+    outcome: ballast_core::schema::ReceiptOutcome,
+    usage: Option<crate::chat::UpstreamUsage>,
+    response_envelope_sha256: Option<String>,
+) -> Result<InferenceReceiptV1, ProxyError> {
+    let joined = tokio::task::spawn_blocking(move || {
+        let result = settlement.finish_with_envelope(outcome, usage, response_envelope_sha256);
+        drop(permit);
+        result
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(_) => Err(ProxyError::Internal("settlement task failed")),
+    }
+}
+
 /// Settles one admitted reservation exactly once.
 ///
 /// Dropping it without calling [`Settlement::finish`] (for example, a client disconnect mid-stream)
@@ -251,6 +279,7 @@ impl Settlement {
     ///
     /// # Errors
     /// Returns [`ProxyError`] when the receipt cannot be signed or durably appended.
+    #[cfg(test)]
     pub(crate) fn finish(
         self,
         outcome: ReceiptOutcome,
@@ -311,13 +340,22 @@ impl Drop for Settlement {
         if let Some(ctx) = self.ctx.take() {
             // The full charge is kept. The receipt is best effort because no response is pending.
             // `issue_receipt` enqueues to OAGS export strictly after durable append succeeds.
-            let _ = ctx.state.issue_receipt(
-                &ctx.base,
-                ctx.reserved,
-                None,
-                ReceiptOutcome::ClientAborted,
-                None,
-            );
+            // Offload to a blocking thread whenever a Tokio runtime is active so durable fsync
+            // never stalls an async worker (whether dropped before upstream headers or mid-stream).
+            let issue = move || {
+                let _ = ctx.state.issue_receipt(
+                    &ctx.base,
+                    ctx.reserved,
+                    None,
+                    ReceiptOutcome::ClientAborted,
+                    None,
+                );
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let _detached = handle.spawn_blocking(issue);
+            } else {
+                issue();
+            }
         }
     }
 }
