@@ -2,8 +2,16 @@
 
 //! Ballast CLI entrypoint.
 
-use ballast_core::{AssuranceTier, BackendKind};
+mod attest_client;
+mod commands;
+
 use clap::{Parser, Subcommand};
+use commands::{
+    run_attest, run_info, run_keygen, run_serve, run_verify_receipt, run_verify_weights,
+    AttestArgs, CliError, KeygenArgs, ServeArgs, VerifyReceiptArgs, VerifyWeightsArgs,
+};
+use std::process::ExitCode;
+use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -18,29 +26,48 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Print supported backends and honest assurance tiers.
+    /// Print version, supported backends, and honest assurance tiers.
     Info,
+    /// Generate an Ed25519 keypair and write PKCS#8 bytes (0o600 on Unix).
+    Keygen(KeygenArgs),
+    /// Measure local model weights and optionally verify against a pinned SHA-256 digest.
+    VerifyWeights(VerifyWeightsArgs),
+    /// Verify a signed OAGS inference receipt strictly against --pubkey.
+    VerifyReceipt(VerifyReceiptArgs),
+    /// Fetch and verify a remote attestation bundle over TLS 1.3-only HTTPS.
+    Attest(AttestArgs),
+    /// Validate startup posture and run the Ballast TLS 1.3 inference proxy.
+    Serve(Box<ServeArgs>),
 }
 
-fn main() {
+#[tokio::main]
+async fn main() -> ExitCode {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let cli = Cli::parse();
-    match cli.command {
-        Commands::Info => {
-            let backends = [
-                BackendKind::Vllm,
-                BackendKind::Sglang,
-                BackendKind::Mlx,
-                BackendKind::LlamaCpp,
-            ];
-            let tiers = [
-                AssuranceTier::SovereignLocal,
-                AssuranceTier::ConfidentialCpu,
-                AssuranceTier::ConfidentialGpu,
-            ];
-            println!(
-                "ballast {} | backends: {backends:?} | assurance tiers: {tiers:?}",
-                env!("CARGO_PKG_VERSION")
-            );
+    match dispatch(cli.command).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
         }
+    }
+}
+
+async fn dispatch(command: Commands) -> Result<(), CliError> {
+    match command {
+        Commands::Info => {
+            run_info();
+            Ok(())
+        }
+        Commands::Keygen(args) => run_keygen(&args),
+        Commands::VerifyWeights(args) => run_verify_weights(&args),
+        Commands::VerifyReceipt(args) => run_verify_receipt(&args),
+        Commands::Attest(args) => run_attest(&args).await,
+        Commands::Serve(args) => run_serve(&args).await,
     }
 }

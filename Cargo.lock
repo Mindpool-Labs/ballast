@@ -208,8 +208,27 @@ dependencies = [
 name = "ballast"
 version = "0.1.0"
 dependencies = [
+ "ballast-attest",
  "ballast-core",
+ "ballast-crypto",
+ "ballast-proxy",
+ "base64",
  "clap",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -223,6 +242,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tower",

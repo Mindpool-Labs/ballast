@@ -1,0 +1,618 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Subcommand implementations and pre-flight validation for the `ballast` CLI.
+
+use crate::attest_client::{
+    fetch_and_verify_attestation, read_file_capped, AttestClientError, MAX_CLI_FILE_BYTES,
+};
+use ballast_attest::{AttestError, DEFAULT_MAX_CONCURRENCY};
+use ballast_core::endpoint::{BackendEndpoint, EndpointError};
+use ballast_core::schema::{
+    parse_json_no_duplicate_keys, InferenceReceiptV1, ReceiptOutcome, SchemaError,
+    WeightVerificationMode,
+};
+use ballast_core::secrets::SecretBytes;
+use ballast_core::{AssuranceTier, BackendKind};
+use ballast_crypto::receipt::{parse_verifying_key_base64, verify_receipt, Ed25519Keypair};
+use ballast_crypto::weights::verify_weights_path;
+use ballast_crypto::CryptoError;
+use ballast_proxy::{serve_tls, verify_upstream_model, ProxyConfig, ProxyError, ProxyState};
+use clap::{Args, ValueEnum};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::net::TcpListener;
+
+/// CLI-parsed inference backend selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliBackendKind {
+    Vllm,
+    Sglang,
+    Mlx,
+    LlamaCpp,
+}
+
+impl From<CliBackendKind> for BackendKind {
+    fn from(value: CliBackendKind) -> Self {
+        match value {
+            CliBackendKind::Vllm => Self::Vllm,
+            CliBackendKind::Sglang => Self::Sglang,
+            CliBackendKind::Mlx => Self::Mlx,
+            CliBackendKind::LlamaCpp => Self::LlamaCpp,
+        }
+    }
+}
+
+/// CLI-parsed honest assurance tier selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliAssuranceTier {
+    SovereignLocal,
+    ConfidentialCpu,
+    ConfidentialGpu,
+}
+
+impl From<CliAssuranceTier> for AssuranceTier {
+    fn from(value: CliAssuranceTier) -> Self {
+        match value {
+            CliAssuranceTier::SovereignLocal => Self::SovereignLocal,
+            CliAssuranceTier::ConfidentialCpu => Self::ConfidentialCpu,
+            CliAssuranceTier::ConfidentialGpu => Self::ConfidentialGpu,
+        }
+    }
+}
+
+/// Arguments for `ballast keygen`.
+#[derive(Debug, Args)]
+pub struct KeygenArgs {
+    /// Output path for the `Ed25519` PKCS#8 private key (created with mode `0o600` on Unix).
+    #[arg(long)]
+    pub out_pkcs8: PathBuf,
+    /// Optional output path for the standard base64 verifying key.
+    #[arg(long)]
+    pub out_pubkey: Option<PathBuf>,
+}
+
+/// Arguments for `ballast verify-weights`.
+#[derive(Debug, Args)]
+pub struct VerifyWeightsArgs {
+    /// Path to local model weights directory.
+    #[arg(long)]
+    pub path: PathBuf,
+    /// Optional expected 64-character lowercase hex SHA-256 manifest digest.
+    #[arg(long)]
+    pub expected_sha256: Option<String>,
+}
+
+/// Arguments for `ballast verify-receipt`.
+#[derive(Debug, Args)]
+pub struct VerifyReceiptArgs {
+    /// Path to JSON-encoded `InferenceReceiptV1` file.
+    #[arg(long)]
+    pub receipt: PathBuf,
+    /// Standard base64-encoded 32-byte `Ed25519` verifying key.
+    #[arg(long)]
+    pub pubkey: String,
+}
+
+/// Arguments for `ballast attest`.
+#[derive(Debug, Args)]
+pub struct AttestArgs {
+    /// HTTPS URL of the Ballast attestation endpoint.
+    #[arg(long)]
+    pub url: String,
+    /// Optional 32-128 character lowercase hex nonce (generated randomly if omitted).
+    #[arg(long)]
+    pub nonce: Option<String>,
+    /// Path to PEM-encoded CA certificate(s) used to verify the server TLS chain.
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
+    /// Optional expected 64-character lowercase hex leaf SPKI SHA-256 digest.
+    #[arg(long)]
+    pub pin_spki: Option<String>,
+}
+
+/// Arguments for `ballast serve`.
+#[derive(Debug, Args)]
+#[command(group(
+    clap::ArgGroup::new("upstream")
+        .required(true)
+        .args(["upstream_uds", "upstream_loopback"])
+))]
+pub struct ServeArgs {
+    /// TLS listener socket address.
+    #[arg(long)]
+    pub listen: SocketAddr,
+    /// Path to PEM-encoded TLS server certificate chain.
+    #[arg(long)]
+    pub tls_cert: PathBuf,
+    /// Path to PEM-encoded TLS server private key.
+    #[arg(long)]
+    pub tls_key: PathBuf,
+    /// Upstream inference backend kind.
+    #[arg(long, value_enum)]
+    pub backend: CliBackendKind,
+    /// Path to upstream `0o600` Unix domain socket (inside `0o700` directory).
+    #[arg(long, group = "upstream")]
+    pub upstream_uds: Option<PathBuf>,
+    /// Loopback TCP address (`127.0.0.1` or `::1`) for upstream backend.
+    #[arg(long, group = "upstream")]
+    pub upstream_loopback: Option<SocketAddr>,
+    /// Explicit opt-in required to connect to a loopback TCP upstream (`sovereign-local` only).
+    #[arg(long, default_value_t = false)]
+    pub allow_loopback_upstream: bool,
+    /// Configured model identifier served by the upstream backend.
+    #[arg(long)]
+    pub model_id: String,
+    /// Path to local model weights directory.
+    #[arg(long)]
+    pub weights_path: PathBuf,
+    /// Optional expected 64-character lowercase hex SHA-256 weight manifest pin.
+    #[arg(long)]
+    pub expected_weight_sha256: Option<String>,
+    /// Honest assurance tier to declare and enforce.
+    #[arg(long, value_enum, default_value_t = CliAssuranceTier::SovereignLocal)]
+    pub assurance_tier: CliAssuranceTier,
+    /// Fail closed unless rustls reports active FIPS 140-3 mode.
+    #[arg(long, default_value_t = false)]
+    pub require_fips: bool,
+    /// Trusted OAGS grant issuer identifier.
+    #[arg(long)]
+    pub oags_issuer_id: String,
+    /// Standard base64-encoded 32-byte `Ed25519` verifying key for OAGS grants.
+    #[arg(long)]
+    pub oags_issuer_pubkey: String,
+    /// Maximum concurrent requests allowed.
+    #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENCY)]
+    pub max_concurrency: usize,
+    /// Optional directory for durable fsynced JSONL receipt logs.
+    #[arg(long)]
+    pub receipt_log_dir: Option<PathBuf>,
+}
+
+/// Errors returned by CLI subcommands.
+#[derive(Debug, Error)]
+pub enum CliError {
+    #[error("invalid argument: {0}")]
+    InvalidArgument(&'static str),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("schema error: {0}")]
+    Schema(#[from] SchemaError),
+    #[error("cryptographic error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("endpoint validation error: {0}")]
+    Endpoint(#[from] EndpointError),
+    #[error("attestation startup error: {0}")]
+    Attest(#[from] AttestError),
+    #[error("attestation client error: {0}")]
+    AttestClient(#[from] AttestClientError),
+    #[error("proxy error: {0}")]
+    Proxy(#[from] ProxyError),
+}
+
+#[derive(Debug, Serialize)]
+struct KeygenOutput {
+    verifying_key_base64: String,
+    audience_sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+struct VerifyWeightsOutput {
+    manifest_sha256: String,
+    weight_verification: WeightVerificationMode,
+}
+
+#[derive(Debug, Serialize)]
+struct VerifyReceiptOutput {
+    verified: bool,
+    receipt_id: String,
+    seq: u64,
+    grant_id: String,
+    model_id: String,
+    outcome: ReceiptOutcome,
+}
+
+/// Prints version, supported backends, and honest assurance tiers.
+pub fn run_info() {
+    let backends = [
+        BackendKind::Vllm,
+        BackendKind::Sglang,
+        BackendKind::Mlx,
+        BackendKind::LlamaCpp,
+    ];
+    let tiers = [
+        AssuranceTier::SovereignLocal,
+        AssuranceTier::ConfidentialCpu,
+        AssuranceTier::ConfidentialGpu,
+    ];
+    println!(
+        "ballast {} | backends: {backends:?} | assurance tiers: {tiers:?}",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+/// Generates an `Ed25519` keypair, writes PKCS#8 (`0o600` on Unix), and prints JSON summary.
+///
+/// # Errors
+/// Returns [`CliError`] if key generation, secure file creation, or serialization fails.
+pub fn run_keygen(args: &KeygenArgs) -> Result<(), CliError> {
+    let keypair = Ed25519Keypair::generate()?;
+    write_secret_file(&args.out_pkcs8, keypair.pkcs8_bytes())?;
+
+    let pubkey_b64 = keypair.verifying_key_base64();
+    if let Some(ref pub_path) = args.out_pubkey {
+        reject_existing_symlink(pub_path)?;
+        std::fs::write(pub_path, pubkey_b64.as_bytes())?;
+    }
+
+    let out = KeygenOutput {
+        verifying_key_base64: pubkey_b64,
+        audience_sha256: keypair.verifying_key_sha256_hex(),
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+/// Verifies local model weights and prints JSON `{ "manifest_sha256", "weight_verification" }`.
+///
+/// # Errors
+/// Returns [`CliError`] when weight scanning or expected pin verification fails.
+pub fn run_verify_weights(args: &VerifyWeightsArgs) -> Result<(), CliError> {
+    let verified = verify_weights_path(&args.path, args.expected_sha256.as_deref())?;
+    let out = VerifyWeightsOutput {
+        manifest_sha256: verified.manifest_sha256().to_owned(),
+        weight_verification: verified.verification_mode(),
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+/// Verifies a signed `InferenceReceiptV1` JSON file strictly against `--pubkey`.
+///
+/// # Errors
+/// Returns [`CliError`] on file I/O, duplicate JSON keys, bad public key, or invalid signature.
+pub fn run_verify_receipt(args: &VerifyReceiptArgs) -> Result<(), CliError> {
+    let bytes = read_file_capped(&args.receipt, MAX_CLI_FILE_BYTES)?;
+    let receipt: InferenceReceiptV1 = parse_json_no_duplicate_keys(&bytes)?;
+    let verifying_key = parse_verifying_key_base64(args.pubkey.trim())?;
+    verify_receipt(&verifying_key, &receipt)?;
+
+    let out = VerifyReceiptOutput {
+        verified: true,
+        receipt_id: receipt.receipt_id,
+        seq: receipt.seq,
+        grant_id: receipt.grant_id,
+        model_id: receipt.model_id,
+        outcome: receipt.outcome,
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+/// Fetches and verifies a remote attestation bundle over TLS 1.3-only `HTTPS`.
+///
+/// # Errors
+/// Returns [`CliError`] if any URL, TLS, SPKI, nonce, schema, or `Ed25519` check fails.
+pub async fn run_attest(args: &AttestArgs) -> Result<(), CliError> {
+    let bundle = fetch_and_verify_attestation(
+        &args.url,
+        args.nonce.as_deref(),
+        args.ca_cert.as_deref(),
+        args.pin_spki.as_deref(),
+    )
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&bundle)?);
+    Ok(())
+}
+
+/// Builds and validates [`ProxyState`] fail-closed from [`ServeArgs`].
+///
+/// # Errors
+/// Returns [`CliError`] if any argument, endpoint, TLS/FIPS check, weight digest,
+/// or assurance-tier startup check fails.
+pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> {
+    let tier: AssuranceTier = args.assurance_tier.into();
+    let backend: BackendKind = args.backend.into();
+
+    if args.oags_issuer_id.trim().is_empty() {
+        return Err(CliError::InvalidArgument(
+            "--oags-issuer-id must not be empty",
+        ));
+    }
+    let issuer_pubkey = parse_verifying_key_base64(args.oags_issuer_pubkey.trim())?;
+    let mut trusted_issuers = HashMap::new();
+    trusted_issuers.insert(args.oags_issuer_id.clone(), issuer_pubkey);
+
+    let endpoint = match (&args.upstream_uds, args.upstream_loopback) {
+        (Some(path), None) => BackendEndpoint::UnixSocket(path.clone()),
+        (None, Some(addr)) => BackendEndpoint::LoopbackTcp(addr),
+        _ => {
+            return Err(CliError::InvalidArgument(
+                "specify exactly one of --upstream-uds or --upstream-loopback",
+            ))
+        }
+    };
+
+    let cert_pem = read_file_capped(&args.tls_cert, MAX_CLI_FILE_BYTES)?;
+    let key_pem = SecretBytes::new(read_file_capped(&args.tls_key, MAX_CLI_FILE_BYTES)?);
+
+    let mut proxy_cfg = ProxyConfig::sovereign_local(
+        backend,
+        endpoint,
+        args.model_id.clone(),
+        trusted_issuers,
+        args.weights_path.clone(),
+        cert_pem,
+        key_pem,
+    );
+    proxy_cfg.assurance_tier = tier;
+    proxy_cfg.allow_loopback_upstream = args.allow_loopback_upstream;
+    proxy_cfg
+        .expected_weights_sha256
+        .clone_from(&args.expected_weight_sha256);
+    proxy_cfg.require_fips = args.require_fips;
+    proxy_cfg.max_concurrency = args.max_concurrency;
+    proxy_cfg.receipt_log_dir.clone_from(&args.receipt_log_dir);
+
+    Ok(Arc::new(ProxyState::new(proxy_cfg)?))
+}
+
+/// Runs `ballast serve`: validates posture, verifies the upstream model, binds TLS 1.3,
+/// and serves until Ctrl-C (SIGINT).
+///
+/// # Errors
+/// Returns [`CliError`] on startup validation, upstream model verification, listener bind, or
+/// server runtime failure.
+pub async fn run_serve(args: &ServeArgs) -> Result<(), CliError> {
+    let state = build_proxy_state(args)?;
+    verify_upstream_model(&state).await?;
+
+    let listener = TcpListener::bind(args.listen).await?;
+    let bound_addr = listener.local_addr()?;
+    tracing::info!(
+        listen = %bound_addr,
+        audience = %state.audience(),
+        "ballast TLS 1.3 inference perimeter listening"
+    );
+
+    serve_tls(listener, state, shutdown_signal()).await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn reject_existing_symlink(path: &Path) -> Result<(), CliError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(CliError::InvalidArgument("refusing to write to a symlink"))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ballast_core::schema::{InferenceReceiptPayloadV1, RECEIPT_SCHEMA_VERSION};
+    use ballast_crypto::receipt::sign_receipt;
+    use std::error::Error;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_fixtures_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../ballast-crypto/tests/fixtures")
+    }
+
+    #[test]
+    fn keygen_writes_0600_pkcs8_and_matching_verifying_key() -> Result<(), Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let pkcs8_path = tmp.path().join("instance.pkcs8");
+        let pubkey_path = tmp.path().join("instance.pub");
+
+        let args = KeygenArgs {
+            out_pkcs8: pkcs8_path.clone(),
+            out_pubkey: Some(pubkey_path.clone()),
+        };
+        run_keygen(&args)?;
+
+        let pkcs8_bytes = std::fs::read(&pkcs8_path)?;
+        let loaded = Ed25519Keypair::from_pkcs8_bytes(&pkcs8_bytes)?;
+        let pubkey_str = std::fs::read_to_string(&pubkey_path)?;
+        assert_eq!(pubkey_str, loaded.verifying_key_base64());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&pkcs8_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Re-running keygen against an existing --out-pkcs8 must fail closed and preserve original bytes.
+        let overwrite_err = run_keygen(&args);
+        assert!(matches!(
+            overwrite_err,
+            Err(CliError::Io(ref err)) if err.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&pkcs8_path)?, pkcs8_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_weights_supports_measured_pinned_and_rejects_mismatch() -> Result<(), Box<dyn Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        std::fs::write(tmp.path().join("weights.bin"), b"deterministic-weights")?;
+
+        run_verify_weights(&VerifyWeightsArgs {
+            path: tmp.path().to_path_buf(),
+            expected_sha256: None,
+        })?;
+
+        let measured = verify_weights_path(tmp.path(), None)?;
+        run_verify_weights(&VerifyWeightsArgs {
+            path: tmp.path().to_path_buf(),
+            expected_sha256: Some(measured.manifest_sha256().to_owned()),
+        })?;
+
+        let bad_err = run_verify_weights(&VerifyWeightsArgs {
+            path: tmp.path().to_path_buf(),
+            expected_sha256: Some("0".repeat(64)),
+        });
+        assert!(matches!(
+            bad_err,
+            Err(CliError::Crypto(CryptoError::WeightsDigestMismatch))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_receipt_accepts_valid_and_rejects_tamper_or_wrong_key() -> Result<(), Box<dyn Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let kp = Ed25519Keypair::generate()?;
+        let other = Ed25519Keypair::generate()?;
+
+        let payload = InferenceReceiptPayloadV1 {
+            schema_version: RECEIPT_SCHEMA_VERSION.to_owned(),
+            seq: 1,
+            prev_receipt_sha256: None,
+            receipt_id: "rcp_1".to_owned(),
+            request_id: "req_1".to_owned(),
+            grant_id: "grt_1".to_owned(),
+            tenant_id_hmac: "a".repeat(64),
+            model_id: "meta-llama-3-8b".to_owned(),
+            weight_verification: WeightVerificationMode::PinnedLocalDir,
+            model_manifest_sha256: "b".repeat(64),
+            assurance_tier: AssuranceTier::SovereignLocal,
+            fips_mode: false,
+            reserved_tokens: 1024,
+            prompt_tokens: Some(128),
+            completion_tokens: Some(64),
+            outcome: ReceiptOutcome::Succeeded,
+            issued_at_unix: 1_765_200_000,
+        };
+        let sig = sign_receipt(&kp, &payload)?;
+        let receipt = payload.into_signed(sig);
+
+        let receipt_path = tmp.path().join("receipt.json");
+        std::fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt)?)?;
+
+        run_verify_receipt(&VerifyReceiptArgs {
+            receipt: receipt_path.clone(),
+            pubkey: kp.verifying_key_base64(),
+        })?;
+
+        let wrong_key_err = run_verify_receipt(&VerifyReceiptArgs {
+            receipt: receipt_path,
+            pubkey: other.verifying_key_base64(),
+        });
+        assert!(matches!(
+            wrong_key_err,
+            Err(CliError::Crypto(CryptoError::SignatureInvalid))
+        ));
+
+        let mut tampered = receipt;
+        tampered.reserved_tokens = 2048;
+        let tampered_path = tmp.path().join("tampered.json");
+        std::fs::write(&tampered_path, serde_json::to_vec_pretty(&tampered)?)?;
+        let tamper_err = run_verify_receipt(&VerifyReceiptArgs {
+            receipt: tampered_path,
+            pubkey: kp.verifying_key_base64(),
+        });
+        assert!(matches!(
+            tamper_err,
+            Err(CliError::Crypto(CryptoError::SignatureInvalid))
+        ));
+
+        let oversized_path = tmp.path().join("oversized.json");
+        std::fs::write(&oversized_path, vec![b' '; 1_048_577])?;
+        let oversized_err = run_verify_receipt(&VerifyReceiptArgs {
+            receipt: oversized_path,
+            pubkey: kp.verifying_key_base64(),
+        });
+        assert!(matches!(
+            oversized_err,
+            Err(CliError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_preflight_rejects_confidential_tiers_fail_closed_and_prepares_sovereign_local(
+    ) -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir()?;
+        let sock_dir = tmp.path().join("run");
+        std::fs::create_dir(&sock_dir)?;
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))?;
+        let sock_path = sock_dir.join("backend.sock");
+        let _listener = UnixListener::bind(&sock_path)?;
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+
+        let weights_dir = tmp.path().join("weights");
+        std::fs::create_dir(&weights_dir)?;
+        std::fs::write(weights_dir.join("model.safetensors"), b"weights")?;
+
+        let issuer = Ed25519Keypair::generate()?;
+        let fixtures = test_fixtures_dir();
+
+        let make_args = |tier: CliAssuranceTier| ServeArgs {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443),
+            tls_cert: fixtures.join("test-leaf-cert.pem"),
+            tls_key: fixtures.join("test-leaf-key.pem"),
+            backend: CliBackendKind::Vllm,
+            upstream_uds: Some(sock_path.clone()),
+            upstream_loopback: None,
+            allow_loopback_upstream: false,
+            model_id: "meta-llama-3-8b".to_owned(),
+            weights_path: weights_dir.clone(),
+            expected_weight_sha256: None,
+            assurance_tier: tier,
+            require_fips: false,
+            oags_issuer_id: "oags-issuer-1".to_owned(),
+            oags_issuer_pubkey: issuer.verifying_key_base64(),
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            receipt_log_dir: None,
+        };
+
+        let cpu_res = build_proxy_state(&make_args(CliAssuranceTier::ConfidentialCpu));
+        assert!(matches!(cpu_res, Err(CliError::Proxy(_))));
+
+        let gpu_res = build_proxy_state(&make_args(CliAssuranceTier::ConfidentialGpu));
+        assert!(matches!(gpu_res, Err(CliError::Proxy(_))));
+
+        let local_res = build_proxy_state(&make_args(CliAssuranceTier::SovereignLocal));
+        assert!(local_res.is_ok());
+        Ok(())
+    }
+}
