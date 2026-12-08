@@ -9,9 +9,11 @@ use crate::receipt::{ReceiptChain, ReceiptLog};
 use crate::replay::HpkeReplayCache;
 use crate::upstream::UpstreamClient;
 use crate::{ProxyConfig, ProxyError};
+use ballast_attest::verify::parse_hardware_tee;
 use ballast_attest::{
-    AttestationConfig, AttestationProvider, AttestationService, BundleSigner, ConfigfsTsmProvider,
-    GpuCcStubProvider, SovereignLocalProvider,
+    AttestError, AttestationConfig, AttestationProvider, AttestationService, BundleSigner,
+    ConfigfsTsmProvider, GpuCcProvider, NvidiaCcSocketCollector, OfflinePkiQuoteVerifier,
+    SovereignLocalProvider,
 };
 use ballast_core::endpoint::validate_endpoint;
 use ballast_core::schema::{assurance_tier_str, WeightVerificationMode};
@@ -110,8 +112,10 @@ impl ProxyState {
             require_fips,
         )?;
         let (weights, ram_weights) = load_weights(&config)?;
-        let provider = select_provider(tier)?;
-        let tee = provider.collect_evidence(&[0u8; 64])?;
+        let provider = select_provider(&config)?;
+        let mut startup_challenge = [0u8; 64];
+        ballast_crypto::fill_random(&mut startup_challenge)?;
+        let tee = provider.collect_evidence_for_transcript(&startup_challenge)?;
         validate_startup(&GuardrailConfig {
             assurance_tier: tier,
             backend: config.backend,
@@ -327,11 +331,25 @@ fn load_weights(
 }
 
 /// Selects the attestation provider for the declared tier.
-fn select_provider(tier: AssuranceTier) -> Result<Arc<dyn AttestationProvider>, ProxyError> {
-    Ok(match tier {
+fn select_provider(config: &ProxyConfig) -> Result<Arc<dyn AttestationProvider>, ProxyError> {
+    Ok(match config.assurance_tier {
         AssuranceTier::SovereignLocal => Arc::new(SovereignLocalProvider),
         AssuranceTier::ConfidentialCpu => Arc::new(ConfigfsTsmProvider::new()?),
-        AssuranceTier::ConfidentialGpu => Arc::new(GpuCcStubProvider),
+        AssuranceTier::ConfidentialGpu => {
+            let sock = config.gpu_attest_socket.as_deref().ok_or_else(|| {
+                AttestError::InvalidConfig(
+                    "confidential-gpu requires gpu_attest_socket".to_string(),
+                )
+            })?;
+            let pki_cfg = config.gpu_pki_config.clone().ok_or_else(|| {
+                AttestError::InvalidConfig("confidential-gpu requires gpu_pki_config".to_string())
+            })?;
+            let cpu = Arc::new(ConfigfsTsmProvider::new()?);
+            let (cpu_family, _) = parse_hardware_tee(cpu.hardware_tee_label())?;
+            let gpu = Arc::new(NvidiaCcSocketCollector::new(sock)?);
+            let verifier = OfflinePkiQuoteVerifier::for_confidential_gpu(pki_cfg, cpu_family)?;
+            Arc::new(GpuCcProvider::new(cpu, gpu, verifier)?)
+        }
     })
 }
 
@@ -399,5 +417,128 @@ pub(crate) mod test_support {
         config.allow_loopback_upstream = true;
         tweak(&mut config);
         Ok((Arc::new(ProxyState::new(config)?), issuer, weights))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ballast_attest::{OfflinePkiConfig, PemInputs, TeePolicy};
+    use ballast_core::endpoint::BackendEndpoint;
+    use ballast_core::schema::parse_json_no_duplicate_keys;
+    use ballast_core::secrets::SecretBytes;
+    use std::error::Error;
+    use std::path::{Path, PathBuf};
+
+    fn gpu_fixtures_pki() -> Result<OfflinePkiConfig, Box<dyn Error>> {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ballast-attest/tests/fixtures");
+        let amd_ark = std::fs::read(fixtures.join("amd-ark-cert.pem"))?;
+        let amd_chain = [
+            std::fs::read(fixtures.join("amd-vcek-cert.pem"))?,
+            std::fs::read(fixtures.join("amd-ask-cert.pem"))?,
+        ]
+        .concat();
+        let gpu_root = std::fs::read(fixtures.join("nvidia-root-cert.pem"))?;
+        let crl = [
+            std::fs::read(fixtures.join("amd-ark.crl.pem"))?,
+            std::fs::read(fixtures.join("amd-ask.crl.pem"))?,
+            std::fs::read(fixtures.join("nvidia-root.crl.pem"))?,
+            std::fs::read(fixtures.join("nvidia-intermediate.crl.pem"))?,
+        ]
+        .concat();
+        let policy_bytes = std::fs::read(fixtures.join("tee-policy-golden.json"))?;
+        let policy: TeePolicy = parse_json_no_duplicate_keys(&policy_bytes)?;
+        Ok(OfflinePkiConfig::from_pem(
+            PemInputs {
+                amd_ark_pem: Some(&amd_ark),
+                amd_cpu_chain_pem: Some(&amd_chain),
+                intel_root_pem: None,
+                gpu_root_pem: Some(&gpu_root),
+                crl_pem: Some(&crl),
+                accept_unevaluated_revocation: false,
+            },
+            policy,
+        )?)
+    }
+
+    fn base_gpu_config(
+        weights_dir: PathBuf,
+        sock_path: PathBuf,
+    ) -> Result<ProxyConfig, Box<dyn Error>> {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ballast-crypto/tests/fixtures");
+        let cert = std::fs::read(fixtures.join("test-leaf-cert.pem"))?;
+        let key = std::fs::read(fixtures.join("test-leaf-key.pem"))?;
+        let mut trusted = HashMap::new();
+        trusted.insert("issuer-1".to_string(), [9u8; 32]);
+        let mut cfg = ProxyConfig::sovereign_local(
+            BackendKind::Vllm,
+            BackendEndpoint::UnixSocket(sock_path),
+            "test-model".to_string(),
+            trusted,
+            weights_dir,
+            cert,
+            SecretBytes::new(key),
+        );
+        cfg.assurance_tier = AssuranceTier::ConfidentialGpu;
+        cfg.hpke_mode = HpkeMode::Required;
+        Ok(cfg)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confidential_gpu_fails_closed_without_socket_or_pki_and_on_non_tee_host(
+    ) -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir()?;
+        let sock_dir = tmp.path().join("run");
+        std::fs::create_dir(&sock_dir)?;
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))?;
+        let backend_sock = sock_dir.join("backend.sock");
+        let _backend_listener = UnixListener::bind(&backend_sock)?;
+        std::fs::set_permissions(&backend_sock, std::fs::Permissions::from_mode(0o600))?;
+
+        let weights_dir = tmp.path().join("weights");
+        std::fs::create_dir(&weights_dir)?;
+        std::fs::write(weights_dir.join("w.bin"), b"weights")?;
+
+        let missing_both = base_gpu_config(weights_dir.clone(), backend_sock.clone())?;
+        assert!(matches!(
+            select_provider(&missing_both),
+            Err(ProxyError::Attest(AttestError::InvalidConfig(_)))
+        ));
+        assert!(matches!(
+            ProxyState::new(missing_both),
+            Err(ProxyError::Attest(AttestError::InvalidConfig(_)))
+        ));
+
+        let mut missing_pki = base_gpu_config(weights_dir.clone(), backend_sock.clone())?;
+        missing_pki.gpu_attest_socket = Some(sock_dir.clone());
+        assert!(matches!(
+            select_provider(&missing_pki),
+            Err(ProxyError::Attest(AttestError::InvalidConfig(_)))
+        ));
+        assert!(matches!(
+            ProxyState::new(missing_pki),
+            Err(ProxyError::Attest(AttestError::InvalidConfig(_)))
+        ));
+
+        let mut complete = base_gpu_config(weights_dir, backend_sock)?;
+        complete.gpu_attest_socket = Some(sock_dir);
+        complete.gpu_pki_config = Some(gpu_fixtures_pki()?);
+        assert!(matches!(
+            select_provider(&complete),
+            Err(ProxyError::Attest(AttestError::HardwareTeeUnavailable))
+        ));
+        assert!(matches!(
+            ProxyState::new(complete),
+            Err(ProxyError::Attest(AttestError::HardwareTeeUnavailable)
+                | ProxyError::Crypto(_)
+                | ProxyError::Guardrail(_))
+        ));
+        Ok(())
     }
 }

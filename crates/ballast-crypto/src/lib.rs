@@ -33,3 +33,11 @@ pub(crate) fn fixed<const N: usize>(src: &[u8]) -> [u8; N] {
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     fixed(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref())
 }
+
+/// Fills `dest` with cryptographically secure random bytes from the OS CSPRNG.
+///
+/// # Errors
+/// Returns [`CryptoError::Random`] when the system random source fails.
+pub fn fill_random(dest: &mut [u8]) -> Result<()> {
+    aws_lc_rs::rand::fill(dest).map_err(|_| CryptoError::Random)
+}

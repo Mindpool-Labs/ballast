@@ -3,9 +3,10 @@
 //! Subcommand implementations and pre-flight validation for the `ballast` CLI.
 
 use crate::attest_client::{
-    fetch_and_verify_attestation, read_file_capped, AttestClientError, MAX_CLI_FILE_BYTES,
+    fetch_and_verify_attestation_with_options, load_offline_pki_config, read_file_capped,
+    AttestClientError, AttestVerifyOptions, PkiCliInputs, MAX_CLI_FILE_BYTES,
 };
-use ballast_attest::{AttestError, DEFAULT_MAX_CONCURRENCY};
+use ballast_attest::{AttestError, OfflinePkiConfig, RevocationPolicy, DEFAULT_MAX_CONCURRENCY};
 use ballast_core::endpoint::{BackendEndpoint, EndpointError};
 use ballast_core::schema::{
     parse_json_no_duplicate_keys, InferenceReceiptV1, ReceiptOutcome, SchemaError,
@@ -133,6 +134,33 @@ pub struct AttestArgs {
     /// Require the attestation bundle to carry a valid 32-byte X25519 HPKE public key.
     #[arg(long, default_value_t = false)]
     pub require_hpke: bool,
+    /// Path to PEM-encoded AMD ARK root certificate (`sev-snp` / `confidential-gpu`).
+    #[arg(long)]
+    pub amd_ark_pem: Option<PathBuf>,
+    /// Path to PEM-encoded AMD CPU leaf-first certificate chain (VCEK then ASK).
+    #[arg(long)]
+    pub cpu_cert_chain_pem: Option<PathBuf>,
+    /// Path to PEM-encoded Intel SGX/TDX root certificate.
+    #[arg(long)]
+    pub intel_root_pem: Option<PathBuf>,
+    /// Path to PEM-encoded NVIDIA GPU root certificate.
+    #[arg(long)]
+    pub gpu_root_pem: Option<PathBuf>,
+    /// Path to PEM-encoded X.509 CRL(s) covering the verified chain(s).
+    #[arg(long)]
+    pub crl_pem: Option<PathBuf>,
+    /// Path to fail-closed JSON `TeePolicy` file.
+    #[arg(long)]
+    pub policy_file: Option<PathBuf>,
+    /// Require offline vendor PKI + `TeePolicy` verification even on `confidential-cpu`.
+    #[arg(long, default_value_t = false)]
+    pub require_pki: bool,
+    /// Explicitly accept verification without CRL evaluation (prints `revocation: unevaluated`).
+    #[arg(long, default_value_t = false)]
+    pub accept_unevaluated_revocation: bool,
+    /// Minimum accepted assurance tier.
+    #[arg(long, value_enum)]
+    pub min_tier: Option<CliAssuranceTier>,
 }
 
 /// Arguments for `ballast serve`.
@@ -207,6 +235,30 @@ pub struct ServeArgs {
     /// Optional directory for durable fsynced JSONL receipt logs.
     #[arg(long)]
     pub receipt_log_dir: Option<PathBuf>,
+    /// Path to the `0o700` directory containing the `0o600` `gpu-attest.sock` UDS (`confidential-gpu`).
+    #[arg(long)]
+    pub gpu_attest_socket: Option<PathBuf>,
+    /// Path to PEM-encoded NVIDIA GPU root certificate (`confidential-gpu`).
+    #[arg(long)]
+    pub gpu_root_pem: Option<PathBuf>,
+    /// Path to PEM-encoded AMD ARK root certificate (`confidential-gpu` on SEV-SNP).
+    #[arg(long)]
+    pub amd_ark_pem: Option<PathBuf>,
+    /// Path to PEM-encoded AMD CPU leaf-first certificate chain (`confidential-gpu` on SEV-SNP).
+    #[arg(long)]
+    pub cpu_cert_chain_pem: Option<PathBuf>,
+    /// Path to PEM-encoded Intel SGX/TDX root certificate (`confidential-gpu` on TDX).
+    #[arg(long)]
+    pub intel_root_pem: Option<PathBuf>,
+    /// Path to PEM-encoded X.509 CRL(s) covering the verified chains (`confidential-gpu`).
+    #[arg(long)]
+    pub crl_pem: Option<PathBuf>,
+    /// Path to fail-closed JSON `TeePolicy` file (`confidential-gpu`).
+    #[arg(long)]
+    pub policy_file: Option<PathBuf>,
+    /// Explicitly allow `confidential-gpu` startup without CRL evaluation (`revocation: unevaluated`).
+    #[arg(long, default_value_t = false)]
+    pub accept_unevaluated_revocation: bool,
 }
 
 /// Errors returned by CLI subcommands.
@@ -371,16 +423,38 @@ pub fn run_verify_receipt(args: &VerifyReceiptArgs) -> Result<(), CliError> {
 /// Fetches and verifies a remote attestation bundle over TLS 1.3-only `HTTPS`.
 ///
 /// # Errors
-/// Returns [`CliError`] if any URL, TLS, SPKI, nonce, schema, or `Ed25519` check fails.
+/// Returns [`CliError`] if any URL, TLS, SPKI, nonce, schema, tier, freshness, PKI, or `Ed25519` check fails.
 pub async fn run_attest(args: &AttestArgs) -> Result<(), CliError> {
-    let bundle = fetch_and_verify_attestation(
+    let pki_config = load_offline_pki_config(&PkiCliInputs {
+        amd_ark_pem: args.amd_ark_pem.as_deref(),
+        cpu_cert_chain_pem: args.cpu_cert_chain_pem.as_deref(),
+        intel_root_pem: args.intel_root_pem.as_deref(),
+        gpu_root_pem: args.gpu_root_pem.as_deref(),
+        crl_pem: args.crl_pem.as_deref(),
+        policy_file: args.policy_file.as_deref(),
+        accept_unevaluated_revocation: args.accept_unevaluated_revocation,
+    })?;
+    let revocation_unevaluated = matches!(
+        pki_config.as_ref().map(OfflinePkiConfig::revocation),
+        Some(RevocationPolicy::Unevaluated)
+    );
+    let options = AttestVerifyOptions {
+        require_hpke: args.require_hpke,
+        require_pki: args.require_pki,
+        min_tier: args.min_tier.map(Into::into),
+        pki_config,
+    };
+    let bundle = fetch_and_verify_attestation_with_options(
         &args.url,
         args.nonce.as_deref(),
         args.ca_cert.as_deref(),
         args.pin_spki.as_deref(),
-        args.require_hpke,
+        &options,
     )
     .await?;
+    if revocation_unevaluated {
+        eprintln!("revocation: unevaluated");
+    }
     println!("{}", serde_json::to_string_pretty(&bundle)?);
     Ok(())
 }
@@ -487,6 +561,44 @@ pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> 
     proxy_cfg.require_fips = args.require_fips || tier != AssuranceTier::SovereignLocal;
     proxy_cfg.max_concurrency = args.max_concurrency;
     proxy_cfg.receipt_log_dir.clone_from(&args.receipt_log_dir);
+    if tier != AssuranceTier::ConfidentialGpu {
+        for (present, flag) in [
+            (args.gpu_attest_socket.is_some(), "--gpu-attest-socket"),
+            (args.gpu_root_pem.is_some(), "--gpu-root-pem"),
+            (args.amd_ark_pem.is_some(), "--amd-ark-pem"),
+            (args.cpu_cert_chain_pem.is_some(), "--cpu-cert-chain-pem"),
+            (args.intel_root_pem.is_some(), "--intel-root-pem"),
+            (args.crl_pem.is_some(), "--crl-pem"),
+            (args.policy_file.is_some(), "--policy-file"),
+            (
+                args.accept_unevaluated_revocation,
+                "--accept-unevaluated-revocation",
+            ),
+        ] {
+            if present {
+                return Err(CliError::Attest(AttestError::InvalidConfig(format!(
+                    "{flag} is only valid with --assurance-tier confidential-gpu (selected tier: {:?})",
+                    args.assurance_tier
+                ))));
+            }
+        }
+    }
+    proxy_cfg
+        .gpu_attest_socket
+        .clone_from(&args.gpu_attest_socket);
+    proxy_cfg.gpu_pki_config = if tier == AssuranceTier::ConfidentialGpu {
+        load_offline_pki_config(&PkiCliInputs {
+            amd_ark_pem: args.amd_ark_pem.as_deref(),
+            cpu_cert_chain_pem: args.cpu_cert_chain_pem.as_deref(),
+            intel_root_pem: args.intel_root_pem.as_deref(),
+            gpu_root_pem: args.gpu_root_pem.as_deref(),
+            crl_pem: args.crl_pem.as_deref(),
+            policy_file: args.policy_file.as_deref(),
+            accept_unevaluated_revocation: args.accept_unevaluated_revocation,
+        })?
+    } else {
+        None
+    };
 
     Ok(Arc::new(ProxyState::new(proxy_cfg)?))
 }
@@ -499,6 +611,12 @@ pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> 
 /// server runtime failure.
 pub async fn run_serve(args: &ServeArgs) -> Result<(), CliError> {
     let state = build_proxy_state(args)?;
+    if args.assurance_tier == CliAssuranceTier::ConfidentialGpu
+        && args.accept_unevaluated_revocation
+    {
+        tracing::warn!("revocation: unevaluated");
+        eprintln!("revocation: unevaluated");
+    }
     verify_upstream_model(&state).await?;
 
     let listener = TcpListener::bind(args.listen).await?;
@@ -736,6 +854,14 @@ mod tests {
             oags_issuer_pubkey: issuer.verifying_key_base64(),
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             receipt_log_dir: None,
+            gpu_attest_socket: None,
+            gpu_root_pem: None,
+            amd_ark_pem: None,
+            cpu_cert_chain_pem: None,
+            intel_root_pem: None,
+            crl_pem: None,
+            policy_file: None,
+            accept_unevaluated_revocation: false,
         };
 
         let cpu_res = build_proxy_state(&make_args(CliAssuranceTier::ConfidentialCpu));
@@ -843,6 +969,14 @@ mod tests {
             oags_issuer_pubkey: issuer.verifying_key_base64(),
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             receipt_log_dir: None,
+            gpu_attest_socket: None,
+            gpu_root_pem: None,
+            amd_ark_pem: None,
+            cpu_cert_chain_pem: None,
+            intel_root_pem: None,
+            crl_pem: None,
+            policy_file: None,
+            accept_unevaluated_revocation: false,
         };
 
         // Neither --weights-path nor sealed-weights flags.

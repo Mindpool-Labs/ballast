@@ -3,6 +3,7 @@
 //! Operator-supplied proxy configuration and its fail-closed bounds check.
 
 use crate::ProxyError;
+use ballast_attest::{AttestError, OfflinePkiConfig};
 use ballast_core::endpoint::BackendEndpoint;
 use ballast_core::secrets::SecretBytes;
 use ballast_core::{is_valid_sha256_hex, AssuranceTier, BackendKind, KvOffloadMode};
@@ -112,6 +113,10 @@ pub struct ProxyConfig {
     pub attestation_max_concurrency: usize,
     /// Deadline for one attestation request.
     pub attestation_timeout: Duration,
+    /// Path to the `0o700` directory containing `gpu-attest.sock` (`confidential-gpu`).
+    pub gpu_attest_socket: Option<PathBuf>,
+    /// Offline vendor PKI anchors, CRLs, and `TeePolicy` (`confidential-gpu`).
+    pub gpu_pki_config: Option<OfflinePkiConfig>,
 }
 
 impl ProxyConfig {
@@ -150,6 +155,8 @@ impl ProxyConfig {
             tls_key_pem,
             attestation_max_concurrency: DEFAULT_ATTESTATION_CONCURRENCY,
             attestation_timeout: DEFAULT_ATTESTATION_TIMEOUT,
+            gpu_attest_socket: None,
+            gpu_pki_config: None,
         }
     }
 
@@ -193,19 +200,45 @@ impl ProxyConfig {
                 ));
             }
         }
-        if self.assurance_tier == AssuranceTier::ConfidentialCpu {
+        if matches!(
+            self.assurance_tier,
+            AssuranceTier::ConfidentialCpu | AssuranceTier::ConfidentialGpu
+        ) {
             if self.hpke_mode != HpkeMode::Required {
                 return Err(ProxyError::Config(
-                    "confidential-cpu requires HPKE mode Required",
+                    "confidential tiers require HPKE mode Required",
                 ));
             }
             if !matches!(self.upstream, BackendEndpoint::UnixSocket(_)) {
                 return Err(ProxyError::Config(
-                    "confidential-cpu requires a Unix socket upstream",
+                    "confidential tiers require a Unix socket upstream",
                 ));
             }
             if self.kv_offload != KvOffloadMode::Disabled {
-                return Err(ProxyError::Config("confidential-cpu forbids KV offload"));
+                return Err(ProxyError::Config("confidential tiers forbid KV offload"));
+            }
+        }
+        if self.assurance_tier == AssuranceTier::ConfidentialGpu {
+            if self.gpu_attest_socket.is_none() {
+                return Err(ProxyError::Attest(AttestError::InvalidConfig(
+                    "confidential-gpu requires gpu_attest_socket".to_string(),
+                )));
+            }
+            if self.gpu_pki_config.is_none() {
+                return Err(ProxyError::Attest(AttestError::InvalidConfig(
+                    "confidential-gpu requires gpu_pki_config".to_string(),
+                )));
+            }
+        } else {
+            if self.gpu_attest_socket.is_some() {
+                return Err(ProxyError::Attest(AttestError::InvalidConfig(
+                    "gpu_attest_socket is only valid for confidential-gpu".to_string(),
+                )));
+            }
+            if self.gpu_pki_config.is_some() {
+                return Err(ProxyError::Attest(AttestError::InvalidConfig(
+                    "gpu_pki_config is only valid for confidential-gpu".to_string(),
+                )));
             }
         }
         Ok(())
@@ -272,6 +305,52 @@ mod tests {
         cfg.hpke_mode = HpkeMode::Required;
         cfg.kv_offload = KvOffloadMode::DiskOrExternal;
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn confidential_gpu_enforces_required_posture_socket_and_pki() {
+        use ballast_attest::{PemInputs, TeePolicy};
+
+        let mut cfg = config(AssuranceTier::ConfidentialGpu, uds());
+        assert!(cfg.gpu_attest_socket.is_none());
+        assert!(cfg.gpu_pki_config.is_none());
+        assert!(matches!(cfg.validate(), Err(ProxyError::Config(_))));
+
+        cfg.hpke_mode = HpkeMode::Required;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ProxyError::Attest(AttestError::InvalidConfig(_)))
+        ));
+
+        cfg.gpu_attest_socket = Some(PathBuf::from("/run/ballast/gpu"));
+        assert!(matches!(
+            cfg.validate(),
+            Err(ProxyError::Attest(AttestError::InvalidConfig(_)))
+        ));
+
+        let policy = TeePolicy {
+            max_bundle_age_secs: 300,
+            snp: None,
+            tdx: None,
+            gpu: None,
+        };
+        let pki = OfflinePkiConfig::from_pem(
+            PemInputs {
+                accept_unevaluated_revocation: true,
+                ..PemInputs::default()
+            },
+            policy,
+        );
+        assert!(pki.is_ok());
+        cfg.gpu_pki_config = pki.ok();
+        assert!(cfg.validate().is_ok());
+
+        cfg.upstream = loopback();
+        assert!(matches!(cfg.validate(), Err(ProxyError::Config(_))));
+
+        cfg.upstream = uds();
+        cfg.kv_offload = KvOffloadMode::DiskOrExternal;
+        assert!(matches!(cfg.validate(), Err(ProxyError::Config(_))));
     }
 
     #[test]
