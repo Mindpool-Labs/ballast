@@ -3,19 +3,28 @@
 //! Startup validation and shared per-boot state for the proxy perimeter.
 
 use crate::chat::PromptLimits;
+use crate::config::{HpkeMode, WeightSource};
 use crate::ledger::{OagsLedger, LEDGER_MAX_ENTRIES};
 use crate::receipt::{ReceiptChain, ReceiptLog};
+use crate::replay::HpkeReplayCache;
 use crate::upstream::UpstreamClient;
 use crate::{ProxyConfig, ProxyError};
-use ballast_attest::{AttestationConfig, AttestationService, BundleSigner, SovereignLocalProvider};
-use ballast_core::endpoint::validate_endpoint;
-use ballast_core::schema::WeightVerificationMode;
-use ballast_core::{
-    backend_isolation_mode, validate_startup, AssuranceTier, BackendIsolationMode, BackendKind,
-    GuardrailConfig, HardwareTeeState, KvOffloadMode,
+use ballast_attest::{
+    AttestationConfig, AttestationProvider, AttestationService, BundleSigner, ConfigfsTsmProvider,
+    GpuCcStubProvider, SovereignLocalProvider,
 };
+use ballast_core::endpoint::validate_endpoint;
+use ballast_core::schema::{assurance_tier_str, WeightVerificationMode};
+use ballast_core::{
+    backend_isolation_mode, disable_core_dumps, validate_startup, AssuranceTier,
+    BackendIsolationMode, BackendKind, GuardrailConfig,
+};
+use ballast_crypto::hpke::RecipientKeypair;
 use ballast_crypto::keys::BootSecret;
 use ballast_crypto::receipt::Ed25519Keypair;
+use ballast_crypto::sealed_weights::{
+    unseal_weights_to_ram, FileWeightKeyProvider, RamWeightsGuard,
+};
 use ballast_crypto::tls::{build_tls_server_config, TlsServerConfig};
 use ballast_crypto::weights::{verify_weights_path, VerifiedWeights};
 use std::collections::HashMap;
@@ -73,69 +82,75 @@ pub struct ProxyState {
     pub(crate) attestation: Arc<AttestationService>,
     pub(crate) tls: TlsServerConfig,
     pub(crate) weights: VerifiedWeights,
+    /// Unsealed RAM weights. Dropping the state removes the unsealed files.
+    #[cfg(unix)]
+    pub(crate) ram_weights: Option<RamWeightsGuard>,
+    pub(crate) hpke_mode: HpkeMode,
+    pub(crate) hpke: Option<RecipientKeypair>,
+    pub(crate) hpke_replay: HpkeReplayCache,
 }
 
 impl ProxyState {
     /// Validates the configuration and builds the per-boot state.
     ///
-    /// Checks, in order: field bounds, TLS 1.3 build (with FIPS when required), weight
-    /// measurement, startup guardrails, the Phase 1 tier, upstream endpoint policy, the
-    /// attestation service, and the optional durable receipt log.
+    /// Checks, in order: field bounds and tier rules, core dump policy, TLS 1.3 build (FIPS
+    /// forced on for confidential tiers), weight load, TEE probe, startup guardrails, upstream
+    /// endpoint policy, the attestation service, and the optional durable receipt log.
     ///
     /// # Errors
     /// Returns [`ProxyError`] on the first failed startup invariant. No listener is bound here.
     pub fn new(config: ProxyConfig) -> Result<Self, ProxyError> {
         config.validate()?;
+        disable_core_dumps()?;
+        let tier = config.assurance_tier;
+        let require_fips = config.require_fips || tier != AssuranceTier::SovereignLocal;
         let tls = build_tls_server_config(
             &config.tls_cert_pem,
             config.tls_key_pem.as_slice(),
-            config.require_fips,
+            require_fips,
         )?;
-        let weights = verify_weights_path(
-            &config.weights_dir,
-            config.expected_weights_sha256.as_deref(),
-        )?;
+        let (weights, ram_weights) = load_weights(&config)?;
+        let provider = select_provider(tier)?;
+        let tee = provider.collect_evidence(&[0u8; 64])?;
         validate_startup(&GuardrailConfig {
-            assurance_tier: config.assurance_tier,
+            assurance_tier: tier,
             backend: config.backend,
             fips_tls_active: tls.fips_active(),
-            kv_offload: KvOffloadMode::Disabled,
-            hardware_tee: HardwareTeeState::None,
+            kv_offload: config.kv_offload,
+            hardware_tee: tee.state(),
             weight_verification: weights.verification_mode(),
             verified_weight_sha256: Some(weights.manifest_sha256().to_string()),
         })?;
-        if config.assurance_tier != AssuranceTier::SovereignLocal {
-            return Err(ProxyError::ConfidentialTierUnavailable);
-        }
-        validate_endpoint(
-            &config.upstream,
-            config.assurance_tier,
-            config.allow_loopback_upstream,
-        )?;
+        validate_endpoint(&config.upstream, tier, config.allow_loopback_upstream)?;
 
         let boot_unix = now_unix()?;
         let boot_secret = BootSecret::generate()?;
         let instance_key = Arc::new(Ed25519Keypair::generate()?);
         let audience = instance_key.verifying_key_sha256_hex();
+        let hpke = match config.hpke_mode {
+            HpkeMode::Disabled => None,
+            HpkeMode::Optional | HpkeMode::Required => Some(RecipientKeypair::generate()?),
+        };
 
-        let attest_cfg = AttestationConfig::from_verified(
-            config.assurance_tier,
+        let mut attest_cfg = AttestationConfig::from_verified(
+            tier,
             config.model_id.clone(),
             &tls,
             &weights,
             config.attestation_max_concurrency,
             config.attestation_timeout,
-        )?;
+        )?
+        .with_runtime_posture(config.backend, config.kv_offload);
+        if let Some(keypair) = &hpke {
+            attest_cfg = attest_cfg.with_hpke_public_key(keypair.public_key());
+        }
         let signer: Arc<dyn BundleSigner> = instance_key.clone();
-        let attestation = Arc::new(AttestationService::new(
-            attest_cfg,
-            Arc::new(SovereignLocalProvider),
-            signer,
-        )?);
+        let attestation = Arc::new(AttestationService::new(attest_cfg, provider, signer)?);
 
         tracing::info!(
-            assurance_tier = "sovereign-local",
+            assurance_tier = assurance_tier_str(tier),
             backend = ?config.backend,
+            hpke_mode = ?config.hpke_mode,
             "proxy state initialized"
         );
         let receipt_log = match &config.receipt_log_dir {
@@ -149,7 +164,7 @@ impl ProxyState {
         };
 
         Ok(Self {
-            assurance_tier: config.assurance_tier,
+            assurance_tier: tier,
             backend: config.backend,
             model_id: config.model_id,
             upstream: UpstreamClient::new(config.upstream, config.upstream_timeout),
@@ -175,7 +190,33 @@ impl ProxyState {
             attestation,
             tls,
             weights,
+            #[cfg(unix)]
+            ram_weights,
+            hpke_mode: config.hpke_mode,
+            hpke,
+            hpke_replay: HpkeReplayCache::new(),
         })
+    }
+
+    /// Returns the directory that holds unsealed weights in RAM, when the weights are sealed.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn unsealed_weights_path(&self) -> Option<std::path::PathBuf> {
+        self.ram_weights.as_ref().map(RamWeightsGuard::weights_path)
+    }
+
+    /// Returns the raw X25519 public key clients seal requests to, when HPKE is enabled.
+    #[must_use]
+    pub fn hpke_public_key(&self) -> Option<[u8; 32]> {
+        self.hpke
+            .as_ref()
+            .map(|keypair| keypair.public_key().public_key_bytes())
+    }
+
+    /// Returns the raw Ed25519 verifying key that signs receipts for this boot.
+    #[must_use]
+    pub fn receipt_verifying_key(&self) -> [u8; 32] {
+        self.instance_key.verifying_key_bytes()
     }
 
     /// Returns the lowercase hex SHA-256 of this boot's receipt verifying key (the grant audience).
@@ -253,6 +294,45 @@ impl ProxyState {
         self.max_concurrency
             .saturating_sub(self.inflight.available_permits())
     }
+}
+
+/// Loads the weights named by the configuration and returns the RAM guard when unsealed.
+fn load_weights(
+    config: &ProxyConfig,
+) -> Result<(VerifiedWeights, Option<RamWeightsGuard>), ProxyError> {
+    match &config.weight_source {
+        None => Ok((
+            verify_weights_path(
+                &config.weights_dir,
+                config.expected_weights_sha256.as_deref(),
+            )?,
+            None,
+        )),
+        Some(WeightSource::LocalDir {
+            path,
+            expected_sha256,
+        }) => Ok((verify_weights_path(path, expected_sha256.as_deref())?, None)),
+        Some(WeightSource::SealedRamArchive {
+            archive_path,
+            ram_dir,
+            dek_path,
+            expected_sha256,
+        }) => {
+            let keys = FileWeightKeyProvider::new(dek_path.clone());
+            let guard = unseal_weights_to_ram(archive_path, ram_dir, &keys, expected_sha256)?;
+            let verified = guard.verified().clone();
+            Ok((verified, Some(guard)))
+        }
+    }
+}
+
+/// Selects the attestation provider for the declared tier.
+fn select_provider(tier: AssuranceTier) -> Result<Arc<dyn AttestationProvider>, ProxyError> {
+    Ok(match tier {
+        AssuranceTier::SovereignLocal => Arc::new(SovereignLocalProvider),
+        AssuranceTier::ConfidentialCpu => Arc::new(ConfigfsTsmProvider::new()?),
+        AssuranceTier::ConfidentialGpu => Arc::new(GpuCcStubProvider),
+    })
 }
 
 /// Locks a std mutex and maps poisoning to an internal error.

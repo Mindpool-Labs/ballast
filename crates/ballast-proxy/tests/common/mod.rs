@@ -509,3 +509,141 @@ pub fn offline_state(
     let state = Arc::new(ProxyState::new(config)?);
     Ok((state, issuer, weights))
 }
+
+/// Client side of one HPKE exchange: the sealed request body and the client's response key.
+pub struct HpkeExchange {
+    pub body: Vec<u8>,
+    pub request_id: String,
+    pub grant_id: String,
+    pub request_enc: [u8; 32],
+    pub client: ballast_crypto::hpke::RecipientKeypair,
+}
+
+/// Seals `plaintext` to the proxy key and binds it to `request_id`, the grant, and a fresh
+/// response key held by the returned client.
+pub fn hpke_request(
+    proxy_pub: &[u8; 32],
+    grant_id: &str,
+    request_id: &str,
+    expires: u64,
+    plaintext: &[u8],
+) -> Result<HpkeExchange, BoxError> {
+    use ballast_core::schema::{
+        build_hpke_request_aad, HpkeRequestEnvelopeV1, HPKE_SCHEMA_VERSION,
+    };
+    use ballast_crypto::hpke::{seal_once, RecipientKeypair, HPKE_INFO_V1};
+    use base64::engine::general_purpose::STANDARD;
+
+    let client = RecipientKeypair::generate()?;
+    let response_pub = client.public_key().public_key_bytes();
+    let aad = build_hpke_request_aad(
+        request_id,
+        grant_id,
+        ballast_core::AssuranceTier::SovereignLocal,
+        expires,
+        &response_pub,
+    )?;
+    let (enc, ciphertext) = seal_once(proxy_pub, HPKE_INFO_V1, &aad, plaintext)?;
+    let envelope = HpkeRequestEnvelopeV1 {
+        schema_version: HPKE_SCHEMA_VERSION.to_string(),
+        request_id: request_id.to_string(),
+        expires_at_unix: expires,
+        enc_base64: STANDARD.encode(&enc),
+        ciphertext_base64: STANDARD.encode(&ciphertext),
+        response_enc_pubkey_base64: STANDARD.encode(response_pub),
+    };
+    Ok(HpkeExchange {
+        body: serde_json::to_vec(&envelope)?,
+        request_id: request_id.to_string(),
+        grant_id: grant_id.to_string(),
+        request_enc: <[u8; 32]>::try_from(enc.as_slice())?,
+        client,
+    })
+}
+
+/// Opens the HPKE response envelope in `reply` with the client's response key.
+pub fn open_hpke_response(exchange: &HpkeExchange, reply: &Reply) -> Result<Vec<u8>, BoxError> {
+    use ballast_core::schema::{build_hpke_response_aad, HpkeResponseEnvelopeV1};
+    use ballast_crypto::hpke::{open_once, HPKE_INFO_V1};
+    use base64::engine::general_purpose::STANDARD;
+
+    let envelope: HpkeResponseEnvelopeV1 = serde_json::from_slice(&reply.body)?;
+    assert_eq!(envelope.request_id, exchange.request_id);
+    let enc = STANDARD.decode(&envelope.enc_base64)?;
+    let ciphertext = STANDARD.decode(&envelope.ciphertext_base64)?;
+    let aad = build_hpke_response_aad(
+        &exchange.request_id,
+        &exchange.grant_id,
+        ballast_core::AssuranceTier::SovereignLocal,
+        &exchange.request_enc,
+    )?;
+    let opened = open_once(
+        exchange.client.secret(),
+        &enc,
+        HPKE_INFO_V1,
+        &aad,
+        &ciphertext,
+    )?;
+    Ok(opened.to_vec())
+}
+
+/// Lowercase hex SHA-256, computed with the audited rustls provider the proxy also uses.
+pub fn sha256_hex(data: &[u8]) -> Result<String, BoxError> {
+    use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
+    use tokio_rustls::rustls::{CipherSuite, SupportedCipherSuite};
+
+    let provider = default_provider();
+    let hash = provider
+        .cipher_suites
+        .iter()
+        .filter_map(SupportedCipherSuite::tls13)
+        .find(|inner| inner.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256)
+        .map(|inner| inner.common.hash_provider)
+        .ok_or("SHA-256 provider unavailable")?;
+    Ok(hex::encode(hash.hash(data).as_ref()))
+}
+
+/// Decodes the `X-OAGS-Receipt` header of `reply`.
+pub fn receipt_header(reply: &Reply) -> Result<ballast_core::schema::InferenceReceiptV1, BoxError> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let raw = reply
+        .headers
+        .get("x-oags-receipt")
+        .ok_or("missing X-OAGS-Receipt")?
+        .to_str()?;
+    Ok(serde_json::from_slice(&URL_SAFE_NO_PAD.decode(raw)?)?)
+}
+
+/// Sends one HPKE chat request over TLS and returns the exchange and the reply.
+pub async fn hpke_chat(
+    booted: &Booted,
+    grant_id: &str,
+    grant: &str,
+    request_id: &str,
+    plaintext: &Value,
+) -> Result<(HpkeExchange, Reply), BoxError> {
+    let proxy_pub = booted
+        .state
+        .hpke_public_key()
+        .ok_or("HPKE is not enabled")?;
+    let exchange = hpke_request(
+        &proxy_pub,
+        grant_id,
+        request_id,
+        now().saturating_add(60),
+        &serde_json::to_vec(plaintext)?,
+    )?;
+    let reply = https(
+        booted.addr,
+        &booted.ca_der,
+        Method::POST,
+        "/v1/chat/completions",
+        &[
+            ("content-type", ballast_core::schema::HPKE_MEDIA_TYPE),
+            ("x-oags-grant", grant),
+        ],
+        exchange.body.clone(),
+    )
+    .await?;
+    Ok((exchange, reply))
+}

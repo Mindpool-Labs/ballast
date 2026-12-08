@@ -11,6 +11,7 @@ use ballast_core::schema::{
     WeightVerificationMode, RECEIPT_SCHEMA_VERSION,
 };
 use ballast_core::AssuranceTier;
+use ballast_crypto::hpke::{RecipientKeypair, VerifiedHpkeKey};
 use ballast_crypto::receipt::{sign_receipt, Ed25519Keypair};
 use ballast_crypto::tls::build_tls_server_config;
 use ballast_crypto::weights::verify_weights_path;
@@ -192,6 +193,7 @@ fn cli_verify_receipt_valid_tampered_and_wrong_pubkey() -> Result<(), Box<dyn Er
 
 async fn spawn_tls13_attest_server(
     tamper_signature: bool,
+    hpke_key: Option<&VerifiedHpkeKey>,
 ) -> Result<
     (
         SocketAddr,
@@ -207,7 +209,7 @@ async fn spawn_tls13_attest_server(
     std::fs::write(weights_dir.path().join("w.bin"), b"weights")?;
     let weights = verify_weights_path(weights_dir.path(), None)?;
     let signer = Arc::new(Ed25519Keypair::generate()?);
-    let cfg = AttestationConfig::from_verified(
+    let mut cfg = AttestationConfig::from_verified(
         AssuranceTier::SovereignLocal,
         "meta-llama-3-8b".to_owned(),
         &tls,
@@ -215,6 +217,9 @@ async fn spawn_tls13_attest_server(
         DEFAULT_MAX_CONCURRENCY,
         DEFAULT_REQUEST_TIMEOUT,
     )?;
+    if let Some(key) = hpke_key {
+        cfg = cfg.with_hpke_public_key(key);
+    }
     let service = Arc::new(AttestationService::new(
         cfg,
         Arc::new(SovereignLocalProvider),
@@ -279,7 +284,7 @@ async fn cli_attest_enforces_https_spki_and_ed25519_signature() -> Result<(), Bo
     let ca_path = tmp.path().join("ca.pem");
     std::fs::write(&ca_path, CA_PEM)?;
 
-    let (addr, spki, _wdir, server) = spawn_tls13_attest_server(false).await?;
+    let (addr, spki, _wdir, server) = spawn_tls13_attest_server(false, None).await?;
     let https_url = format!("https://localhost:{}/.well-known/attestation", addr.port());
     let insecure_url = format!("http://localhost:{}/.well-known/attestation", addr.port());
 
@@ -322,7 +327,8 @@ async fn cli_attest_enforces_https_spki_and_ed25519_signature() -> Result<(), Bo
 
     server.abort();
 
-    let (tamper_addr, tamper_spki, _wdir2, tamper_server) = spawn_tls13_attest_server(true).await?;
+    let (tamper_addr, tamper_spki, _wdir2, tamper_server) =
+        spawn_tls13_attest_server(true, None).await?;
     let tamper_url = format!(
         "https://localhost:{}/.well-known/attestation",
         tamper_addr.port()
@@ -387,5 +393,169 @@ fn cli_serve_fails_closed_for_confidential_tiers() -> Result<(), Box<dyn Error>>
         );
     }
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_seal_weights_matches_verify_weights_refuses_overwrite_and_rejects_0644_dek(
+) -> Result<(), Box<dyn Error>> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let tmp = tempfile::tempdir()?;
+    let src_dir = tmp.path().join("weights");
+    std::fs::create_dir(&src_dir)?;
+    std::fs::write(src_dir.join("layer.safetensors"), b"model-weights-data")?;
+    std::fs::create_dir(src_dir.join("nested"))?;
+    std::fs::write(src_dir.join("nested/tokenizer.json"), b"{}")?;
+
+    let dek_path = tmp.path().join("weights.dek");
+    let mut dek_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&dek_path)?;
+    dek_file.write_all(&[0x5Au8; 32])?;
+    dek_file.sync_all()?;
+
+    let archive_path = tmp.path().join("weights.blstw");
+    let seal_out = Command::new(ballast_bin())
+        .args(["seal-weights", "--source-dir"])
+        .arg(&src_dir)
+        .arg("--out-archive")
+        .arg(&archive_path)
+        .arg("--dek-file")
+        .arg(&dek_path)
+        .output()?;
+    assert!(seal_out.status.success());
+
+    let sealed_json: Value = serde_json::from_slice(&seal_out.stdout)?;
+    let sealed_digest = sealed_json
+        .get("manifest_sha256")
+        .and_then(Value::as_str)
+        .ok_or("missing manifest_sha256")?;
+    let reported_archive = sealed_json
+        .get("archive_path")
+        .and_then(Value::as_str)
+        .ok_or("missing archive_path")?;
+    assert_eq!(reported_archive, archive_path.display().to_string());
+
+    let verify_out = Command::new(ballast_bin())
+        .args(["verify-weights", "--path"])
+        .arg(&src_dir)
+        .output()?;
+    assert!(verify_out.status.success());
+    let verify_json: Value = serde_json::from_slice(&verify_out.stdout)?;
+    assert_eq!(
+        verify_json.get("manifest_sha256").and_then(Value::as_str),
+        Some(sealed_digest)
+    );
+    assert_eq!(
+        std::fs::metadata(&archive_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Refuses overwrite of existing archive.
+    let overwrite_out = Command::new(ballast_bin())
+        .args(["seal-weights", "--source-dir"])
+        .arg(&src_dir)
+        .arg("--out-archive")
+        .arg(&archive_path)
+        .arg("--dek-file")
+        .arg(&dek_path)
+        .output()?;
+    assert!(!overwrite_out.status.success());
+
+    // Rejects 0o644 DEK file.
+    let loose_dek = tmp.path().join("loose.dek");
+    std::fs::write(&loose_dek, [0x5Au8; 32])?;
+    std::fs::set_permissions(&loose_dek, std::fs::Permissions::from_mode(0o644))?;
+    let loose_archive = tmp.path().join("should-not-exist.blstw");
+    let loose_out = Command::new(ballast_bin())
+        .args(["seal-weights", "--source-dir"])
+        .arg(&src_dir)
+        .arg("--out-archive")
+        .arg(&loose_archive)
+        .arg("--dek-file")
+        .arg(&loose_dek)
+        .output()?;
+    assert!(!loose_out.status.success());
+    assert!(!loose_archive.exists());
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_attest_require_hpke_rejects_missing_and_accepts_verified_hpke_key(
+) -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let ca_path = tmp.path().join("ca.pem");
+    std::fs::write(&ca_path, CA_PEM)?;
+
+    // Server without HPKE key fails --require-hpke.
+    let (no_hpke_addr, no_hpke_spki, _wdir1, no_hpke_server) =
+        spawn_tls13_attest_server(false, None).await?;
+    let no_hpke_url = format!(
+        "https://localhost:{}/.well-known/attestation",
+        no_hpke_addr.port()
+    );
+    let ca_clone = ca_path.clone();
+    let missing_out = tokio::task::spawn_blocking(move || {
+        Command::new(ballast_bin())
+            .args(["attest", "--url", &no_hpke_url, "--ca-cert"])
+            .arg(&ca_clone)
+            .args(["--pin-spki", &no_hpke_spki, "--require-hpke"])
+            .output()
+    })
+    .await??;
+    assert!(!missing_out.status.success());
+    no_hpke_server.abort();
+
+    // Server with VerifiedHpkeKey succeeds under --require-hpke.
+    let hpke_kp = RecipientKeypair::generate()?;
+    let (hpke_addr, hpke_spki, _wdir2, hpke_server) =
+        spawn_tls13_attest_server(false, Some(hpke_kp.public_key())).await?;
+    let hpke_url = format!(
+        "https://localhost:{}/.well-known/attestation",
+        hpke_addr.port()
+    );
+    let ok_out = tokio::task::spawn_blocking(move || {
+        Command::new(ballast_bin())
+            .args(["attest", "--url", &hpke_url, "--ca-cert"])
+            .arg(&ca_path)
+            .args(["--pin-spki", &hpke_spki, "--require-hpke"])
+            .output()
+    })
+    .await??;
+    assert!(ok_out.status.success());
+    let bundle: AttestationBundleV1 = parse_json_no_duplicate_keys(&ok_out.stdout)?;
+    assert_eq!(
+        bundle.hpke_public_key_base64.as_deref(),
+        Some(hpke_kp.public_key().public_key_base64().as_str())
+    );
+    hpke_server.abort();
+
+    Ok(())
+}
+
+#[test]
+fn cli_serve_help_excludes_tsm_report_root_and_includes_phase2_flags() -> Result<(), Box<dyn Error>>
+{
+    let out = Command::new(ballast_bin())
+        .args(["serve", "--help"])
+        .output()?;
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout)?;
+    assert!(!stdout.contains("--tsm-report-root"));
+    for flag in [
+        "--enable-hpke",
+        "--require-hpke",
+        "--sealed-weights-archive",
+        "--ram-weights-dir",
+        "--weight-dek-file",
+    ] {
+        assert!(stdout.contains(flag), "missing expected flag {flag}");
+    }
     Ok(())
 }

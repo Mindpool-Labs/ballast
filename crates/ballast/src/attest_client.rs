@@ -2,11 +2,16 @@
 
 //! Fail-closed TLS 1.3 attestation client for `GET /.well-known/attestation`.
 
-use ballast_core::schema::{parse_json_no_duplicate_keys, AttestationBundleV1, SchemaError};
-use ballast_core::{is_valid_nonce_hex, is_valid_sha256_hex};
-use ballast_crypto::receipt::{parse_verifying_key_base64, verify_attestation};
+use ballast_attest::{verify_quote_report_data, AttestError};
+use ballast_core::schema::{
+    build_report_data_v2_transcript, parse_json_no_duplicate_keys, AttestationBundleV1, SchemaError,
+};
+use ballast_core::{is_valid_nonce_hex, is_valid_sha256_hex, AssuranceTier};
+use ballast_crypto::receipt::{parse_verifying_key_base64, sha512_chunks, verify_attestation};
 use ballast_crypto::tls::compute_spki_sha256_from_der;
 use ballast_crypto::CryptoError;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
@@ -72,6 +77,16 @@ pub enum AttestClientError {
     NonceMismatch,
     #[error("attestation bundle tls_spki_sha256 does not match live peer certificate")]
     LiveSpkiMismatch,
+    #[error("attestation bundle missing required hpke_public_key_base64")]
+    MissingHpkeKey,
+    #[error("attestation bundle hpke_public_key_base64 must decode to 32 bytes")]
+    InvalidHpkeKey,
+    #[error("attestation bundle missing required tee_quote_base64")]
+    MissingTeeQuote,
+    #[error("attestation bundle tee_quote_base64 is malformed or empty")]
+    InvalidTeeQuote,
+    #[error("hardware TEE quote verification failed: {0}")]
+    TeeQuoteVerification(#[from] AttestError),
     #[error("cryptographic verification failed: {0}")]
     Crypto(#[from] CryptoError),
     #[error("attestation request timed out")]
@@ -259,6 +274,7 @@ pub async fn fetch_and_verify_attestation(
     nonce: Option<&str>,
     ca_cert: Option<&Path>,
     pin_spki: Option<&str>,
+    require_hpke: bool,
 ) -> Result<AttestationBundleV1, AttestClientError> {
     let parsed = parse_https_url(url)?;
 
@@ -350,7 +366,13 @@ pub async fn fetch_and_verify_attestation(
         conn_task.abort();
 
         let bundle: AttestationBundleV1 = parse_json_no_duplicate_keys(&body_bytes)?;
-        verify_bundle_checks(&bundle, &expected_nonce, &live_peer_spki_sha256, pin_spki)?;
+        verify_bundle_checks(
+            &bundle,
+            &expected_nonce,
+            &live_peer_spki_sha256,
+            pin_spki,
+            require_hpke,
+        )?;
         Ok(bundle)
     })
     .await
@@ -362,6 +384,7 @@ fn verify_bundle_checks(
     expected_nonce: &str,
     live_peer_spki_sha256: &str,
     pin_spki: Option<&str>,
+    require_hpke: bool,
 ) -> Result<(), AttestClientError> {
     if bundle.nonce != expected_nonce {
         return Err(AttestClientError::NonceMismatch);
@@ -375,8 +398,71 @@ fn verify_bundle_checks(
         }
     }
 
-    let pubkey_bytes = parse_verifying_key_base64(&bundle.receipt_verifying_key_base64)?;
-    verify_attestation(&pubkey_bytes, bundle)?;
+    let verifying_key_bytes = parse_verifying_key_base64(&bundle.receipt_verifying_key_base64)?;
+    verify_attestation(&verifying_key_bytes, bundle)?;
+
+    let hpke_pub = decode_bundle_hpke_key(bundle, require_hpke)?;
+    if bundle.assurance_tier != AssuranceTier::SovereignLocal {
+        verify_confidential_tee_quote(
+            bundle,
+            expected_nonce,
+            &verifying_key_bytes,
+            hpke_pub.as_ref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn decode_bundle_hpke_key(
+    bundle: &AttestationBundleV1,
+    require_hpke: bool,
+) -> Result<Option<[u8; 32]>, AttestClientError> {
+    if let Some(encoded) = bundle.hpke_public_key_base64.as_deref() {
+        let decoded = STANDARD
+            .decode(encoded)
+            .map_err(|_| AttestClientError::InvalidHpkeKey)?;
+        let key: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| AttestClientError::InvalidHpkeKey)?;
+        // Reject unusable or all-zero X25519 keys fail-closed.
+        let _ = ballast_crypto::hpke::setup_base_sender(&key)
+            .map_err(|_| AttestClientError::InvalidHpkeKey)?;
+        Ok(Some(key))
+    } else {
+        if bundle.assurance_tier != AssuranceTier::SovereignLocal || require_hpke {
+            return Err(AttestClientError::MissingHpkeKey);
+        }
+        Ok(None)
+    }
+}
+
+fn verify_confidential_tee_quote(
+    bundle: &AttestationBundleV1,
+    expected_nonce: &str,
+    verifying_key_bytes: &[u8; 32],
+    hpke_pub: Option<&[u8; 32]>,
+) -> Result<(), AttestClientError> {
+    let quote_b64 = bundle
+        .tee_quote_base64
+        .as_deref()
+        .ok_or(AttestClientError::MissingTeeQuote)?;
+    let quote_bytes = STANDARD
+        .decode(quote_b64)
+        .map_err(|_| AttestClientError::InvalidTeeQuote)?;
+    if quote_bytes.is_empty() {
+        return Err(AttestClientError::InvalidTeeQuote);
+    }
+
+    let decoded_nonce = hex::decode(expected_nonce).map_err(|_| AttestClientError::InvalidNonce)?;
+    let transcript = build_report_data_v2_transcript(
+        &decoded_nonce,
+        &bundle.tls_spki_sha256,
+        &bundle.model_manifest_sha256,
+        verifying_key_bytes,
+        hpke_pub,
+    )?;
+    let expected_report_data = sha512_chunks(&[&transcript]);
+    verify_quote_report_data(&bundle.hardware_tee, &quote_bytes, &expected_report_data)?;
     Ok(())
 }
 
@@ -549,19 +635,21 @@ mod tests {
         let url = format!("https://localhost:{}/.well-known/attestation", addr.port());
 
         // Valid request with generated nonce and pinned SPKI passes.
-        let bundle = fetch_and_verify_attestation(&url, None, Some(&ca_path), Some(&spki)).await?;
+        let bundle =
+            fetch_and_verify_attestation(&url, None, Some(&ca_path), Some(&spki), false).await?;
         assert_eq!(bundle.tls_spki_sha256, spki);
         assert_eq!(bundle.assurance_tier, AssuranceTier::SovereignLocal);
 
         // Wrong --pin-spki fails closed.
         let wrong_pin = "0".repeat(64);
         let pin_err =
-            fetch_and_verify_attestation(&url, None, Some(&ca_path), Some(&wrong_pin)).await;
+            fetch_and_verify_attestation(&url, None, Some(&ca_path), Some(&wrong_pin), false).await;
         assert!(matches!(pin_err, Err(AttestClientError::PinSpkiMismatch)));
 
         // Non-HTTPS fails closed.
         let http_url = format!("http://localhost:{}/.well-known/attestation", addr.port());
-        let http_err = fetch_and_verify_attestation(&http_url, None, Some(&ca_path), None).await;
+        let http_err =
+            fetch_and_verify_attestation(&http_url, None, Some(&ca_path), None, false).await;
         assert!(matches!(http_err, Err(AttestClientError::NonHttpsUrl)));
 
         server_handle.abort();
@@ -573,9 +661,14 @@ mod tests {
             "https://localhost:{}/.well-known/attestation",
             tamper_addr.port()
         );
-        let tamper_err =
-            fetch_and_verify_attestation(&tamper_url, None, Some(&ca_path), Some(&tamper_spki))
-                .await;
+        let tamper_err = fetch_and_verify_attestation(
+            &tamper_url,
+            None,
+            Some(&ca_path),
+            Some(&tamper_spki),
+            false,
+        )
+        .await;
         assert!(matches!(
             tamper_err,
             Err(AttestClientError::Crypto(CryptoError::SignatureInvalid))
@@ -593,6 +686,194 @@ mod tests {
         std::fs::write(&oversized, bytes)?;
         let err = load_root_store(&oversized);
         assert!(matches!(err, Err(AttestClientError::CaCertIo(_))));
+        Ok(())
+    }
+
+    fn signed_test_bundle(
+        signer: &Ed25519Keypair,
+        tier: AssuranceTier,
+        hardware_tee: &str,
+        nonce: &str,
+        spki: &str,
+        hpke_key: Option<&ballast_crypto::hpke::VerifiedHpkeKey>,
+        quote_bytes: Option<&[u8]>,
+    ) -> Result<AttestationBundleV1, Box<dyn Error>> {
+        use ballast_core::schema::{
+            AttestationBundlePayloadV1, WeightVerificationMode, ATTESTATION_SCHEMA_VERSION,
+        };
+        use ballast_crypto::receipt::sign_attestation;
+
+        let payload = AttestationBundlePayloadV1 {
+            schema_version: ATTESTATION_SCHEMA_VERSION.to_owned(),
+            assurance_tier: tier,
+            hardware_tee: hardware_tee.to_owned(),
+            fips_mode: tier != AssuranceTier::SovereignLocal,
+            weight_verification: WeightVerificationMode::PinnedLocalDir,
+            model_id: "meta-llama-3-8b".to_owned(),
+            image_digest: None,
+            model_manifest_sha256: "b".repeat(64),
+            tls_spki_sha256: spki.to_owned(),
+            hpke_public_key_base64: hpke_key
+                .map(ballast_crypto::hpke::VerifiedHpkeKey::public_key_base64),
+            receipt_verifying_key_base64: signer.verifying_key_base64(),
+            nonce: nonce.to_owned(),
+            issued_at_unix: 1_765_200_000,
+            tee_quote_base64: quote_bytes.map(|q| STANDARD.encode(q)),
+        };
+        let sig = sign_attestation(signer, &payload)?;
+        Ok(payload.into_signed(sig))
+    }
+
+    #[test]
+    fn verify_bundle_checks_enforces_require_hpke() -> Result<(), Box<dyn Error>> {
+        let signer = Ed25519Keypair::generate()?;
+        let hpke_kp = ballast_crypto::hpke::RecipientKeypair::generate()?;
+        let nonce = "0123456789abcdef".repeat(2);
+        let spki = "a".repeat(64);
+
+        let without_hpke = signed_test_bundle(
+            &signer,
+            AssuranceTier::SovereignLocal,
+            "none",
+            &nonce,
+            &spki,
+            None,
+            None,
+        )?;
+        verify_bundle_checks(&without_hpke, &nonce, &spki, None, false)?;
+        assert!(matches!(
+            verify_bundle_checks(&without_hpke, &nonce, &spki, None, true),
+            Err(AttestClientError::MissingHpkeKey)
+        ));
+
+        let mut bad_len_payload = without_hpke.payload();
+        bad_len_payload.hpke_public_key_base64 = Some(STANDARD.encode([0x11u8; 31]));
+        let bad_sig = ballast_crypto::receipt::sign_attestation(&signer, &bad_len_payload)?;
+        let bad_hpke = bad_len_payload.into_signed(bad_sig);
+        assert!(matches!(
+            verify_bundle_checks(&bad_hpke, &nonce, &spki, None, true),
+            Err(AttestClientError::InvalidHpkeKey)
+        ));
+
+        let with_hpke = signed_test_bundle(
+            &signer,
+            AssuranceTier::SovereignLocal,
+            "none",
+            &nonce,
+            &spki,
+            Some(hpke_kp.public_key()),
+            None,
+        )?;
+        verify_bundle_checks(&with_hpke, &nonce, &spki, None, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn verify_bundle_checks_verifies_confidential_cpu_tee_quote_and_hpke(
+    ) -> Result<(), Box<dyn Error>> {
+        let signer = Ed25519Keypair::generate()?;
+        let hpke_kp = ballast_crypto::hpke::RecipientKeypair::generate()?;
+        let nonce = "0123456789abcdef".repeat(2);
+        let decoded_nonce = hex::decode(&nonce)?;
+        let spki = "a".repeat(64);
+        let manifest_sha = "b".repeat(64);
+
+        let hpke_pub = hpke_kp.public_key().public_key_bytes();
+        let transcript = build_report_data_v2_transcript(
+            &decoded_nonce,
+            &spki,
+            &manifest_sha,
+            &signer.verifying_key_bytes(),
+            Some(&hpke_pub),
+        )?;
+        let report_data = sha512_chunks(&[&transcript]);
+
+        for (tee, len, start, end) in [
+            ("sev-snp", 1184usize, 0x50usize, 0x90usize),
+            ("tdx", 1024usize, 568usize, 632usize),
+        ] {
+            let mut quote = vec![0xAAu8; len];
+            let slot = quote
+                .get_mut(start..end)
+                .ok_or("invalid quote report_data slice")?;
+            slot.copy_from_slice(&report_data);
+
+            let valid = signed_test_bundle(
+                &signer,
+                AssuranceTier::ConfidentialCpu,
+                tee,
+                &nonce,
+                &spki,
+                Some(hpke_kp.public_key()),
+                Some(&quote),
+            )?;
+            verify_bundle_checks(&valid, &nonce, &spki, None, false)?;
+
+            // Tampered report_data inside quote fails closed.
+            let mut bad_quote = quote.clone();
+            if let Some(first) = bad_quote.get_mut(start) {
+                *first ^= 0xFF;
+            }
+            let tampered_quote_bundle = signed_test_bundle(
+                &signer,
+                AssuranceTier::ConfidentialCpu,
+                tee,
+                &nonce,
+                &spki,
+                Some(hpke_kp.public_key()),
+                Some(&bad_quote),
+            )?;
+            assert!(matches!(
+                verify_bundle_checks(&tampered_quote_bundle, &nonce, &spki, None, false),
+                Err(AttestClientError::TeeQuoteVerification(
+                    AttestError::InvalidQuote(_)
+                ))
+            ));
+        }
+
+        // Missing HPKE key or missing/empty quote on ConfidentialCpu fails closed.
+        let missing_hpke = signed_test_bundle(
+            &signer,
+            AssuranceTier::ConfidentialCpu,
+            "sev-snp",
+            &nonce,
+            &spki,
+            None,
+            Some(&vec![0u8; 1184]),
+        )?;
+        assert!(matches!(
+            verify_bundle_checks(&missing_hpke, &nonce, &spki, None, false),
+            Err(AttestClientError::MissingHpkeKey)
+        ));
+
+        let missing_quote = signed_test_bundle(
+            &signer,
+            AssuranceTier::ConfidentialCpu,
+            "sev-snp",
+            &nonce,
+            &spki,
+            Some(hpke_kp.public_key()),
+            None,
+        )?;
+        assert!(matches!(
+            verify_bundle_checks(&missing_quote, &nonce, &spki, None, false),
+            Err(AttestClientError::MissingTeeQuote)
+        ));
+
+        let empty_quote = signed_test_bundle(
+            &signer,
+            AssuranceTier::ConfidentialCpu,
+            "sev-snp",
+            &nonce,
+            &spki,
+            Some(hpke_kp.public_key()),
+            Some(&[]),
+        )?;
+        assert!(matches!(
+            verify_bundle_checks(&empty_quote, &nonce, &spki, None, false),
+            Err(AttestClientError::InvalidTeeQuote)
+        ));
+
         Ok(())
     }
 }

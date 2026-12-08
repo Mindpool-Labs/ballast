@@ -198,7 +198,7 @@ async fn insecure_uds_socket_or_parent_mode_fails_startup() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn confidential_tiers_fail_closed_in_phase_one() -> TestResult {
+async fn confidential_cpu_without_tee_fails_closed_before_serving() -> TestResult {
     let weights = weights_dir()?;
     let issuer = common::issuer()?;
     let sock_dir = common::socket_dir()?;
@@ -212,8 +212,17 @@ async fn confidential_tiers_fail_closed_in_phase_one() -> TestResult {
         &issuer,
     )?;
     config.assurance_tier = ballast_core::AssuranceTier::ConfidentialCpu;
+    config.hpke_mode = ballast_proxy::HpkeMode::Required;
     config.require_fips = false;
-    assert!(ProxyState::new(config).is_err());
+    let Err(err) = ProxyState::new(config) else {
+        return Err("confidential-cpu must not start without a TEE".into());
+    };
+    assert!(matches!(
+        err,
+        ballast_proxy::ProxyError::Attest(ballast_attest::AttestError::HardwareTeeUnavailable)
+            | ballast_proxy::ProxyError::Crypto(_)
+            | ballast_proxy::ProxyError::Guardrail(_)
+    ));
     Ok(())
 }
 

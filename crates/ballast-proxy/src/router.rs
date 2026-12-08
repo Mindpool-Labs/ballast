@@ -3,9 +3,15 @@
 //! Allowlisted Axum routes, request admission, and the non-streaming and streaming chat paths.
 
 use crate::chat::{apply_backend_isolation, plan_chat, sanitize_completion, ChatRejection};
+use crate::config::HpkeMode;
+use crate::envelope::{
+    check_window, locality_header_value, open_request, parse_envelope, prepare_response,
+    EnvelopeRejection, HpkeReply, HPKE_EXPIRY_GRACE_SECS,
+};
 use crate::grant::{admit_grant, admit_model, AdmittedGrant, GrantRejection};
 use crate::ledger::{LedgerError, LedgerKey};
 use crate::receipt::{ReceiptBase, Settlement};
+use crate::replay::ReplayClaim;
 use crate::sse::{receipt_event, sanitized_error_event, SseSanitizer};
 use crate::state::now_unix;
 use crate::upstream::{collect_limited, UpstreamError};
@@ -18,7 +24,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use ballast_core::schema::{
     parse_json_no_duplicate_keys, ChatCompletionRequestV1, InferenceReceiptV1,
-    OipsLocalitySignalV1, ReceiptOutcome, OIPS_SCHEMA_VERSION,
+    OipsLocalitySignalV1, ReceiptOutcome, HPKE_MEDIA_TYPE, OIPS_SCHEMA_VERSION,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -43,6 +49,7 @@ const MAX_UPSTREAM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const GRANT_HEADER: &str = "x-oags-grant";
 const RECEIPT_HEADER: &str = "x-oags-receipt";
 const REQUEST_ID_HEADER: &str = "x-request-id";
+const LOCALITY_HEADER: &str = "x-oips-locality";
 
 /// Builds the router for the five allowlisted routes. Every other path returns `404`.
 pub fn build_router(state: Arc<ProxyState>) -> Router {
@@ -93,16 +100,7 @@ async fn oips_signal(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -
             &request_id,
         );
     };
-    let signal = OipsLocalitySignalV1 {
-        schema_version: OIPS_SCHEMA_VERSION.to_string(),
-        assurance_tier: state.assurance_tier,
-        backend: state.backend,
-        model_id: state.model_id.clone(),
-        queue_depth: u64::try_from(state.in_flight()).unwrap_or(u64::MAX),
-        max_concurrency: u64::try_from(state.max_concurrency).unwrap_or(u64::MAX),
-        prefix_block_digests: Vec::new(),
-        observed_at_unix,
-    };
+    let signal = locality_signal(&state, observed_at_unix);
     match serde_json::to_value(&signal) {
         Ok(value) => json_response(StatusCode::OK, &value, Some(&request_id)),
         Err(_) => error_response(
@@ -111,6 +109,29 @@ async fn oips_signal(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -
             &request_id,
         ),
     }
+}
+
+/// Body encoding selected from `Content-Type` and the configured HPKE mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    Plaintext,
+    Hpke,
+}
+
+/// Returns the body kind, or `None` when the media type is refused for this mode.
+fn select_body_kind(headers: &HeaderMap, mode: HpkeMode) -> Option<BodyKind> {
+    let is_hpke = media_type(headers).is_some_and(|value| value == HPKE_MEDIA_TYPE);
+    match (mode, is_hpke) {
+        (HpkeMode::Disabled, true) | (HpkeMode::Required, false) => None,
+        (_, true) => Some(BodyKind::Hpke),
+        (_, false) => Some(BodyKind::Plaintext),
+    }
+}
+
+fn media_type(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let essence = raw.split(';').next()?;
+    Some(essence.trim().to_ascii_lowercase())
 }
 
 async fn chat_completions(
@@ -126,7 +147,30 @@ async fn chat_completions(
     let Ok(permit) = Arc::clone(&state.inflight).try_acquire_owned() else {
         return busy_response(&request_id);
     };
-    let bytes = match read_body(&headers, body, state.max_request_body_bytes).await {
+    match select_body_kind(&headers, state.hpke_mode) {
+        None => error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            &request_id,
+        ),
+        Some(BodyKind::Plaintext) => {
+            plaintext_chat(state, admitted, &headers, body, permit, request_id).await
+        }
+        Some(BodyKind::Hpke) => {
+            hpke_chat(state, admitted, &headers, body, permit, request_id).await
+        }
+    }
+}
+
+async fn plaintext_chat(
+    state: Arc<ProxyState>,
+    admitted: AdmittedGrant,
+    headers: &HeaderMap,
+    body: Body,
+    permit: OwnedSemaphorePermit,
+    request_id: String,
+) -> Response {
+    let bytes = match read_body(headers, body, state.max_request_body_bytes).await {
         Ok(bytes) => bytes,
         Err(status) => return error_response(status, "request_body", &request_id),
     };
@@ -135,20 +179,176 @@ async fn chat_completions(
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_request", &request_id),
     };
     drop(bytes);
-    if admit_model(&state, &admitted.grant, &req.model).is_err() {
+    run_chat(state, admitted, req, request_id, permit, None).await
+}
+
+/// Runs the HPKE pipeline: open, pre-validate the response key, claim the replay slot, then
+/// hand the decrypted request to the normal budget and upstream path.
+fn claim_hpke_replay(
+    state: &ProxyState,
+    request_enc: [u8; 32],
+    key: &LedgerKey,
+    expires_at_unix: u64,
+    request_id: &str,
+) -> Result<(), Response> {
+    let Ok(claim_now) = now_unix() else {
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            request_id,
+        ));
+    };
+    let retain_until = expires_at_unix.saturating_add(HPKE_EXPIRY_GRACE_SECS);
+    match state.hpke_replay.claim_with_clock(
+        request_enc,
+        key,
+        retain_until,
+        &state.clock,
+        claim_now,
+    ) {
+        Ok(ReplayClaim::Claimed) => Ok(()),
+        Ok(ReplayClaim::Expired) => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_hpke_envelope",
+            request_id,
+        )),
+        Ok(ReplayClaim::Duplicate) => {
+            Err(error_response(StatusCode::CONFLICT, "replay", request_id))
+        }
+        Ok(ReplayClaim::Full) => Err(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "replay_cache_full",
+            request_id,
+        )),
+        Err(_) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            request_id,
+        )),
+    }
+}
+
+async fn hpke_chat(
+    state: Arc<ProxyState>,
+    admitted: AdmittedGrant,
+    headers: &HeaderMap,
+    body: Body,
+    permit: OwnedSemaphorePermit,
+    request_id: String,
+) -> Response {
+    let raw = match read_body(
+        headers,
+        body,
+        state.max_request_body_bytes.saturating_mul(2),
+    )
+    .await
+    {
+        Ok(raw) => raw,
+        Err(status) => return error_response(status, "request_body", &request_id),
+    };
+    let parsed = match parse_envelope(&raw) {
+        Ok(parsed) => parsed,
+        Err(rejection) => return envelope_error(rejection, &request_id),
+    };
+    drop(raw);
+    let request_id = parsed.request_id.clone();
+    let Ok(system_now) = now_unix() else {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            &request_id,
+        );
+    };
+    let effective = state.clock.effective_now(system_now);
+    if let Err(rejection) = check_window(parsed.expires_at_unix, effective) {
+        return envelope_error(rejection, &request_id);
+    }
+    let Some(keypair) = state.hpke.as_ref() else {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            &request_id,
+        );
+    };
+    let grant_id = admitted.grant.grant_id.clone();
+    let plaintext = match open_request(
+        keypair.secret(),
+        &parsed,
+        &grant_id,
+        state.assurance_tier,
+        state.max_request_body_bytes,
+    ) {
+        Ok(plaintext) => plaintext,
+        Err(rejection) => return envelope_error(rejection, &request_id),
+    };
+    let (response_enc, sender) = match prepare_response(&parsed.response_enc_pubkey) {
+        Ok(prepared) => prepared,
+        Err(rejection) => return envelope_error(rejection, &request_id),
+    };
+    let key = LedgerKey {
+        issuer_id: admitted.grant.issuer_id.clone(),
+        grant_id: grant_id.clone(),
+    };
+    if let Err(resp) = claim_hpke_replay(
+        &state,
+        parsed.request_enc,
+        &key,
+        parsed.expires_at_unix,
+        &request_id,
+    ) {
+        return resp;
+    }
+    let req: ChatCompletionRequestV1 = match parse_json_no_duplicate_keys(plaintext.as_slice()) {
+        Ok(req) => req,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_request", &request_id),
+    };
+    drop(plaintext);
+    let reply = HpkeReply {
+        request_id: request_id.clone(),
+        grant_id,
+        tier: state.assurance_tier,
+        request_enc: parsed.request_enc,
+        response_enc,
+        sender,
+        observed_at_unix: system_now,
+    };
+    run_chat(state, admitted, req, request_id, permit, Some(reply)).await
+}
+
+fn envelope_error(rejection: EnvelopeRejection, request_id: &str) -> Response {
+    let (status, error_type) = match rejection {
+        EnvelopeRejection::Malformed => (StatusCode::BAD_REQUEST, "invalid_envelope"),
+        EnvelopeRejection::Expired => (StatusCode::BAD_REQUEST, "envelope_expired"),
+        EnvelopeRejection::PlaintextTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "request_body"),
+        EnvelopeRejection::DecryptFailed => (StatusCode::BAD_REQUEST, "decrypt_failed"),
+        EnvelopeRejection::InvalidResponseKey => (StatusCode::BAD_REQUEST, "invalid_response_key"),
+    };
+    error_response(status, error_type, request_id)
+}
+
+/// Budget, isolation, and upstream path shared by plaintext and HPKE requests.
+async fn run_chat(
+    state: Arc<ProxyState>,
+    admitted: AdmittedGrant,
+    req: ChatCompletionRequestV1,
+    request_id: String,
+    permit: OwnedSemaphorePermit,
+    hpke: Option<HpkeReply>,
+) -> Response {
+    let grant = &admitted.grant;
+    if admit_model(&state, grant, &req.model).is_err() {
         return error_response(StatusCode::FORBIDDEN, "forbidden", &request_id);
     }
     let stream = req.stream.unwrap_or(false);
-    if stream && state.receipt_log_enabled {
+    if stream && (state.receipt_log_enabled || hpke.is_some()) {
         return error_response(StatusCode::BAD_REQUEST, "stream_unsupported", &request_id);
     }
-    let plan = match plan_chat(req, &admitted.grant, state.prompt_limits) {
+    let plan = match plan_chat(req, grant, state.prompt_limits) {
         Ok(plan) => plan,
         Err(ChatRejection::Invalid(_)) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid_request", &request_id)
         }
     };
-    let grant = &admitted.grant;
     if !state.tenant_admissible(&grant.tenant_id) {
         return error_response(StatusCode::FORBIDDEN, "tenant_not_admitted", &request_id);
     }
@@ -205,33 +405,46 @@ async fn chat_completions(
         settlement.refund_unused();
         return error_response(StatusCode::FORBIDDEN, "tenant_not_admitted", &request_id);
     }
-    forward_chat(
-        state,
+    let dispatch = ChatDispatch {
         settlement,
-        plan.fields,
-        plan.stream,
-        &tenant_id,
-        &request_id,
+        fields: plan.fields,
+        stream: plan.stream,
+        tenant_id,
+        request_id,
         permit,
-    )
-    .await
+        hpke,
+    };
+    forward_chat(state, dispatch).await
 }
 
-async fn forward_chat(
-    state: Arc<ProxyState>,
+/// Everything the upstream stage needs once budget is reserved.
+struct ChatDispatch {
     settlement: Settlement,
-    mut fields: Map<String, Value>,
+    fields: Map<String, Value>,
     stream: bool,
-    tenant_id: &str,
-    request_id: &str,
+    tenant_id: String,
+    request_id: String,
     permit: OwnedSemaphorePermit,
-) -> Response {
-    if apply_backend_isolation(&mut fields, state.backend, &state.boot_secret, tenant_id).is_err() {
+    hpke: Option<HpkeReply>,
+}
+
+async fn forward_chat(state: Arc<ProxyState>, dispatch: ChatDispatch) -> Response {
+    let ChatDispatch {
+        settlement,
+        mut fields,
+        stream,
+        tenant_id,
+        request_id,
+        permit,
+        hpke,
+    } = dispatch;
+    if apply_backend_isolation(&mut fields, state.backend, &state.boot_secret, &tenant_id).is_err()
+    {
         settlement.refund_unused();
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            request_id,
+            &request_id,
         );
     }
     let Ok(payload) = serde_json::to_vec(&Value::Object(fields)).map(Zeroizing::new) else {
@@ -239,7 +452,7 @@ async fn forward_chat(
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            request_id,
+            &request_id,
         );
     };
     let sent = state
@@ -247,7 +460,7 @@ async fn forward_chat(
         .send(
             Method::POST,
             "/v1/chat/completions",
-            request_id,
+            &request_id,
             Some(Bytes::copy_from_slice(&payload)),
         )
         .await;
@@ -257,13 +470,13 @@ async fn forward_chat(
         Err(UpstreamError::Unavailable) => {
             tracing::warn!("upstream unavailable before dispatch; reservation refunded");
             settlement.refund_unused();
-            return error_response(StatusCode::BAD_GATEWAY, "upstream_unavailable", request_id);
+            return error_response(StatusCode::BAD_GATEWAY, "upstream_unavailable", &request_id);
         }
         Err(UpstreamError::Timeout) => {
-            return upstream_failure(settlement, StatusCode::GATEWAY_TIMEOUT, request_id).await;
+            return upstream_failure(settlement, StatusCode::GATEWAY_TIMEOUT, &request_id).await;
         }
         Err(UpstreamError::Protocol) => {
-            return upstream_failure(settlement, StatusCode::BAD_GATEWAY, request_id).await;
+            return upstream_failure(settlement, StatusCode::BAD_GATEWAY, &request_id).await;
         }
     };
     if !response.status().is_success() {
@@ -273,18 +486,18 @@ async fn forward_chat(
             collect_limited(response.into_body(), MAX_ERROR_DRAIN_BYTES),
         )
         .await;
-        return upstream_failure(settlement, status, request_id).await;
+        return upstream_failure(settlement, status, &request_id).await;
     }
     if stream {
         stream_response(
             response,
             settlement,
-            request_id,
+            &request_id,
             permit,
             state.upstream.timeout(),
         )
     } else {
-        complete_response(&state, settlement, response, request_id).await
+        complete_response(&state, settlement, response, &request_id, hpke).await
     }
 }
 
@@ -293,6 +506,7 @@ async fn complete_response(
     settlement: Settlement,
     response: hyper::Response<hyper::body::Incoming>,
     request_id: &str,
+    hpke: Option<HpkeReply>,
 ) -> Response {
     let collected = timeout(
         state.upstream.timeout(),
@@ -308,18 +522,57 @@ async fn complete_response(
         },
         _ => return upstream_failure(settlement, StatusCode::BAD_GATEWAY, request_id).await,
     };
-    let receipt =
-        match finish_blocking(settlement, ReceiptOutcome::Succeeded, completion.usage).await {
+    let Some(reply) = hpke else {
+        let receipt = match finish_blocking(
+            settlement,
+            ReceiptOutcome::Succeeded,
+            completion.usage,
+            None,
+        )
+        .await
+        {
             Ok(receipt) => receipt,
             Err(response) => return response,
         };
+        let mut out = build_response(
+            StatusCode::OK,
+            "application/json",
+            completion.body,
+            request_id,
+        );
+        attach_receipt_header(&mut out, &receipt);
+        return out;
+    };
+    let locality = locality_signal(state, reply.observed_at_unix);
+    let completion_body = zeroize::Zeroizing::new(completion.body);
+    let Ok(sealed) = reply.seal(&completion_body) else {
+        // The upstream exchange succeeded, but no sealed body can leave. The full charge stays.
+        let _ = finish_blocking(settlement, ReceiptOutcome::UpstreamError, None, None).await;
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            request_id,
+        );
+    };
+    let receipt = match finish_blocking(
+        settlement,
+        ReceiptOutcome::Succeeded,
+        completion.usage,
+        Some(sealed.envelope_sha256),
+    )
+    .await
+    {
+        Ok(receipt) => receipt,
+        Err(response) => return response,
+    };
     let mut out = build_response(
         StatusCode::OK,
-        "application/json",
-        completion.body,
+        HPKE_MEDIA_TYPE,
+        sealed.envelope_json,
         request_id,
     );
     attach_receipt_header(&mut out, &receipt);
+    attach_locality_header(&mut out, &locality);
     out
 }
 
@@ -435,7 +688,7 @@ async fn upstream_failure(
         status = status.as_u16(),
         "upstream exchange failed; charge retained"
     );
-    match finish_blocking(settlement, ReceiptOutcome::UpstreamError, None).await {
+    match finish_blocking(settlement, ReceiptOutcome::UpstreamError, None, None).await {
         Ok(_) => upstream_error_response(status, request_id),
         Err(response) => response,
     }
@@ -446,8 +699,12 @@ async fn finish_blocking(
     settlement: Settlement,
     outcome: ReceiptOutcome,
     usage: Option<crate::chat::UpstreamUsage>,
+    response_envelope_sha256: Option<String>,
 ) -> Result<InferenceReceiptV1, Response> {
-    let joined = tokio::task::spawn_blocking(move || settlement.finish(outcome, usage)).await;
+    let joined = tokio::task::spawn_blocking(move || {
+        settlement.finish_with_envelope(outcome, usage, response_envelope_sha256)
+    })
+    .await;
     match joined {
         Ok(Ok(receipt)) => Ok(receipt),
         _ => Err(error_response(
@@ -560,6 +817,30 @@ fn build_response(
     response
 }
 
+/// Builds the content-free locality signal for the given observation time.
+fn locality_signal(state: &ProxyState, observed_at_unix: u64) -> OipsLocalitySignalV1 {
+    OipsLocalitySignalV1 {
+        schema_version: OIPS_SCHEMA_VERSION.to_string(),
+        assurance_tier: state.assurance_tier,
+        backend: state.backend,
+        model_id: state.model_id.clone(),
+        queue_depth: u64::try_from(state.in_flight()).unwrap_or(u64::MAX),
+        max_concurrency: u64::try_from(state.max_concurrency).unwrap_or(u64::MAX),
+        prefix_block_digests: Vec::new(),
+        observed_at_unix,
+    }
+}
+
+fn attach_locality_header(response: &mut Response, signal: &OipsLocalitySignalV1) {
+    if let Some(encoded) = locality_header_value(signal) {
+        if let Ok(value) = HeaderValue::from_str(&encoded) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static(LOCALITY_HEADER), value);
+        }
+    }
+}
+
 fn attach_receipt_header(response: &mut Response, receipt: &InferenceReceiptV1) {
     if let Ok(json) = serde_json::to_vec(receipt) {
         let encoded = URL_SAFE_NO_PAD.encode(json);
@@ -568,5 +849,351 @@ fn attach_receipt_header(response: &mut Response, receipt: &InferenceReceiptV1) 
                 .headers_mut()
                 .insert(HeaderName::from_static(RECEIPT_HEADER), value);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+mod hpke_router_tests {
+    use super::build_router;
+    use crate::config::HpkeMode;
+    use crate::envelope::HPKE_EXPIRY_GRACE_SECS;
+    use crate::ledger::LedgerKey;
+    use crate::replay::{ReplayClaim, HPKE_REPLAY_PER_GRANT_CAP};
+    use crate::state::test_support::offline_state;
+    use crate::ProxyState;
+    use axum::body::Body;
+    use axum::http::Request;
+    use ballast_core::schema::{
+        build_hpke_request_aad, HpkeRequestEnvelopeV1, HPKE_MEDIA_TYPE, HPKE_SCHEMA_VERSION,
+    };
+    use ballast_core::{AssuranceTier, BackendKind};
+    use ballast_crypto::hpke::{generate_recipient_key, seal_once, RecipientKeypair, HPKE_INFO_V1};
+    use ballast_crypto::receipt::{sign_grant_envelope, Ed25519Keypair};
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use http_body_util::BodyExt;
+    use serde_json::{json, Value};
+    use std::error::Error;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    fn now() -> Result<u64, Box<dyn Error>> {
+        Ok(super::now_unix()?)
+    }
+
+    fn grant_envelope(
+        state: &ProxyState,
+        issuer: &Ed25519Keypair,
+        tenant: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        let t = now()?;
+        let raw = json!({
+            "schema_version": "oags.inference-grant.v1",
+            "grant_id": format!("grt_{tenant}"),
+            "tenant_id": tenant,
+            "issuer_id": "issuer-1",
+            "audience": state.audience(),
+            "allowed_models": ["test-model"],
+            "min_assurance_tier": "sovereign-local",
+            "max_prompt_tokens": 4096,
+            "max_completion_tokens": 512,
+            "max_total_tokens_budget": 100_000,
+            "not_before_unix": t.saturating_sub(60),
+            "expires_at_unix": t.saturating_add(3600),
+        });
+        Ok(sign_grant_envelope(issuer, &serde_json::to_vec(&raw)?)?)
+    }
+
+    /// Everything a test needs to build one HPKE request body.
+    struct Sealed {
+        body: Vec<u8>,
+        enc: [u8; 32],
+    }
+
+    /// Seals `plaintext` to the proxy. `response_pub` goes in the envelope, `aad_pub` in the AAD.
+    fn seal_body(
+        proxy_pub: &[u8; 32],
+        grant_id: &str,
+        expires: u64,
+        response_pub: &[u8; 32],
+        aad_pub: &[u8; 32],
+        plaintext: &[u8],
+    ) -> Result<Sealed, Box<dyn Error>> {
+        let aad = build_hpke_request_aad(
+            "req.router",
+            grant_id,
+            AssuranceTier::SovereignLocal,
+            expires,
+            aad_pub,
+        )?;
+        let (enc, ciphertext) = seal_once(proxy_pub, HPKE_INFO_V1, &aad, plaintext)?;
+        let envelope = HpkeRequestEnvelopeV1 {
+            schema_version: HPKE_SCHEMA_VERSION.to_string(),
+            request_id: "req.router".to_string(),
+            expires_at_unix: expires,
+            enc_base64: STANDARD.encode(&enc),
+            ciphertext_base64: STANDARD.encode(ciphertext),
+            response_enc_pubkey_base64: STANDARD.encode(response_pub),
+        };
+        Ok(Sealed {
+            body: serde_json::to_vec(&envelope)?,
+            enc: <[u8; 32]>::try_from(enc.as_slice())?,
+        })
+    }
+
+    fn valid_chat() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "hello" }],
+            "max_tokens": 16,
+        }))
+        .unwrap_or_default()
+    }
+
+    fn hpke_seal(
+        state: &ProxyState,
+        grant_id: &str,
+        plaintext: &[u8],
+    ) -> Result<(Sealed, RecipientKeypair), Box<dyn Error>> {
+        let proxy_pub = state.hpke_public_key().ok_or("no HPKE key")?;
+        let client = RecipientKeypair::generate()?;
+        let response_pub = client.public_key().public_key_bytes();
+        let sealed = seal_body(
+            &proxy_pub,
+            grant_id,
+            now()?.saturating_add(60),
+            &response_pub,
+            &response_pub,
+            plaintext,
+        )?;
+        Ok((sealed, client))
+    }
+
+    async fn post(
+        state: &Arc<ProxyState>,
+        content_type: &str,
+        grant: &str,
+        body: Vec<u8>,
+    ) -> Result<(axum::http::StatusCode, Value), Box<dyn Error>> {
+        let app = build_router(Arc::clone(state));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", content_type)
+            .header("x-oags-grant", grant)
+            .body(Body::from(body))?;
+        let response = app.oneshot(req).await?;
+        let status = response.status();
+        let bytes = response.into_body().collect().await?.to_bytes();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Ok((status, value))
+    }
+
+    fn error_type(value: &Value) -> Option<&str> {
+        value["error"]["type"].as_str()
+    }
+
+    fn ledger_key(grant_id: &str) -> LedgerKey {
+        LedgerKey {
+            issuer_id: "issuer-1".to_string(),
+            grant_id: grant_id.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn plaintext_json_is_415_when_hpke_is_required() -> TestResult {
+        let (state, issuer, _w) =
+            offline_state(BackendKind::Vllm, |c| c.hpke_mode = HpkeMode::Required)?;
+        let grant = grant_envelope(&state, &issuer, "tenant-a")?;
+        let (status, _) = post(&state, "application/json", &grant, valid_chat()).await?;
+        assert_eq!(status, axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hpke_media_type_is_415_when_hpke_is_disabled() -> TestResult {
+        let (state, issuer, _w) = offline_state(BackendKind::Vllm, |_| {})?;
+        let grant = grant_envelope(&state, &issuer, "tenant-a")?;
+        let (status, _) = post(&state, HPKE_MEDIA_TYPE, &grant, b"{}".to_vec()).await?;
+        assert_eq!(status, axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn all_zero_response_key_is_400_and_charges_nothing() -> TestResult {
+        let (state, issuer, _w) =
+            offline_state(BackendKind::Vllm, |c| c.hpke_mode = HpkeMode::Required)?;
+        let grant_text = grant_envelope(&state, &issuer, "tenant-zero")?;
+        let proxy_pub = state.hpke_public_key().ok_or("no HPKE key")?;
+        let sealed = seal_body(
+            &proxy_pub,
+            "grt_tenant-zero",
+            now()?.saturating_add(60),
+            &[0u8; 32],
+            &[0u8; 32],
+            &valid_chat(),
+        )?;
+        let (status, value) = post(&state, HPKE_MEDIA_TYPE, &grant_text, sealed.body).await?;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error_type(&value), Some("invalid_response_key"));
+        assert_eq!(state.ledger.spent(&ledger_key("grt_tenant-zero")), None);
+        let claim =
+            state
+                .hpke_replay
+                .claim(sealed.enc, &ledger_key("grt_tenant-zero"), u64::MAX, 0)?;
+        assert_eq!(
+            claim,
+            ReplayClaim::Claimed,
+            "a rejected key must not claim the replay slot"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_enc_is_409_after_the_first_claim() -> TestResult {
+        let (state, issuer, _w) =
+            offline_state(BackendKind::Vllm, |c| c.hpke_mode = HpkeMode::Required)?;
+        let grant_text = grant_envelope(&state, &issuer, "tenant-dup")?;
+        let proxy_pub = state.hpke_public_key().ok_or("no HPKE key")?;
+        let response_pub = generate_recipient_key()?.1;
+        let sealed = seal_body(
+            &proxy_pub,
+            "grt_tenant-dup",
+            now()?.saturating_add(60),
+            &response_pub,
+            &response_pub,
+            &valid_chat(),
+        )?;
+        let (first, _) = post(&state, HPKE_MEDIA_TYPE, &grant_text, sealed.body.clone()).await?;
+        assert_ne!(first, axum::http::StatusCode::CONFLICT);
+        let (second, value) = post(&state, HPKE_MEDIA_TYPE, &grant_text, sealed.body).await?;
+        assert_eq!(second, axum::http::StatusCode::CONFLICT);
+        assert_eq!(error_type(&value), Some("replay"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_per_grant_cache_is_503_and_keeps_live_entries() -> TestResult {
+        let (state, issuer, _w) =
+            offline_state(BackendKind::Vllm, |c| c.hpke_mode = HpkeMode::Required)?;
+        let grant_text = grant_envelope(&state, &issuer, "tenant-full")?;
+        let key = ledger_key("grt_tenant-full");
+        let retain = now()?.saturating_add(3_600);
+        let mut first_enc = [0u8; 32];
+        for i in 0..HPKE_REPLAY_PER_GRANT_CAP {
+            let mut enc = [0u8; 32];
+            for (dst, src) in enc.iter_mut().zip(u64::try_from(i)?.to_be_bytes()) {
+                *dst = src;
+            }
+            if i == 0 {
+                first_enc = enc;
+            }
+            assert_eq!(
+                state.hpke_replay.claim(enc, &key, retain, now()?)?,
+                ReplayClaim::Claimed
+            );
+        }
+        let proxy_pub = state.hpke_public_key().ok_or("no HPKE key")?;
+        let response_pub = generate_recipient_key()?.1;
+        let sealed = seal_body(
+            &proxy_pub,
+            "grt_tenant-full",
+            now()?.saturating_add(60),
+            &response_pub,
+            &response_pub,
+            &valid_chat(),
+        )?;
+        let (status, value) = post(&state, HPKE_MEDIA_TYPE, &grant_text, sealed.body).await?;
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error_type(&value), Some("replay_cache_full"));
+        assert_eq!(
+            state.hpke_replay.claim(first_enc, &key, retain, now()?)?,
+            ReplayClaim::Duplicate
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_true_inside_hpke_is_400() -> TestResult {
+        let (state, issuer, _w) =
+            offline_state(BackendKind::Vllm, |c| c.hpke_mode = HpkeMode::Required)?;
+        let grant_text = grant_envelope(&state, &issuer, "tenant-stream")?;
+        let plaintext = serde_json::to_vec(&json!({
+            "model": "test-model", "messages": [{ "role": "user", "content": "x" }], "stream": true
+        }))?;
+        let (sealed, _client) = hpke_seal(&state, "grt_tenant-stream", &plaintext)?;
+        let (status, value) = post(&state, HPKE_MEDIA_TYPE, &grant_text, sealed.body).await?;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error_type(&value), Some("stream_unsupported"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn swapped_response_key_fails_request_authentication() -> TestResult {
+        let (state, issuer, _w) =
+            offline_state(BackendKind::Vllm, |c| c.hpke_mode = HpkeMode::Required)?;
+        let grant_text = grant_envelope(&state, &issuer, "tenant-swap")?;
+        let proxy_pub = state.hpke_public_key().ok_or("no HPKE key")?;
+        let (_, real_pub) = generate_recipient_key()?;
+        let (_, other_pub) = generate_recipient_key()?;
+        let sealed = seal_body(
+            &proxy_pub,
+            "grt_tenant-swap",
+            now()?.saturating_add(60),
+            &real_pub,
+            &other_pub,
+            &valid_chat(),
+        )?;
+        let (status, value) = post(&state, HPKE_MEDIA_TYPE, &grant_text, sealed.body).await?;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error_type(&value), Some("decrypt_failed"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_or_long_lived_envelopes_are_400() -> TestResult {
+        let (state, issuer, _w) =
+            offline_state(BackendKind::Vllm, |c| c.hpke_mode = HpkeMode::Required)?;
+        let grant_text = grant_envelope(&state, &issuer, "tenant-time")?;
+        let proxy_pub = state.hpke_public_key().ok_or("no HPKE key")?;
+        let (_, pub_key) = generate_recipient_key()?;
+        let t = now()?;
+        for expires in [
+            t.saturating_sub(HPKE_EXPIRY_GRACE_SECS + 10),
+            t.saturating_add(3_600),
+        ] {
+            let sealed = seal_body(
+                &proxy_pub,
+                "grt_tenant-time",
+                expires,
+                &pub_key,
+                &pub_key,
+                &valid_chat(),
+            )?;
+            let (status, value) = post(&state, HPKE_MEDIA_TYPE, &grant_text, sealed.body).await?;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(error_type(&value), Some("envelope_expired"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_envelope_is_400() -> TestResult {
+        let (state, issuer, _w) =
+            offline_state(BackendKind::Vllm, |c| c.hpke_mode = HpkeMode::Required)?;
+        let grant_text = grant_envelope(&state, &issuer, "tenant-bad")?;
+        let (status, value) = post(
+            &state,
+            HPKE_MEDIA_TYPE,
+            &grant_text,
+            b"{\"schema_version\":1}".to_vec(),
+        )
+        .await?;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error_type(&value), Some("invalid_envelope"));
+        Ok(())
     }
 }

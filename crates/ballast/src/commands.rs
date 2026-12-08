@@ -16,7 +16,9 @@ use ballast_core::{AssuranceTier, BackendKind};
 use ballast_crypto::receipt::{parse_verifying_key_base64, verify_receipt, Ed25519Keypair};
 use ballast_crypto::weights::verify_weights_path;
 use ballast_crypto::CryptoError;
-use ballast_proxy::{serve_tls, verify_upstream_model, ProxyConfig, ProxyError, ProxyState};
+use ballast_proxy::{
+    serve_tls, verify_upstream_model, HpkeMode, ProxyConfig, ProxyError, ProxyState, WeightSource,
+};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -88,6 +90,20 @@ pub struct VerifyWeightsArgs {
     pub expected_sha256: Option<String>,
 }
 
+/// Arguments for `ballast seal-weights`.
+#[derive(Debug, Args)]
+pub struct SealWeightsArgs {
+    /// Path to local model weights directory to seal.
+    #[arg(long)]
+    pub source_dir: PathBuf,
+    /// Output path for the sealed weights archive (must not already exist).
+    #[arg(long)]
+    pub out_archive: PathBuf,
+    /// Path to `0o600` 32-byte data-encryption key file.
+    #[arg(long)]
+    pub dek_file: PathBuf,
+}
+
 /// Arguments for `ballast verify-receipt`.
 #[derive(Debug, Args)]
 pub struct VerifyReceiptArgs {
@@ -114,10 +130,14 @@ pub struct AttestArgs {
     /// Optional expected 64-character lowercase hex leaf SPKI SHA-256 digest.
     #[arg(long)]
     pub pin_spki: Option<String>,
+    /// Require the attestation bundle to carry a valid 32-byte X25519 HPKE public key.
+    #[arg(long, default_value_t = false)]
+    pub require_hpke: bool,
 }
 
 /// Arguments for `ballast serve`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 #[command(group(
     clap::ArgGroup::new("upstream")
         .required(true)
@@ -150,7 +170,7 @@ pub struct ServeArgs {
     pub model_id: String,
     /// Path to local model weights directory.
     #[arg(long)]
-    pub weights_path: PathBuf,
+    pub weights_path: Option<PathBuf>,
     /// Optional expected 64-character lowercase hex SHA-256 weight manifest pin.
     #[arg(long)]
     pub expected_weight_sha256: Option<String>,
@@ -160,6 +180,21 @@ pub struct ServeArgs {
     /// Fail closed unless rustls reports active FIPS 140-3 mode.
     #[arg(long, default_value_t = false)]
     pub require_fips: bool,
+    /// Enable optional live HPKE request/response encryption on `/v1/chat/completions`.
+    #[arg(long, default_value_t = false)]
+    pub enable_hpke: bool,
+    /// Require live HPKE request/response encryption on `/v1/chat/completions` (forced on `confidential-cpu`).
+    #[arg(long, default_value_t = false)]
+    pub require_hpke: bool,
+    /// Path to a sealed weights archive (`BLSTW01`) for RAM-only unsealing.
+    #[arg(long)]
+    pub sealed_weights_archive: Option<PathBuf>,
+    /// Path to an empty `0o700` `ramfs` directory for unsealing weights into RAM.
+    #[arg(long)]
+    pub ram_weights_dir: Option<PathBuf>,
+    /// Path to a `0o600` 32-byte DEK file used to unseal `--sealed-weights-archive`.
+    #[arg(long)]
+    pub weight_dek_file: Option<PathBuf>,
     /// Trusted OAGS grant issuer identifier.
     #[arg(long)]
     pub oags_issuer_id: String,
@@ -207,6 +242,13 @@ struct KeygenOutput {
 struct VerifyWeightsOutput {
     manifest_sha256: String,
     weight_verification: WeightVerificationMode,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Serialize)]
+struct SealWeightsOutput {
+    manifest_sha256: String,
+    archive_path: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -274,6 +316,36 @@ pub fn run_verify_weights(args: &VerifyWeightsArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Seals local model weights into an authenticated AES-256-GCM archive (`BLSTW01`).
+///
+/// # Errors
+/// Returns [`CliError`] on non-Unix platforms, invalid DEK files, invalid source trees,
+/// existing output archives, or I/O failures.
+#[cfg(unix)]
+pub fn run_seal_weights(args: &SealWeightsArgs) -> Result<(), CliError> {
+    use ballast_crypto::sealed_weights::{seal_weights_dir, FileWeightKeyProvider};
+
+    let provider = FileWeightKeyProvider::new(&args.dek_file);
+    let manifest_sha256 = seal_weights_dir(&args.source_dir, &args.out_archive, &provider)?;
+    let out = SealWeightsOutput {
+        manifest_sha256,
+        archive_path: args.out_archive.display().to_string(),
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+/// Returns an error because sealed weight archives require a Unix platform.
+///
+/// # Errors
+/// Always returns [`CliError::InvalidArgument`].
+#[cfg(not(unix))]
+pub fn run_seal_weights(_args: &SealWeightsArgs) -> Result<(), CliError> {
+    Err(CliError::InvalidArgument(
+        "seal-weights requires a Unix platform",
+    ))
+}
+
 /// Verifies a signed `InferenceReceiptV1` JSON file strictly against `--pubkey`.
 ///
 /// # Errors
@@ -306,10 +378,53 @@ pub async fn run_attest(args: &AttestArgs) -> Result<(), CliError> {
         args.nonce.as_deref(),
         args.ca_cert.as_deref(),
         args.pin_spki.as_deref(),
+        args.require_hpke,
     )
     .await?;
     println!("{}", serde_json::to_string_pretty(&bundle)?);
     Ok(())
+}
+
+fn build_weight_source(args: &ServeArgs) -> Result<WeightSource, CliError> {
+    let any_sealed = args.sealed_weights_archive.is_some()
+        || args.ram_weights_dir.is_some()
+        || args.weight_dek_file.is_some();
+
+    if any_sealed {
+        let (Some(archive_path), Some(ram_dir), Some(dek_path)) = (
+            args.sealed_weights_archive.as_ref(),
+            args.ram_weights_dir.as_ref(),
+            args.weight_dek_file.as_ref(),
+        ) else {
+            return Err(CliError::InvalidArgument(
+                "--sealed-weights-archive, --ram-weights-dir, and --weight-dek-file must all be set together",
+            ));
+        };
+        let Some(expected_sha256) = args.expected_weight_sha256.as_ref() else {
+            return Err(CliError::InvalidArgument(
+                "--expected-weight-sha256 is required with sealed weights",
+            ));
+        };
+        if args.weights_path.is_some() {
+            return Err(CliError::InvalidArgument(
+                "--weights-path cannot be combined with sealed-weights flags",
+            ));
+        }
+        return Ok(WeightSource::SealedRamArchive {
+            archive_path: archive_path.clone(),
+            ram_dir: ram_dir.clone(),
+            dek_path: dek_path.clone(),
+            expected_sha256: expected_sha256.clone(),
+        });
+    }
+
+    let path = args.weights_path.clone().ok_or(CliError::InvalidArgument(
+        "specify --weights-path or all sealed-weights flags",
+    ))?;
+    Ok(WeightSource::LocalDir {
+        path,
+        expected_sha256: args.expected_weight_sha256.clone(),
+    })
 }
 
 /// Builds and validates [`ProxyState`] fail-closed from [`ServeArgs`].
@@ -320,6 +435,15 @@ pub async fn run_attest(args: &AttestArgs) -> Result<(), CliError> {
 pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> {
     let tier: AssuranceTier = args.assurance_tier.into();
     let backend: BackendKind = args.backend.into();
+    let weight_source = build_weight_source(args)?;
+
+    let hpke_mode = if tier != AssuranceTier::SovereignLocal || args.require_hpke {
+        HpkeMode::Required
+    } else if args.enable_hpke {
+        HpkeMode::Optional
+    } else {
+        HpkeMode::Disabled
+    };
 
     if args.oags_issuer_id.trim().is_empty() {
         return Err(CliError::InvalidArgument(
@@ -343,21 +467,24 @@ pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> 
     let cert_pem = read_file_capped(&args.tls_cert, MAX_CLI_FILE_BYTES)?;
     let key_pem = SecretBytes::new(read_file_capped(&args.tls_key, MAX_CLI_FILE_BYTES)?);
 
+    let fallback_weights_dir = args.weights_path.clone().unwrap_or_default();
     let mut proxy_cfg = ProxyConfig::sovereign_local(
         backend,
         endpoint,
         args.model_id.clone(),
         trusted_issuers,
-        args.weights_path.clone(),
+        fallback_weights_dir,
         cert_pem,
         key_pem,
     );
     proxy_cfg.assurance_tier = tier;
     proxy_cfg.allow_loopback_upstream = args.allow_loopback_upstream;
+    proxy_cfg.weight_source = Some(weight_source);
+    proxy_cfg.hpke_mode = hpke_mode;
     proxy_cfg
         .expected_weights_sha256
         .clone_from(&args.expected_weight_sha256);
-    proxy_cfg.require_fips = args.require_fips;
+    proxy_cfg.require_fips = args.require_fips || tier != AssuranceTier::SovereignLocal;
     proxy_cfg.max_concurrency = args.max_concurrency;
     proxy_cfg.receipt_log_dir.clone_from(&args.receipt_log_dir);
 
@@ -596,10 +723,15 @@ mod tests {
             upstream_loopback: None,
             allow_loopback_upstream: false,
             model_id: "meta-llama-3-8b".to_owned(),
-            weights_path: weights_dir.clone(),
+            weights_path: Some(weights_dir.clone()),
             expected_weight_sha256: None,
             assurance_tier: tier,
             require_fips: false,
+            enable_hpke: false,
+            require_hpke: false,
+            sealed_weights_archive: None,
+            ram_weights_dir: None,
+            weight_dek_file: None,
             oags_issuer_id: "oags-issuer-1".to_owned(),
             oags_issuer_pubkey: issuer.verifying_key_base64(),
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
@@ -614,6 +746,138 @@ mod tests {
 
         let local_res = build_proxy_state(&make_args(CliAssuranceTier::SovereignLocal));
         assert!(local_res.is_ok());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seal_weights_matches_verify_weights_refuses_overwrite_and_rejects_0644_dek(
+    ) -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let src_dir = tmp.path().join("weights");
+        std::fs::create_dir(&src_dir)?;
+        std::fs::write(src_dir.join("model.safetensors"), b"sealed-weight-bytes")?;
+        std::fs::write(src_dir.join("empty.bin"), b"")?;
+
+        let dek_path = tmp.path().join("weights.dek");
+        write_secret_file(&dek_path, &[0x42u8; 32])?;
+
+        let archive_path = tmp.path().join("weights.blstw");
+        let args = SealWeightsArgs {
+            source_dir: src_dir.clone(),
+            out_archive: archive_path.clone(),
+            dek_file: dek_path.clone(),
+        };
+        run_seal_weights(&args)?;
+
+        let expected = verify_weights_path(&src_dir, None)?;
+        let provider = ballast_crypto::sealed_weights::FileWeightKeyProvider::new(&dek_path);
+        let direct_digest = ballast_crypto::sealed_weights::seal_weights_dir(
+            &src_dir,
+            &tmp.path().join("weights2.blstw"),
+            &provider,
+        )?;
+        assert_eq!(direct_digest, expected.manifest_sha256());
+
+        let header = std::fs::read(&archive_path)?;
+        assert!(header.starts_with(ballast_crypto::sealed_weights::ARCHIVE_MAGIC));
+
+        let overwrite_err = run_seal_weights(&args);
+        assert!(matches!(
+            overwrite_err,
+            Err(CliError::Crypto(CryptoError::SealedArchiveExists(_)))
+        ));
+
+        let loose_dek = tmp.path().join("loose.dek");
+        std::fs::write(&loose_dek, [0x42u8; 32])?;
+        std::fs::set_permissions(&loose_dek, std::fs::Permissions::from_mode(0o644))?;
+        let loose_err = run_seal_weights(&SealWeightsArgs {
+            source_dir: src_dir,
+            out_archive: tmp.path().join("weights3.blstw"),
+            dek_file: loose_dek,
+        });
+        assert!(matches!(
+            loose_err,
+            Err(CliError::Crypto(CryptoError::WeightKeyFile(_)))
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_validates_mutually_consistent_sealed_weights_flags() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir()?;
+        let sock_dir = tmp.path().join("run");
+        std::fs::create_dir(&sock_dir)?;
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))?;
+        let sock_path = sock_dir.join("backend.sock");
+        let _listener = UnixListener::bind(&sock_path)?;
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+
+        let issuer = Ed25519Keypair::generate()?;
+        let fixtures = test_fixtures_dir();
+        let base_args = || ServeArgs {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443),
+            tls_cert: fixtures.join("test-leaf-cert.pem"),
+            tls_key: fixtures.join("test-leaf-key.pem"),
+            backend: CliBackendKind::Vllm,
+            upstream_uds: Some(sock_path.clone()),
+            upstream_loopback: None,
+            allow_loopback_upstream: false,
+            model_id: "meta-llama-3-8b".to_owned(),
+            weights_path: None,
+            expected_weight_sha256: None,
+            assurance_tier: CliAssuranceTier::SovereignLocal,
+            require_fips: false,
+            enable_hpke: false,
+            require_hpke: false,
+            sealed_weights_archive: None,
+            ram_weights_dir: None,
+            weight_dek_file: None,
+            oags_issuer_id: "oags-issuer-1".to_owned(),
+            oags_issuer_pubkey: issuer.verifying_key_base64(),
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            receipt_log_dir: None,
+        };
+
+        // Neither --weights-path nor sealed-weights flags.
+        assert!(matches!(
+            build_proxy_state(&base_args()),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // Partial sealed-weights flags.
+        let mut partial = base_args();
+        partial.sealed_weights_archive = Some(tmp.path().join("weights.blstw"));
+        assert!(matches!(
+            build_proxy_state(&partial),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // Missing --expected-weight-sha256.
+        let mut no_pin = base_args();
+        no_pin.sealed_weights_archive = Some(tmp.path().join("weights.blstw"));
+        no_pin.ram_weights_dir = Some(tmp.path().join("ram"));
+        no_pin.weight_dek_file = Some(tmp.path().join("dek"));
+        assert!(matches!(
+            build_proxy_state(&no_pin),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        // Conflicting --weights-path + sealed-weights flags.
+        let mut conflict = no_pin;
+        conflict.expected_weight_sha256 = Some("a".repeat(64));
+        conflict.weights_path = Some(tmp.path().join("weights"));
+        assert!(matches!(
+            build_proxy_state(&conflict),
+            Err(CliError::InvalidArgument(_))
+        ));
+
         Ok(())
     }
 }

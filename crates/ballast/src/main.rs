@@ -7,8 +7,9 @@ mod commands;
 
 use clap::{Parser, Subcommand};
 use commands::{
-    run_attest, run_info, run_keygen, run_serve, run_verify_receipt, run_verify_weights,
-    AttestArgs, CliError, KeygenArgs, ServeArgs, VerifyReceiptArgs, VerifyWeightsArgs,
+    run_attest, run_info, run_keygen, run_seal_weights, run_serve, run_verify_receipt,
+    run_verify_weights, AttestArgs, CliError, KeygenArgs, SealWeightsArgs, ServeArgs,
+    VerifyReceiptArgs, VerifyWeightsArgs,
 };
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
@@ -32,6 +33,8 @@ enum Commands {
     Keygen(KeygenArgs),
     /// Measure local model weights and optionally verify against a pinned SHA-256 digest.
     VerifyWeights(VerifyWeightsArgs),
+    /// Seal local model weights into an authenticated AES-256-GCM archive (`BLSTW01`).
+    SealWeights(SealWeightsArgs),
     /// Verify a signed OAGS inference receipt strictly against --pubkey.
     VerifyReceipt(VerifyReceiptArgs),
     /// Fetch and verify a remote attestation bundle over TLS 1.3-only HTTPS.
@@ -66,6 +69,7 @@ async fn dispatch(command: Commands) -> Result<(), CliError> {
         }
         Commands::Keygen(args) => run_keygen(&args),
         Commands::VerifyWeights(args) => run_verify_weights(&args),
+        Commands::SealWeights(args) => run_seal_weights(&args),
         Commands::VerifyReceipt(args) => run_verify_receipt(&args),
         Commands::Attest(args) => run_attest(&args).await,
         Commands::Serve(args) => run_serve(&args).await,

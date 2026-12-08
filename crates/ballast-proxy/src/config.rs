@@ -5,7 +5,7 @@
 use crate::ProxyError;
 use ballast_core::endpoint::BackendEndpoint;
 use ballast_core::secrets::SecretBytes;
-use ballast_core::{AssuranceTier, BackendKind};
+use ballast_core::{is_valid_sha256_hex, AssuranceTier, BackendKind, KvOffloadMode};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,6 +30,35 @@ pub const DEFAULT_ATTESTATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MAX_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MODEL_ID_BYTES: usize = 256;
+
+/// Live HPKE envelope mode for `POST /v1/chat/completions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HpkeMode {
+    /// Only plaintext JSON is accepted. HPKE media type is refused with `415`.
+    #[default]
+    Disabled,
+    /// Plaintext JSON and HPKE envelopes are both accepted.
+    Optional,
+    /// Only HPKE envelopes are accepted. Plaintext JSON is refused with `415`.
+    Required,
+}
+
+/// Where the proxy loads its model weights from at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WeightSource {
+    /// A plain directory, measured by streaming SHA-256. `expected_sha256` pins the digest.
+    LocalDir {
+        path: PathBuf,
+        expected_sha256: Option<String>,
+    },
+    /// An AES-256-GCM sealed archive unsealed into swap-free `ramfs` at startup.
+    SealedRamArchive {
+        archive_path: PathBuf,
+        ram_dir: PathBuf,
+        dek_path: PathBuf,
+        expected_sha256: String,
+    },
+}
 
 /// Full startup configuration for one proxy instance.
 ///
@@ -62,10 +91,17 @@ pub struct ProxyConfig {
     pub upstream_timeout: Duration,
     /// Directory for the durable, fsynced receipt log. `None` disables it.
     pub receipt_log_dir: Option<PathBuf>,
-    /// Local weight directory measured at startup.
+    /// Local weight directory measured at startup. Used when `weight_source` is `None`.
     pub weights_dir: PathBuf,
-    /// Optional expected weight manifest digest (64 lowercase hex).
+    /// Optional expected weight manifest digest (64 lowercase hex). Used when `weight_source` is `None`.
     pub expected_weights_sha256: Option<String>,
+    /// Weight source override. `None` means `LocalDir` built from `weights_dir` and
+    /// `expected_weights_sha256`.
+    pub weight_source: Option<WeightSource>,
+    /// Live HPKE envelope mode for chat requests.
+    pub hpke_mode: HpkeMode,
+    /// KV-cache offload posture, validated at startup. Defaults to `Disabled`.
+    pub kv_offload: KvOffloadMode,
     /// Require FIPS-active TLS. Fails closed when `ServerConfig::fips()` is false.
     pub require_fips: bool,
     /// PEM certificate chain for the listener.
@@ -106,6 +142,9 @@ impl ProxyConfig {
             receipt_log_dir: None,
             weights_dir,
             expected_weights_sha256: None,
+            weight_source: None,
+            hpke_mode: HpkeMode::Disabled,
+            kv_offload: KvOffloadMode::Disabled,
             require_fips: false,
             tls_cert_pem,
             tls_key_pem,
@@ -144,6 +183,113 @@ impl ProxyConfig {
         if self.tls_cert_pem.is_empty() || self.tls_key_pem.is_empty() {
             return Err(ProxyError::Config("TLS certificate and key are required"));
         }
+        if let Some(WeightSource::SealedRamArchive {
+            expected_sha256, ..
+        }) = &self.weight_source
+        {
+            if !is_valid_sha256_hex(expected_sha256) {
+                return Err(ProxyError::Config(
+                    "sealed weight digest must be 64 lowercase hex",
+                ));
+            }
+        }
+        if self.assurance_tier == AssuranceTier::ConfidentialCpu {
+            if self.hpke_mode != HpkeMode::Required {
+                return Err(ProxyError::Config(
+                    "confidential-cpu requires HPKE mode Required",
+                ));
+            }
+            if !matches!(self.upstream, BackendEndpoint::UnixSocket(_)) {
+                return Err(ProxyError::Config(
+                    "confidential-cpu requires a Unix socket upstream",
+                ));
+            }
+            if self.kv_offload != KvOffloadMode::Disabled {
+                return Err(ProxyError::Config("confidential-cpu forbids KV offload"));
+            }
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    fn config(tier: AssuranceTier, endpoint: BackendEndpoint) -> ProxyConfig {
+        let mut trusted = HashMap::new();
+        trusted.insert("issuer-1".to_string(), [7u8; 32]);
+        let mut config = ProxyConfig::sovereign_local(
+            BackendKind::Vllm,
+            endpoint,
+            "model".to_string(),
+            trusted,
+            PathBuf::from("/weights"),
+            vec![1],
+            SecretBytes::new(vec![1]),
+        );
+        config.assurance_tier = tier;
+        config
+    }
+
+    fn uds() -> BackendEndpoint {
+        BackendEndpoint::UnixSocket(PathBuf::from("/run/ballast/backend.sock"))
+    }
+
+    fn loopback() -> BackendEndpoint {
+        BackendEndpoint::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], 8000)))
+    }
+
+    #[test]
+    fn sovereign_local_defaults_are_hpke_disabled_local_dir_and_no_offload() {
+        let cfg = config(AssuranceTier::SovereignLocal, loopback());
+        assert_eq!(cfg.hpke_mode, HpkeMode::Disabled);
+        assert_eq!(cfg.kv_offload, KvOffloadMode::Disabled);
+        assert!(cfg.weight_source.is_none());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn confidential_cpu_requires_hpke_required_and_a_unix_socket() {
+        let mut optional = config(AssuranceTier::ConfidentialCpu, uds());
+        optional.hpke_mode = HpkeMode::Optional;
+        assert!(optional.validate().is_err());
+
+        let mut tcp = config(AssuranceTier::ConfidentialCpu, loopback());
+        tcp.hpke_mode = HpkeMode::Required;
+        assert!(tcp.validate().is_err());
+
+        let mut sound = config(AssuranceTier::ConfidentialCpu, uds());
+        sound.hpke_mode = HpkeMode::Required;
+        assert!(sound.validate().is_ok());
+    }
+
+    #[test]
+    fn confidential_cpu_forbids_kv_offload() {
+        let mut cfg = config(AssuranceTier::ConfidentialCpu, uds());
+        cfg.hpke_mode = HpkeMode::Required;
+        cfg.kv_offload = KvOffloadMode::DiskOrExternal;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn sealed_archive_digest_must_be_lowercase_hex() {
+        let mut cfg = config(AssuranceTier::SovereignLocal, loopback());
+        cfg.weight_source = Some(WeightSource::SealedRamArchive {
+            archive_path: PathBuf::from("/w.bin"),
+            ram_dir: PathBuf::from("/ram"),
+            dek_path: PathBuf::from("/dek"),
+            expected_sha256: "ABC".to_string(),
+        });
+        assert!(cfg.validate().is_err());
+        cfg.weight_source = Some(WeightSource::SealedRamArchive {
+            archive_path: PathBuf::from("/w.bin"),
+            ram_dir: PathBuf::from("/ram"),
+            dek_path: PathBuf::from("/dek"),
+            expected_sha256: "a".repeat(64),
+        });
+        assert!(cfg.validate().is_ok());
     }
 }

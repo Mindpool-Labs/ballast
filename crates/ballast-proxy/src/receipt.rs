@@ -139,6 +139,8 @@ pub(crate) struct ReceiptBase {
 impl ProxyState {
     /// Signs, chains, and (when enabled) durably appends one receipt.
     ///
+    /// `response_envelope_sha256` is `Some` only for HPKE responses.
+    ///
     /// # Errors
     /// Returns [`ProxyError`] when signing fails or the durable append fails. A failed append
     /// leaves the chain unchanged.
@@ -148,6 +150,7 @@ impl ProxyState {
         reserved_tokens: u64,
         usage: Option<UpstreamUsage>,
         outcome: ReceiptOutcome,
+        response_envelope_sha256: Option<String>,
     ) -> Result<InferenceReceiptV1, ProxyError> {
         let tenant_id_hmac = derive_tenant_hmac(&self.boot_secret, &base.tenant_id)?;
         let issued_at_unix = crate::state::now_unix()?;
@@ -173,7 +176,7 @@ impl ProxyState {
             prompt_tokens: usage.map(|u| u.prompt_tokens),
             completion_tokens: usage.map(|u| u.completion_tokens),
             outcome,
-            response_envelope_sha256: None,
+            response_envelope_sha256,
             issued_at_unix,
         };
         let signature = sign_receipt(&self.instance_key, &payload)?;
@@ -237,9 +240,22 @@ impl Settlement {
     /// # Errors
     /// Returns [`ProxyError`] when the receipt cannot be signed or durably appended.
     pub(crate) fn finish(
+        self,
+        outcome: ReceiptOutcome,
+        usage: Option<UpstreamUsage>,
+    ) -> Result<InferenceReceiptV1, ProxyError> {
+        self.finish_with_envelope(outcome, usage, None)
+    }
+
+    /// Settles the reservation like [`Self::finish`], and binds the HPKE response digest when given.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError`] when the receipt cannot be signed or durably appended.
+    pub(crate) fn finish_with_envelope(
         mut self,
         outcome: ReceiptOutcome,
         usage: Option<UpstreamUsage>,
+        response_envelope_sha256: Option<String>,
     ) -> Result<InferenceReceiptV1, ProxyError> {
         let Some(ctx) = self.ctx.take() else {
             return Err(ProxyError::Internal("settlement already consumed"));
@@ -268,8 +284,13 @@ impl Settlement {
                     .charge_excess(&ctx.key, actual.saturating_sub(ctx.reserved));
             }
         }
-        ctx.state
-            .issue_receipt(&ctx.base, ctx.reserved, recorded, outcome)
+        ctx.state.issue_receipt(
+            &ctx.base,
+            ctx.reserved,
+            recorded,
+            outcome,
+            response_envelope_sha256,
+        )
     }
 }
 
@@ -282,6 +303,7 @@ impl Drop for Settlement {
                 ctx.reserved,
                 None,
                 ReceiptOutcome::ClientAborted,
+                None,
             );
         }
     }
@@ -314,8 +336,8 @@ mod tests {
     #[test]
     fn receipts_form_a_signed_hash_chain() -> Result<(), Box<dyn Error>> {
         let (state, _issuer, _w) = offline_state(BackendKind::Vllm, |_| {})?;
-        let first = state.issue_receipt(&base(), 155, None, ReceiptOutcome::UsageUnknown)?;
-        let second = state.issue_receipt(&base(), 155, None, ReceiptOutcome::UsageUnknown)?;
+        let first = state.issue_receipt(&base(), 155, None, ReceiptOutcome::UsageUnknown, None)?;
+        let second = state.issue_receipt(&base(), 155, None, ReceiptOutcome::UsageUnknown, None)?;
         assert_eq!(first.seq, 1);
         assert_eq!(first.prev_receipt_sha256, None);
         assert_eq!(second.seq, 2);
@@ -433,7 +455,7 @@ mod tests {
         let (state, _issuer, _w) = offline_state(BackendKind::Vllm, move |c| {
             c.receipt_log_dir = Some(path);
         })?;
-        state.issue_receipt(&base(), 1, None, ReceiptOutcome::UsageUnknown)?;
+        state.issue_receipt(&base(), 1, None, ReceiptOutcome::UsageUnknown, None)?;
         let file = std::fs::read_dir(log_dir.path())?
             .filter_map(Result::ok)
             .map(|e| e.path())

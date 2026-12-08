@@ -8,7 +8,8 @@
 
 mod common;
 
-use common::{boot, chat, chat_body, BoxError, Mock, MockReply, Transport, MODEL};
+use ballast_proxy::HpkeMode;
+use common::{boot, chat, chat_body, hpke_chat, BoxError, Mock, MockReply, Transport, MODEL};
 use hyper::StatusCode;
 use serde_json::json;
 use std::io::Write;
@@ -120,5 +121,57 @@ async fn no_canary_reaches_logs_across_prompt_response_500_and_sse_error() -> Re
         !logs.contains(&payload_segment),
         "grant envelope reached the logs"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hpke_canaries_stay_out_of_logs_for_malformed_json_and_upstream_500() -> Result<(), BoxError>
+{
+    install_subscriber();
+    let booted = boot(
+        ballast_core::BackendKind::Vllm,
+        Transport::Uds,
+        Mock::new(handler),
+        |config| config.hpke_mode = HpkeMode::Required,
+    )
+    .await?;
+    let grant = booted.grant("tenant-hpke-canary")?;
+    let spec = booted.spec("tenant-hpke-canary");
+
+    let malformed = format!("{{\"model\":\"{MODEL}\",\"messages\":[{{\"role\":\"user\",\"content\":\"{PROMPT_CANARY}\"}}");
+    let proxy_pub = booted.state.hpke_public_key().ok_or("no HPKE key")?;
+    let exchange = common::hpke_request(
+        &proxy_pub,
+        &spec.grant_id,
+        "req.canary-malformed",
+        common::now().saturating_add(60),
+        malformed.as_bytes(),
+    )?;
+    let bad = common::https(
+        booted.addr,
+        &booted.ca_der,
+        hyper::Method::POST,
+        "/v1/chat/completions",
+        &[
+            ("content-type", ballast_core::schema::HPKE_MEDIA_TYPE),
+            ("x-oags-grant", &grant),
+        ],
+        exchange.body.clone(),
+    )
+    .await?;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert!(!String::from_utf8_lossy(&bad.body).contains(PROMPT_CANARY));
+
+    let mut failing = chat_body();
+    failing["messages"][0]["content"] = json!(ERROR_CANARY);
+    let (_, err) = hpke_chat(&booted, &spec.grant_id, &grant, "req.canary-500", &failing).await?;
+    assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!String::from_utf8_lossy(&err.body).contains(ERROR_CANARY));
+
+    let logs = String::from_utf8_lossy(&captured().lock().map(|g| g.clone()).unwrap_or_default())
+        .to_string();
+    for canary in [PROMPT_CANARY, ERROR_CANARY] {
+        assert!(!logs.contains(canary), "canary {canary} reached the logs");
+    }
     Ok(())
 }
