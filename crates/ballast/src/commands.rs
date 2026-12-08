@@ -7,6 +7,8 @@ use crate::attest_client::{
     AttestClientError, AttestVerifyOptions, PkiCliInputs, MAX_CLI_FILE_BYTES,
 };
 use crate::request_client::{execute_request, CliEndpoint, RequestClientError, RequestConfig};
+#[cfg(unix)]
+use crate::supervisor::{self, ShutdownSignals, SpawnPlan};
 use ballast_attest::{
     AttestError, OfflinePkiConfig, RevocationPolicy, TcbCollateralPolicy, DEFAULT_MAX_CONCURRENCY,
 };
@@ -32,8 +34,26 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
 use thiserror::Error;
 use tokio::net::TcpListener;
+
+/// Non-Unix shutdown source: Ctrl-C only. Backend supervision is Unix-only.
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct ShutdownSignals;
+
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    fn register() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn recv(&mut self) {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
 
 /// CLI-parsed inference backend selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -386,6 +406,18 @@ pub struct ServeArgs {
     /// Enable `POST /v1/embeddings` (disabled by default; returns 501 unless explicitly enabled).
     #[arg(long, default_value_t = false)]
     pub enable_embeddings: bool,
+    /// Absolute path to a local backend executable to supervise (`sovereign-local` only).
+    #[arg(long)]
+    pub spawn_bin: Option<PathBuf>,
+    /// Argument for `--spawn-bin` (repeatable). Supports `{BALLAST_UPSTREAM_UDS}`, `{BALLAST_UPSTREAM_LOOPBACK}`, and `{BALLAST_WEIGHTS_DIR}`.
+    #[arg(long, allow_hyphen_values = true)]
+    pub spawn_arg: Vec<String>,
+    /// Parent environment variable name the supervised backend may inherit (repeatable).
+    #[arg(long)]
+    pub spawn_env: Vec<String>,
+    /// Seconds to wait for the supervised backend to become ready (1..=600, default 120).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600))]
+    pub spawn_ready_timeout_secs: Option<u64>,
 }
 
 /// Errors returned by CLI subcommands.
@@ -411,6 +443,9 @@ pub enum CliError {
     RequestClient(#[from] RequestClientError),
     #[error("proxy error: {0}")]
     Proxy(#[from] ProxyError),
+    #[cfg(unix)]
+    #[error("backend supervision error: {0}")]
+    Supervisor(#[from] supervisor::SupervisorError),
 }
 
 #[derive(Debug, Serialize)]
@@ -788,7 +823,7 @@ fn build_sink_config(
     }
 }
 
-fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliError> {
+pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliError> {
     let tier: AssuranceTier = args.assurance_tier.into();
     let backend: BackendKind = args.backend.into();
     let require_fips = args.require_fips || tier != AssuranceTier::SovereignLocal;
@@ -949,6 +984,25 @@ pub fn build_proxy_state(args: &ServeArgs) -> Result<Arc<ProxyState>, CliError> 
 /// Returns [`CliError`] on startup validation, upstream model verification, listener bind, or
 /// server runtime failure.
 pub async fn run_serve(args: &ServeArgs) -> Result<(), CliError> {
+    let mut signals = ShutdownSignals::register()?;
+
+    #[cfg(unix)]
+    if let Some(plan) = build_spawn_plan(args)? {
+        let proxy_cfg = build_proxy_config(args)?;
+        let env_lookup = |name: &str| std::env::var_os(name);
+        Box::pin(supervisor::run_supervised_serve(
+            proxy_cfg,
+            &plan,
+            args.listen,
+            &mut signals,
+            &env_lookup,
+        ))
+        .await?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    reject_spawn_flags(args)?;
+
     let proxy_cfg = build_proxy_config(args)?;
     let mut state = ProxyState::new(proxy_cfg)?;
     state.spawn_configured_exporters()?;
@@ -963,7 +1017,12 @@ pub async fn run_serve(args: &ServeArgs) -> Result<(), CliError> {
         tracing::warn!("tcb: unevaluated");
         eprintln!("tcb: unevaluated");
     }
-    verify_upstream_model(&state).await?;
+    let verified = tokio::select! {
+        biased;
+        () = signals.recv() => return Ok(()),
+        result = verify_upstream_model(&state) => result,
+    };
+    verified?;
 
     let listener = TcpListener::bind(args.listen).await?;
     let bound_addr = listener.local_addr()?;
@@ -973,12 +1032,68 @@ pub async fn run_serve(args: &ServeArgs) -> Result<(), CliError> {
         "ballast TLS 1.3 inference perimeter listening"
     );
 
-    serve_tls(listener, state, shutdown_signal()).await?;
+    serve_tls(listener, state, async move { signals.recv().await }).await?;
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+/// Validates the `--spawn-*` flags. Returns `None` when no backend supervision was requested.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgument`] when supervision is requested on a confidential tier,
+/// when a dependent flag is given without `--spawn-bin`, when an environment name is denied, when a
+/// placeholder has no configured endpoint, or when the readiness timeout is out of range.
+#[cfg(unix)]
+pub(crate) fn build_spawn_plan(args: &ServeArgs) -> Result<Option<SpawnPlan>, CliError> {
+    let dependent_flag = !args.spawn_arg.is_empty()
+        || !args.spawn_env.is_empty()
+        || args.spawn_ready_timeout_secs.is_some();
+    if args.spawn_bin.is_none() && !dependent_flag {
+        return Ok(None);
+    }
+    if args.assurance_tier != CliAssuranceTier::SovereignLocal {
+        return Err(CliError::InvalidArgument(
+            "--spawn-* flags are only permitted with --assurance-tier sovereign-local",
+        ));
+    }
+    let bin = args.spawn_bin.clone().ok_or(CliError::InvalidArgument(
+        "--spawn-arg, --spawn-env, and --spawn-ready-timeout-secs require --spawn-bin",
+    ))?;
+    for name in &args.spawn_env {
+        supervisor::validate_env_name(name)?;
+    }
+    supervisor::validate_placeholder_availability(
+        &args.spawn_arg,
+        args.upstream_uds.is_some(),
+        args.upstream_loopback.is_some(),
+    )?;
+    let secs = args
+        .spawn_ready_timeout_secs
+        .unwrap_or(supervisor::DEFAULT_READY_TIMEOUT_SECS);
+    if !(1..=supervisor::MAX_READY_TIMEOUT_SECS).contains(&secs) {
+        return Err(CliError::InvalidArgument(
+            "--spawn-ready-timeout-secs must be between 1 and 600",
+        ));
+    }
+    Ok(Some(SpawnPlan {
+        bin,
+        args: args.spawn_arg.clone(),
+        env_names: args.spawn_env.clone(),
+        ready_timeout: Duration::from_secs(secs),
+    }))
+}
+
+#[cfg(not(unix))]
+fn reject_spawn_flags(args: &ServeArgs) -> Result<(), CliError> {
+    if args.spawn_bin.is_some()
+        || !args.spawn_arg.is_empty()
+        || !args.spawn_env.is_empty()
+        || args.spawn_ready_timeout_secs.is_some()
+    {
+        return Err(CliError::InvalidArgument(
+            "--spawn-* flags require a Unix platform",
+        ));
+    }
+    Ok(())
 }
 
 fn reject_existing_symlink(path: &Path) -> Result<(), CliError> {
@@ -1006,6 +1121,68 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Builds `sovereign-local` serve arguments with the shared test certificate and a fresh issuer.
+#[cfg(test)]
+pub(crate) fn sovereign_local_test_args(
+    listen: SocketAddr,
+    upstream_uds: Option<PathBuf>,
+    upstream_loopback: Option<SocketAddr>,
+    weights_path: PathBuf,
+    model_id: &str,
+) -> Result<ServeArgs, Box<dyn std::error::Error>> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ballast-crypto/tests/fixtures");
+    let issuer = Ed25519Keypair::generate()?;
+    Ok(ServeArgs {
+        listen,
+        tls_cert: fixtures.join("test-leaf-cert.pem"),
+        tls_key: fixtures.join("test-leaf-key.pem"),
+        backend: CliBackendKind::Vllm,
+        allow_loopback_upstream: upstream_loopback.is_some(),
+        upstream_uds,
+        upstream_loopback,
+        model_id: model_id.to_owned(),
+        weights_path: Some(weights_path),
+        expected_weight_sha256: None,
+        assurance_tier: CliAssuranceTier::SovereignLocal,
+        require_fips: false,
+        enable_hpke: false,
+        require_hpke: false,
+        sealed_weights_archive: None,
+        ram_weights_dir: None,
+        weight_dek_file: None,
+        weight_kms_url: None,
+        weight_kms_ca_cert: None,
+        weight_kms_pin_spki: None,
+        oags_issuer_id: "oags-issuer-1".to_owned(),
+        oags_issuer_pubkey: issuer.verifying_key_base64(),
+        max_concurrency: DEFAULT_MAX_CONCURRENCY,
+        receipt_log_dir: None,
+        oips_export_url: None,
+        oips_ca_cert: None,
+        oips_pin_spki: None,
+        oags_receipt_export_url: None,
+        oags_receipt_ca_cert: None,
+        oags_receipt_pin_spki: None,
+        gpu_attest_socket: None,
+        gpu_root_pem: None,
+        amd_ark_pem: None,
+        cpu_cert_chain_pem: None,
+        intel_root_pem: None,
+        crl_pem: None,
+        intel_tcb_info_json: None,
+        intel_qe_identity_json: None,
+        intel_tcb_signing_chain_pem: None,
+        policy_file: None,
+        accept_unevaluated_revocation: false,
+        accept_unevaluated_tcb: false,
+        enable_embeddings: false,
+        spawn_bin: None,
+        spawn_arg: Vec::new(),
+        spawn_env: Vec::new(),
+        spawn_ready_timeout_secs: None,
+    })
 }
 
 #[cfg(test)]
@@ -1222,6 +1399,10 @@ mod tests {
             accept_unevaluated_revocation: false,
             accept_unevaluated_tcb: false,
             enable_embeddings: false,
+            spawn_bin: None,
+            spawn_arg: Vec::new(),
+            spawn_env: Vec::new(),
+            spawn_ready_timeout_secs: None,
         };
 
         let cpu_res = build_proxy_state(&make_args(CliAssuranceTier::ConfidentialCpu));
@@ -1351,6 +1532,10 @@ mod tests {
             accept_unevaluated_revocation: false,
             accept_unevaluated_tcb: false,
             enable_embeddings: false,
+            spawn_bin: None,
+            spawn_arg: Vec::new(),
+            spawn_env: Vec::new(),
+            spawn_ready_timeout_secs: None,
         };
 
         // Neither --weights-path nor sealed-weights flags.
@@ -1437,6 +1622,10 @@ mod tests {
             accept_unevaluated_revocation: false,
             accept_unevaluated_tcb: false,
             enable_embeddings: false,
+            spawn_bin: None,
+            spawn_arg: Vec::new(),
+            spawn_env: Vec::new(),
+            spawn_ready_timeout_secs: None,
         }
     }
 

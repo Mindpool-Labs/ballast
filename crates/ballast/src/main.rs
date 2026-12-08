@@ -5,6 +5,8 @@
 mod attest_client;
 mod commands;
 mod request_client;
+#[cfg(unix)]
+mod supervisor;
 
 use clap::{Parser, Subcommand};
 use commands::{
@@ -57,7 +59,7 @@ async fn main() -> ExitCode {
         .try_init();
 
     let cli = Cli::parse();
-    match dispatch(cli.command).await {
+    match Box::pin(dispatch(cli.command)).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -79,6 +81,6 @@ async fn dispatch(command: Commands) -> Result<(), CliError> {
         Commands::Attest(args) => run_attest(&args).await,
         Commands::Request(args) => run_request(&args).await,
         Commands::Chat(args) => run_chat(&args).await,
-        Commands::Serve(args) => run_serve(&args).await,
+        Commands::Serve(args) => Box::pin(run_serve(&args)).await,
     }
 }
