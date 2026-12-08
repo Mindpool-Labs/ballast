@@ -112,6 +112,39 @@ impl AttestationConfig {
         Ok(cfg)
     }
 
+    /// Constructs a bootstrap-only [`AttestationConfig`] for `KmsBootstrapPinned` key release.
+    ///
+    /// The result feeds [`build_kms_bootstrap_bundle`] only. [`AttestationService::new`] rejects it,
+    /// so it can never serve `/.well-known/attestation`.
+    ///
+    /// # Errors
+    /// Returns [`AttestError::InvalidConfig`] when any parameter or bound is invalid.
+    pub fn from_kms_bootstrap_pinned(
+        assurance_tier: AssuranceTier,
+        model_id: String,
+        tls: &TlsServerConfig,
+        expected_weight_sha256: String,
+        kms_hpke_public_key: [u8; 32],
+        max_concurrency: usize,
+        request_timeout: Duration,
+    ) -> Result<Self, AttestError> {
+        let cfg = Self {
+            assurance_tier,
+            backend: BackendKind::Vllm,
+            kv_offload: KvOffloadMode::Disabled,
+            fips_mode: tls.fips_active(),
+            weight_verification: WeightVerificationMode::KmsBootstrapPinned,
+            model_id,
+            model_manifest_sha256: expected_weight_sha256,
+            tls_spki_sha256: tls.spki_sha256().to_string(),
+            hpke_public_key: Some(kms_hpke_public_key),
+            max_concurrency,
+            request_timeout,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// Sets the active backend kind and KV-cache offload posture validated at startup.
     #[must_use]
     pub const fn with_runtime_posture(
@@ -251,6 +284,11 @@ impl AttestationService {
         signer: Arc<dyn BundleSigner>,
     ) -> Result<Self, AttestError> {
         config.validate()?;
+        if config.weight_verification == WeightVerificationMode::KmsBootstrapPinned {
+            return Err(AttestError::InvalidConfig(
+                "KmsBootstrapPinned is bootstrap-only and cannot serve attestation".to_string(),
+            ));
+        }
         if provider.tier() != config.assurance_tier {
             return Err(AttestError::InvalidConfig(
                 "attestation provider tier does not match configured assurance_tier".to_string(),
@@ -332,60 +370,102 @@ impl AttestationService {
         issued_at_unix: u64,
         _permit: OwnedSemaphorePermit,
     ) -> Result<AttestationBundleV1, AttestError> {
-        if !is_valid_nonce_hex(nonce_hex) {
-            return Err(AttestError::InvalidNonce);
-        }
-        let decoded_nonce = hex::decode(nonce_hex).map_err(|_| AttestError::InvalidNonce)?;
-
-        let verifying_key_base64 = self.signer.verifying_key_base64();
-        let verifying_key_bytes = STANDARD
-            .decode(&verifying_key_base64)
-            .map_err(|err| AttestError::Signing(format!("invalid verifying key base64: {err}")))?;
-        let verifying_key_raw: [u8; 32] = verifying_key_bytes
-            .try_into()
-            .map_err(|_| AttestError::Signing("verifying key must be 32 bytes".to_string()))?;
-
-        let transcript = build_report_data_v2_transcript(
-            &decoded_nonce,
-            &self.config.tls_spki_sha256,
-            &self.config.model_manifest_sha256,
-            &verifying_key_raw,
-            self.config.hpke_public_key.as_ref(),
-        )?;
-        let verified_tee = self.provider.collect_evidence_for_transcript(&transcript)?;
-        if verified_tee.tier() != self.config.assurance_tier
-            || verified_tee.hardware_tee_label() != self.provider.hardware_tee_label()
-        {
-            return Err(AttestError::InvalidConfig(
-                "provider returned mismatched VerifiedTee metadata".to_string(),
-            ));
-        }
-
-        let payload = AttestationBundlePayloadV1 {
-            schema_version: ATTESTATION_SCHEMA_VERSION.to_string(),
-            assurance_tier: verified_tee.tier(),
-            hardware_tee: verified_tee.hardware_tee_label().to_string(),
-            fips_mode: self.config.fips_mode,
-            weight_verification: self.config.weight_verification,
-            model_id: self.config.model_id.clone(),
-            image_digest: None,
-            model_manifest_sha256: self.config.model_manifest_sha256.clone(),
-            tls_spki_sha256: self.config.tls_spki_sha256.clone(),
-            hpke_public_key_base64: self.config.hpke_public_key.map(|k| STANDARD.encode(k)),
-            receipt_verifying_key_base64: verifying_key_base64,
-            nonce: nonce_hex.to_string(),
+        build_signed_bundle(
+            &self.config,
+            self.provider.as_ref(),
+            self.signer.as_ref(),
+            nonce_hex,
             issued_at_unix,
-            tee_quote_base64: verified_tee.quote_base64().map(ToOwned::to_owned),
-            gpu_attestation: verified_tee.gpu_attestation().cloned(),
-            additional_gpu_attestations: None,
-        };
-
-        let signature_base64 = self.signer.sign_attestation(&payload)?;
-        Ok(payload.into_signed(signature_base64))
+        )
     }
 
     #[cfg(test)]
     pub(crate) fn semaphore(&self) -> &Semaphore {
         &self.semaphore
     }
+}
+
+/// Builds and signs a bundle from `config`, `provider`, and `signer` without a concurrency permit.
+fn build_signed_bundle(
+    config: &AttestationConfig,
+    provider: &dyn AttestationProvider,
+    signer: &dyn BundleSigner,
+    nonce_hex: &str,
+    issued_at_unix: u64,
+) -> Result<AttestationBundleV1, AttestError> {
+    if !is_valid_nonce_hex(nonce_hex) {
+        return Err(AttestError::InvalidNonce);
+    }
+    let decoded_nonce = hex::decode(nonce_hex).map_err(|_| AttestError::InvalidNonce)?;
+
+    let verifying_key_base64 = signer.verifying_key_base64();
+    let verifying_key_bytes = STANDARD
+        .decode(&verifying_key_base64)
+        .map_err(|err| AttestError::Signing(format!("invalid verifying key base64: {err}")))?;
+    let verifying_key_raw: [u8; 32] = verifying_key_bytes
+        .try_into()
+        .map_err(|_| AttestError::Signing("verifying key must be 32 bytes".to_string()))?;
+
+    let transcript = build_report_data_v2_transcript(
+        &decoded_nonce,
+        &config.tls_spki_sha256,
+        &config.model_manifest_sha256,
+        &verifying_key_raw,
+        config.hpke_public_key.as_ref(),
+    )?;
+    let verified_tee = provider.collect_evidence_for_transcript(&transcript)?;
+    if verified_tee.tier() != config.assurance_tier
+        || verified_tee.hardware_tee_label() != provider.hardware_tee_label()
+    {
+        return Err(AttestError::InvalidConfig(
+            "provider returned mismatched VerifiedTee metadata".to_string(),
+        ));
+    }
+
+    let payload = AttestationBundlePayloadV1 {
+        schema_version: ATTESTATION_SCHEMA_VERSION.to_string(),
+        assurance_tier: verified_tee.tier(),
+        hardware_tee: verified_tee.hardware_tee_label().to_string(),
+        fips_mode: config.fips_mode,
+        weight_verification: config.weight_verification,
+        model_id: config.model_id.clone(),
+        image_digest: None,
+        model_manifest_sha256: config.model_manifest_sha256.clone(),
+        tls_spki_sha256: config.tls_spki_sha256.clone(),
+        hpke_public_key_base64: config.hpke_public_key.map(|k| STANDARD.encode(k)),
+        receipt_verifying_key_base64: verifying_key_base64,
+        nonce: nonce_hex.to_string(),
+        issued_at_unix,
+        tee_quote_base64: verified_tee.quote_base64().map(ToOwned::to_owned),
+        gpu_attestation: verified_tee.gpu_attestation().cloned(),
+        additional_gpu_attestations: verified_tee
+            .additional_gpu_attestations()
+            .map(<[_]>::to_vec),
+    };
+
+    let signature_base64 = signer.sign_attestation(&payload)?;
+    Ok(payload.into_signed(signature_base64))
+}
+
+/// Builds the bootstrap-only bundle that `POST /v1/kms/release` requires.
+///
+/// The config must hold `WeightVerificationMode::KmsBootstrapPinned`. The bundle is never served
+/// on `/.well-known/attestation`.
+///
+/// # Errors
+/// Returns [`AttestError::InvalidConfig`] when the config is not a bootstrap config, and the
+/// same errors as the serving bundle builder otherwise.
+pub fn build_kms_bootstrap_bundle(
+    config: &AttestationConfig,
+    provider: &dyn AttestationProvider,
+    signer: &dyn BundleSigner,
+    nonce_hex: &str,
+    issued_at_unix: u64,
+) -> Result<AttestationBundleV1, AttestError> {
+    if config.weight_verification != WeightVerificationMode::KmsBootstrapPinned {
+        return Err(AttestError::InvalidConfig(
+            "the bootstrap bundle requires KmsBootstrapPinned weight verification".to_string(),
+        ));
+    }
+    build_signed_bundle(config, provider, signer, nonce_hex, issued_at_unix)
 }

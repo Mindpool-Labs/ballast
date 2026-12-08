@@ -6,6 +6,7 @@
 //! signatures, CRL coverage, AMD SEV-SNP and Intel TDX quote checks, NVIDIA GPU SPDM evidence,
 //! and the fail-closed [`TeePolicy`] gate. No network access and no new crates are used.
 
+use crate::pcs::{self, CollateralTrust, QuoteTcbInputs, TcbStatus};
 use crate::spdm;
 use crate::AttestError;
 use aws_lc_rs::digest::{digest, SHA256};
@@ -16,8 +17,8 @@ use aws_lc_rs::signature::{
 };
 use ballast_core::schema::GpuArchitecture;
 use ballast_core::schema::{
-    build_gpu_binding_input, build_gpu_nonce_input, build_report_data_v3_transcript,
-    GpuAttestationEvidenceV1,
+    build_gpu_binding_input, build_gpu_binding_multi_input, build_gpu_nonce_input,
+    build_report_data_v3_transcript, GpuAttestationEvidenceV1, MAX_GPU_DEVICES,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -45,7 +46,7 @@ const OID_CRL_NUMBER: &str = "2.5.29.20";
 const OID_AUTHORITY_KEY_ID: &str = "2.5.29.35";
 const OID_CRL_DELTA_INDICATOR: &str = "2.5.29.27";
 const OID_ISSUING_DISTRIBUTION_POINT: &str = "2.5.29.28";
-const OID_INTEL_SGX_PCK: &str = "1.2.840.113741.1.13.1";
+pub(crate) const OID_INTEL_SGX_PCK: &str = "1.2.840.113741.1.13.1";
 const OID_NVIDIA_GPU_LEAF: &str = "1.3.6.1.4.1.5703.1.1";
 const OID_AMD_HW_ID: &str = "1.3.6.1.4.1.3704.1.4";
 const OID_AMD_TCB_BOOT_LOADER: &str = "1.3.6.1.4.1.3704.1.3.1";
@@ -83,20 +84,22 @@ pub enum CertRole {
     IntelPck,
     /// NVIDIA GPU attestation leaf (ECDSA P-384, signed by the GPU intermediate).
     NvidiaGpuLeaf,
+    /// Intel TCB Signing leaf (ECDSA P-256, signed directly by the pinned Intel root).
+    IntelTcbSigning,
 }
 
 impl CertRole {
     const fn leaf_point_len(self) -> usize {
         match self {
             Self::AmdVcek | Self::NvidiaGpuLeaf => 97,
-            Self::IntelPck => 65,
+            Self::IntelPck | Self::IntelTcbSigning => 65,
         }
     }
 
     /// Returns the extension OID that a leaf of this role must carry, if the role pins one.
     const fn required_leaf_oid(self) -> Option<&'static str> {
         match self {
-            Self::AmdVcek => None,
+            Self::AmdVcek | Self::IntelTcbSigning => None,
             Self::IntelPck => Some(OID_INTEL_SGX_PCK),
             Self::NvidiaGpuLeaf => Some(OID_NVIDIA_GPU_LEAF),
         }
@@ -192,6 +195,14 @@ const fn default_true() -> bool {
     true
 }
 
+fn default_allowed_tcb_statuses() -> Vec<String> {
+    vec!["UpToDate".to_string()]
+}
+
+const fn default_expected_gpu_count() -> u8 {
+    1
+}
+
 /// Fail-closed measurement and revocation policy loaded from `--policy-file`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -241,7 +252,7 @@ pub struct SnpTcbFloor {
     pub microcode: u8,
 }
 
-/// Intel TDX measurement and `TD_QE` policy.
+/// Intel TDX measurement, `TD_QE`, and TCB status policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TdxPolicy {
@@ -269,6 +280,12 @@ pub struct TdxPolicy {
     /// Minimum `TD_QE` `ISVSVN`.
     #[serde(default)]
     pub min_qe_isvsvn: u16,
+    /// Intel `tcbStatus` values that the policy accepts. Defaults to `["UpToDate"]`.
+    #[serde(default = "default_allowed_tcb_statuses")]
+    pub allowed_tcb_statuses: Vec<String>,
+    /// Minimum `tcbEvaluationDataNumber` for both `TCBInfo` and `QEIdentity`, when set.
+    #[serde(default)]
+    pub min_tcb_evaluation_data_number: Option<u32>,
 }
 
 /// NVIDIA GPU measurement and driver policy.
@@ -280,6 +297,9 @@ pub struct GpuPolicy {
     /// Optional minimum dotted-numeric driver version (for example `535.86.10`).
     #[serde(default)]
     pub min_driver_version: Option<String>,
+    /// Exact number of GPUs in one `confidential-gpu` evidence set (`1..=16`, default `1`).
+    #[serde(default = "default_expected_gpu_count")]
+    pub expected_gpu_count: u8,
 }
 
 impl TeePolicy {
@@ -312,9 +332,22 @@ impl TeePolicy {
             }
             check_hex_value(&tdx.expected_qe_mrsigner, 32, "tdx.expected_qe_mrsigner")?;
             require_flag(tdx.require_no_debug, "tdx.require_no_debug")?;
+            if tdx.allowed_tcb_statuses.is_empty() {
+                return Err(config_error("tdx.allowed_tcb_statuses must not be empty"));
+            }
+            for status in &tdx.allowed_tcb_statuses {
+                if TcbStatus::parse(status).is_none() {
+                    return Err(config_error(
+                        "tdx.allowed_tcb_statuses holds an unknown status",
+                    ));
+                }
+            }
         }
         if let Some(gpu) = &self.gpu {
             check_hex_list(&gpu.allowed_measurements, 32, "gpu.allowed_measurements")?;
+            if !(1..=MAX_GPU_DEVICES).contains(&gpu.expected_gpu_count) {
+                return Err(config_error("gpu.expected_gpu_count must be in 1..=16"));
+            }
             if let Some(min) = &gpu.min_driver_version {
                 parse_dotted_version(min).ok_or_else(|| {
                     config_error("gpu.min_driver_version must be dotted decimal numbers")
@@ -467,6 +500,39 @@ pub struct PemInputs<'a> {
     pub accept_unevaluated_revocation: bool,
 }
 
+/// Optional Intel PCS collateral inputs for TDX evidence, passed beside [`PemInputs`].
+///
+/// The three files are all-or-nothing. `accept_unevaluated_tcb` is the explicit override that
+/// skips TCB status evaluation. It conflicts with any file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PcsInputs<'a> {
+    /// Signed Intel `TCBInfo` v3 JSON (`{"tcbInfo": ..., "signature": ...}`).
+    pub tcb_info_json: Option<&'a [u8]>,
+    /// Signed Intel `enclaveIdentity` v2 JSON for `TD_QE`.
+    pub qe_identity_json: Option<&'a [u8]>,
+    /// PEM holding exactly one Intel TCB Signing certificate.
+    pub tcb_signing_chain_pem: Option<&'a [u8]>,
+    /// Explicit operator override: TDX TCB status is not evaluated.
+    pub accept_unevaluated_tcb: bool,
+}
+
+/// TCB collateral policy for TDX evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TcbCollateralPolicy {
+    /// Signed Intel PCS collateral, verified offline against the pinned Intel root.
+    EnforcePcs(IntelCollateral),
+    /// Explicit operator override. Intel TCB status is not evaluated.
+    AcceptUnevaluated,
+}
+
+/// Signed Intel PCS collateral held as raw bytes until a verification clock is available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntelCollateral {
+    tcb_info_json: Vec<u8>,
+    qe_identity_json: Vec<u8>,
+    tcb_signing_der: Vec<u8>,
+}
+
 /// Trust anchors, revocation inputs, and policy for offline quote verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfflinePkiConfig {
@@ -475,16 +541,33 @@ pub struct OfflinePkiConfig {
     intel_root_der: Option<Vec<u8>>,
     gpu_root_der: Option<Vec<u8>>,
     revocation: RevocationPolicy,
+    tcb: Option<TcbCollateralPolicy>,
     policy: TeePolicy,
 }
 
 impl OfflinePkiConfig {
-    /// Builds a verifier configuration from PEM inputs and a [`TeePolicy`].
+    /// Builds a verifier configuration from PEM inputs and a [`TeePolicy`], without PCS files.
     ///
     /// # Errors
     /// Returns [`AttestError::InvalidConfig`] for malformed PEM, anchors with the wrong certificate
     /// count, a conflicting or missing revocation input, or an invalid policy.
     pub fn from_pem(inputs: PemInputs<'_>, policy: TeePolicy) -> Result<Self, AttestError> {
+        Self::from_pem_with_pcs(inputs, PcsInputs::default(), policy)
+    }
+
+    /// Builds a verifier configuration from PEM inputs, PCS collateral inputs, and a [`TeePolicy`].
+    ///
+    /// The PCS files are all-or-nothing. Passing one or two of them, or combining any file with
+    /// `accept_unevaluated_tcb`, fails closed here.
+    ///
+    /// # Errors
+    /// Returns [`AttestError::InvalidConfig`] for malformed PEM, a partial or conflicting PCS
+    /// input, an oversized collateral file, or an invalid policy.
+    pub fn from_pem_with_pcs(
+        inputs: PemInputs<'_>,
+        pcs: PcsInputs<'_>,
+        policy: TeePolicy,
+    ) -> Result<Self, AttestError> {
         policy.validate()?;
         let revocation = match (inputs.crl_pem, inputs.accept_unevaluated_revocation) {
             (Some(pem), false) => {
@@ -504,6 +587,7 @@ impl OfflinePkiConfig {
                 "revocation is not evaluated: provide --crl-pem or accept unevaluated revocation",
             )),
         };
+        let tcb = tcb_policy_from(pcs)?;
         Ok(Self {
             amd_ark_der: optional_single_cert(inputs.amd_ark_pem, "amd_ark")?,
             amd_cpu_chain_der: match inputs.amd_cpu_chain_pem {
@@ -513,6 +597,7 @@ impl OfflinePkiConfig {
             intel_root_der: optional_single_cert(inputs.intel_root_pem, "intel_root")?,
             gpu_root_der: optional_single_cert(inputs.gpu_root_pem, "gpu_root")?,
             revocation,
+            tcb,
             policy,
         })
     }
@@ -523,10 +608,67 @@ impl OfflinePkiConfig {
         &self.revocation
     }
 
+    /// Returns `true` when Intel PCS collateral was supplied and TDX TCB status is evaluated.
+    #[must_use]
+    pub const fn tcb_evaluated(&self) -> bool {
+        matches!(self.tcb, Some(TcbCollateralPolicy::EnforcePcs(_)))
+    }
+
+    /// Returns the configured TCB collateral policy, `None` when neither PCS files nor the
+    /// explicit override were supplied.
+    #[must_use]
+    pub const fn tcb(&self) -> Option<&TcbCollateralPolicy> {
+        self.tcb.as_ref()
+    }
+
     /// Returns the configured [`TeePolicy`].
     #[must_use]
     pub const fn policy(&self) -> &TeePolicy {
         &self.policy
+    }
+}
+
+/// Maps the PCS inputs to a TCB policy. The three files are all-or-nothing.
+fn tcb_policy_from(pcs: PcsInputs<'_>) -> Result<Option<TcbCollateralPolicy>, AttestError> {
+    let present = [
+        pcs.tcb_info_json.is_some(),
+        pcs.qe_identity_json.is_some(),
+        pcs.tcb_signing_chain_pem.is_some(),
+    ]
+    .iter()
+    .filter(|set| **set)
+    .count();
+    match (present, pcs.accept_unevaluated_tcb) {
+        (0, false) => Ok(None),
+        (0, true) => Ok(Some(TcbCollateralPolicy::AcceptUnevaluated)),
+        (3, false) => {
+            let tcb_info = pcs.tcb_info_json.unwrap_or_default();
+            let identity = pcs.qe_identity_json.unwrap_or_default();
+            let signing_pem = pcs.tcb_signing_chain_pem.unwrap_or_default();
+            if tcb_info.len() > pcs::MAX_PCS_JSON_BYTES || identity.len() > pcs::MAX_PCS_JSON_BYTES {
+                return Err(config_error("Intel PCS collateral exceeds the 512 KiB bound"));
+            }
+            let mut certs = parse_pem_certificates(signing_pem)?;
+            if certs.len() != 1 {
+                return Err(config_error(
+                    "--intel-tcb-signing-chain-pem must hold exactly one certificate",
+                ));
+            }
+            let signing = certs
+                .pop()
+                .ok_or_else(|| config_error("--intel-tcb-signing-chain-pem is empty"))?;
+            Ok(Some(TcbCollateralPolicy::EnforcePcs(IntelCollateral {
+                tcb_info_json: tcb_info.to_vec(),
+                qe_identity_json: identity.to_vec(),
+                tcb_signing_der: signing,
+            })))
+        }
+        (_, true) => Err(config_error(
+            "--accept-unevaluated-tcb conflicts with the Intel PCS collateral files",
+        )),
+        _ => Err(config_error(
+            "Intel PCS collateral is partial: provide all three of tcb-info, qe-identity, and tcb-signing-chain",
+        )),
     }
 }
 
@@ -567,8 +709,10 @@ pub struct VerifiedGpuEvidence {
 /// Confidential-GPU evidence verified with the full v3 transcript recomputation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedConfidentialGpu {
-    /// Verified GPU evidence.
+    /// First verified GPU in canonical order (`gpus[0]`), kept for single-GPU callers.
     pub gpu: VerifiedGpuEvidence,
+    /// Every verified GPU in canonical order, sorted by ascending leaf certificate DER.
+    pub gpus: Vec<VerifiedGpuEvidence>,
     /// `report_data_v3` that the CPU quote must carry.
     pub report_data_v3: [u8; 64],
 }
@@ -687,11 +831,15 @@ impl OfflinePkiQuoteVerifier {
             CpuFamily::Tdx => {
                 let policy = self.tdx_policy()?;
                 let root = self.intel_root()?;
+                let tcb = self.config.tcb.as_ref().ok_or_else(|| {
+                    config_error("TDX requires Intel PCS collateral or --accept-unevaluated-tcb")
+                })?;
                 verify_tdx_quote_pki(
                     quote,
                     report_data,
                     root,
                     &self.config.revocation,
+                    tcb,
                     policy,
                     now,
                 )
@@ -735,7 +883,7 @@ impl OfflinePkiQuoteVerifier {
         )
     }
 
-    /// Recomputes the full v3 transcript chain and verifies both GPU and CPU evidence.
+    /// Recomputes the full v3 transcript chain and verifies both GPU and CPU evidence for one GPU.
     ///
     /// # Errors
     /// Returns [`AttestError`] when any recomputed binding or PKI check fails.
@@ -747,14 +895,84 @@ impl OfflinePkiQuoteVerifier {
         evidence: &GpuAttestationEvidenceV1,
         now_unix: u64,
     ) -> Result<VerifiedConfidentialGpu, AttestError> {
+        self.verify_confidential_gpus(
+            hardware_tee,
+            v2_transcript,
+            cpu_quote,
+            std::slice::from_ref(evidence),
+            now_unix,
+        )
+    }
+
+    /// Verifies a 1..=16 GPU evidence set and the CPU quote that binds all of it.
+    ///
+    /// The batch must hold exactly `gpu.expected_gpu_count` GPUs. Each entry declares the same
+    /// `device_count`. Every GPU must pass the SPDM, chain, and policy checks. Their leaf
+    /// certificate serials, leaf keys, leaf DER, and SPDM transcripts must be pairwise distinct.
+    ///
+    /// # Errors
+    /// Returns [`AttestError`] for any count, uniqueness, binding, PKI, or policy failure.
+    pub fn verify_confidential_gpus(
+        &self,
+        hardware_tee: &str,
+        v2_transcript: &[u8],
+        cpu_quote: &[u8],
+        evidences: &[GpuAttestationEvidenceV1],
+        now_unix: u64,
+    ) -> Result<VerifiedConfidentialGpu, AttestError> {
         let (family, arch) = parse_hardware_tee(hardware_tee)?;
         let arch = arch.ok_or(AttestError::UnsupportedTeeProvider)?;
+        let verified = self.verify_gpu_batch(arch, evidences, v2_transcript, now_unix)?;
+        self.verify_cpu_leg(family, cpu_quote, &verified.report_data_v3, now_unix)?;
+        Ok(verified)
+    }
+
+    /// Verifies the GPU half of a batch and derives `report_data_v3`. It does not check the CPU.
+    pub(crate) fn verify_gpu_batch(
+        &self,
+        arch: GpuArchitecture,
+        evidences: &[GpuAttestationEvidenceV1],
+        v2_transcript: &[u8],
+        now_unix: u64,
+    ) -> Result<VerifiedConfidentialGpu, AttestError> {
+        let expected = self
+            .config
+            .policy
+            .gpu
+            .as_ref()
+            .map(|gpu| gpu.expected_gpu_count)
+            .ok_or_else(|| config_error("confidential-gpu requires a gpu policy section"))?;
+        let count = evidences.len();
+        if count == 0 || count > usize::from(MAX_GPU_DEVICES) {
+            return Err(invalid("GPU batch must hold 1..=16 GPUs"));
+        }
+        if usize::from(expected) != count {
+            return Err(invalid(
+                "GPU count does not match the expected_gpu_count policy",
+            ));
+        }
+        let batch_len = u8::try_from(count).map_err(|_| invalid("GPU batch is too large"))?;
+        if evidences
+            .iter()
+            .any(|evidence| evidence.device_count != batch_len)
+        {
+            return Err(invalid("device_count does not match the GPU batch size"));
+        }
         let nonce = derive_gpu_nonce(v2_transcript);
-        let gpu = self.verify_gpu_evidence(arch, evidence, &nonce, now_unix)?;
-        let report_data_v3 = gpu_bound_report_data(v2_transcript, &gpu)?;
-        self.verify_cpu_leg(family, cpu_quote, &report_data_v3, now_unix)?;
+        let mut gpus = evidences
+            .iter()
+            .map(|evidence| self.verify_gpu_evidence(arch, evidence, &nonce, now_unix))
+            .collect::<Result<Vec<_>, _>>()?;
+        gpus.sort_by(|a, b| a.leaf_der.cmp(&b.leaf_der));
+        check_unique_gpus(&gpus)?;
+        let report_data_v3 = bound_report_data(v2_transcript, &gpus)?;
+        let first = gpus
+            .first()
+            .cloned()
+            .ok_or_else(|| invalid("GPU batch must not be empty"))?;
         Ok(VerifiedConfidentialGpu {
-            gpu,
+            gpu: first,
+            gpus,
             report_data_v3,
         })
     }
@@ -809,6 +1027,11 @@ fn require_cpu_inputs(config: &OfflinePkiConfig, family: CpuFamily) -> Result<()
             if config.policy.tdx.is_none() {
                 return Err(config_error("TDX requires a tdx policy section"));
             }
+            if config.tcb.is_none() {
+                return Err(config_error(
+                    "TDX requires Intel PCS collateral or --accept-unevaluated-tcb",
+                ));
+            }
         }
     }
     Ok(())
@@ -829,10 +1052,75 @@ pub fn gpu_bound_report_data(
     v2_transcript: &[u8],
     gpu: &VerifiedGpuEvidence,
 ) -> Result<[u8; 64], AttestError> {
-    let binding_input = build_gpu_binding_input(&gpu.spdm_l1_l2, &gpu.leaf_der)?;
+    bound_report_data(v2_transcript, std::slice::from_ref(gpu))
+}
+
+/// Derives `report_data_v3` for one or more GPUs.
+///
+/// One GPU uses `build_gpu_binding_input`. Two to sixteen GPUs use `build_gpu_binding_multi_input`
+/// over the slice in its given order, so callers must pass the canonical sorted order.
+fn bound_report_data(
+    v2_transcript: &[u8],
+    gpus: &[VerifiedGpuEvidence],
+) -> Result<[u8; 64], AttestError> {
+    let binding_input = if let [single] = gpus {
+        build_gpu_binding_input(&single.spdm_l1_l2, &single.leaf_der)?
+    } else {
+        let entries: Vec<(&[u8], &[u8])> = gpus
+            .iter()
+            .map(|gpu| (gpu.spdm_l1_l2.as_slice(), gpu.leaf_der.as_slice()))
+            .collect();
+        build_gpu_binding_multi_input(&entries)?
+    };
     let binding = sha256_array(&binding_input);
     let v3 = build_report_data_v3_transcript(v2_transcript, &binding)?;
     Ok(ballast_crypto::receipt::sha512_chunks(&[&v3]))
+}
+
+/// Identity fields of one GPU leaf certificate used for the batch uniqueness check.
+struct GpuLeafIdentity {
+    issuer: Vec<u8>,
+    serial: Vec<u8>,
+    spki: Vec<u8>,
+}
+
+fn gpu_leaf_identity(leaf_der: &[u8]) -> Result<GpuLeafIdentity, AttestError> {
+    let cert = parse_cert(leaf_der)?;
+    Ok(GpuLeafIdentity {
+        issuer: cert.tbs_certificate.issuer.as_raw().to_vec(),
+        serial: cert.raw_serial().to_vec(),
+        spki: cert.tbs_certificate.subject_pki.raw.to_vec(),
+    })
+}
+
+/// Requires every GPU in a batch to have a distinct serial under its issuer, leaf key, leaf
+/// certificate, and SPDM transcript.
+fn check_unique_gpus(gpus: &[VerifiedGpuEvidence]) -> Result<(), AttestError> {
+    let identities = gpus
+        .iter()
+        .map(|gpu| gpu_leaf_identity(&gpu.leaf_der))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (idx, (gpu_a, id_a)) in gpus.iter().zip(identities.iter()).enumerate() {
+        for (gpu_b, id_b) in gpus
+            .iter()
+            .zip(identities.iter())
+            .skip(idx.saturating_add(1))
+        {
+            if id_a.issuer == id_b.issuer && id_a.serial == id_b.serial {
+                return Err(invalid("duplicate GPU certificate serial under one issuer"));
+            }
+            if id_a.spki == id_b.spki {
+                return Err(invalid("duplicate GPU leaf public key in the batch"));
+            }
+            if gpu_a.leaf_der == gpu_b.leaf_der {
+                return Err(invalid("duplicate GPU leaf certificate in the batch"));
+            }
+            if gpu_a.spdm_l1_l2 == gpu_b.spdm_l1_l2 {
+                return Err(invalid("duplicate GPU SPDM transcript in the batch"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Verifies a role-specific X.509 chain against a trust anchor, CRLs, and the leaf profile.
@@ -902,11 +1190,80 @@ fn verify_chain_at(
         unique_extension(leaf, oid)?
             .ok_or_else(|| invalid("leaf certificate lacks the role profile extension"))?;
     }
+    check_role_subject(role, leaf, path.len())?;
     Ok(VerifiedRoleKey {
         role,
         leaf_der: leaf_der.clone(),
         public_point,
     })
+}
+
+/// Returns every subject common name of a certificate as UTF-8 text.
+fn common_names(cert: &X509Certificate<'_>) -> Result<Vec<String>, AttestError> {
+    cert.tbs_certificate
+        .subject
+        .iter_common_name()
+        .map(|attr| {
+            attr.as_str()
+                .map(str::to_string)
+                .map_err(|_| invalid("subject common name is not UTF-8"))
+        })
+        .collect()
+}
+
+/// Enforces the subject and path rules that distinguish the Intel roles.
+///
+/// The `IntelTcbSigning` leaf must be signed directly by the anchor (`path_len == 2`), must hold
+/// exactly one CN equal to `Intel SGX TCB Signing`, must not carry the PCK extension, and must
+/// carry `digitalSignature`. Any leaf with that CN is refused as an `IntelPck` leaf.
+fn check_role_subject(
+    role: CertRole,
+    leaf: &X509Certificate<'_>,
+    path_len: usize,
+) -> Result<(), AttestError> {
+    let names = common_names(leaf)?;
+    let has_tcb_cn = names.iter().any(|name| name == pcs::INTEL_TCB_SIGNING_CN);
+    match role {
+        CertRole::IntelPck => {
+            if has_tcb_cn {
+                return Err(invalid(
+                    "PCK leaf must not carry the Intel TCB Signing subject",
+                ));
+            }
+        }
+        CertRole::IntelTcbSigning => {
+            if path_len != 2 {
+                return Err(invalid(
+                    "Intel TCB Signing certificate must be signed directly by the Intel root",
+                ));
+            }
+            let exact_cn = names.len() == 1 && has_tcb_cn;
+            if !exact_cn {
+                return Err(invalid(
+                    "Intel TCB Signing subject must hold exactly one CN 'Intel SGX TCB Signing'",
+                ));
+            }
+            if leaf
+                .extensions()
+                .iter()
+                .any(|ext| ext.oid.to_id_string() == OID_INTEL_SGX_PCK)
+            {
+                return Err(invalid(
+                    "Intel TCB Signing certificate must not carry the PCK extension",
+                ));
+            }
+            let key_usage = leaf
+                .key_usage()
+                .map_err(|_| invalid("keyUsage does not parse"))?;
+            if !key_usage.is_some_and(|ku| ku.value.digital_signature()) {
+                return Err(invalid(
+                    "Intel TCB Signing certificate lacks digitalSignature",
+                ));
+            }
+        }
+        CertRole::AmdVcek | CertRole::NvidiaGpuLeaf => {}
+    }
+    Ok(())
 }
 
 /// Enforces each CA `basicConstraints.pathLenConstraint` from the trust anchor toward the leaf.
@@ -939,7 +1296,7 @@ fn is_self_issued(cert: &X509Certificate<'_>) -> bool {
     cert.tbs_certificate.subject.as_raw() == cert.tbs_certificate.issuer.as_raw()
 }
 
-fn parse_cert(der: &[u8]) -> Result<X509Certificate<'_>, AttestError> {
+pub(crate) fn parse_cert(der: &[u8]) -> Result<X509Certificate<'_>, AttestError> {
     let (rest, cert) =
         X509Certificate::from_der(der).map_err(|_| invalid("certificate DER does not parse"))?;
     if !rest.is_empty() {
@@ -1240,14 +1597,14 @@ fn outer_signature_algorithm_der(der: &[u8]) -> Option<&[u8]> {
 }
 
 /// One DER element: its tag, its complete bytes, and its content bytes.
-struct DerTlv<'a> {
-    tag: u8,
-    whole: &'a [u8],
-    content: &'a [u8],
+pub(crate) struct DerTlv<'a> {
+    pub(crate) tag: u8,
+    pub(crate) whole: &'a [u8],
+    pub(crate) content: &'a [u8],
 }
 
 /// Reads the first DER element of `buf` with a single-byte tag and a definite length.
-fn read_der_tlv(buf: &[u8]) -> Option<(DerTlv<'_>, &[u8])> {
+pub(crate) fn read_der_tlv(buf: &[u8]) -> Option<(DerTlv<'_>, &[u8])> {
     let tag = *buf.first()?;
     let len_byte = *buf.get(1)?;
     let (header_len, content_len) = if len_byte < 0x80 {
@@ -1458,6 +1815,7 @@ pub fn verify_tdx_quote_pki(
     report_data: &[u8; 64],
     intel_root_der: &[u8],
     revocation: &RevocationPolicy,
+    tcb: &TcbCollateralPolicy,
     policy: &TdxPolicy,
     now: i64,
 ) -> Result<VerifiedTdxQuote, AttestError> {
@@ -1521,6 +1879,30 @@ pub fn verify_tdx_quote_pki(
     check_qe_identity(qe_report, policy)?;
 
     check_td_report(quote, report_data, policy)?;
+    if let TcbCollateralPolicy::EnforcePcs(collateral) = tcb {
+        let inputs = QuoteTcbInputs {
+            pck: pcs::pck_sgx_extension(&pck.leaf_der)?,
+            tee_tcb_svn: fixed::<16>(quote, 48)?,
+            mr_signer_seam: fixed::<48>(quote, 112)?,
+            seam_attributes: fixed::<8>(quote, 160)?,
+        };
+        let now_unix = u64::try_from(now).map_err(|_| config_error("clock value out of range"))?;
+        let trust = CollateralTrust {
+            signing_der: &collateral.tcb_signing_der,
+            intel_root_der,
+            revocation,
+            now_unix,
+            allowed_statuses: &policy.allowed_tcb_statuses,
+            min_evaluation_data_number: policy.min_tcb_evaluation_data_number,
+        };
+        pcs::evaluate_tdx_pcs_collateral(
+            &collateral.tcb_info_json,
+            &collateral.qe_identity_json,
+            &trust,
+            &inputs,
+            qe_report,
+        )?;
+    }
     Ok(VerifiedTdxQuote {
         mr_td: <[u8; 48]>::try_from(slice(quote, 184, 232)?).map_err(|_| invalid("MRTD length"))?,
         mr_seam: <[u8; 48]>::try_from(slice(quote, 64, 112)?)
@@ -1675,7 +2057,7 @@ pub fn verify_gpu_evidence_pki(
 }
 
 /// Returns the value of the single extension `oid`, `None` if absent, or an error if repeated.
-fn unique_extension<'a>(
+pub(crate) fn unique_extension<'a>(
     cert: &X509Certificate<'a>,
     oid: &str,
 ) -> Result<Option<&'a [u8]>, AttestError> {
@@ -1724,6 +2106,13 @@ fn to_i64(now_unix: u64) -> Result<i64, AttestError> {
 fn slice(buf: &[u8], start: usize, end: usize) -> Result<&[u8], AttestError> {
     buf.get(start..end)
         .ok_or_else(|| invalid("quote is truncated"))
+}
+
+fn fixed<const N: usize>(buf: &[u8], start: usize) -> Result<[u8; N], AttestError> {
+    let end = start
+        .checked_add(N)
+        .ok_or_else(|| invalid("quote is truncated"))?;
+    <[u8; N]>::try_from(slice(buf, start, end)?).map_err(|_| invalid("quote is truncated"))
 }
 
 fn le_u16(buf: &[u8], start: usize) -> Result<u16, AttestError> {
@@ -1862,6 +2251,7 @@ mod tests {
         golden_policy().gpu.unwrap_or(GpuPolicy {
             allowed_measurements: Vec::new(),
             min_driver_version: None,
+            expected_gpu_count: 1,
         })
     }
 
@@ -1885,6 +2275,8 @@ mod tests {
             require_no_debug: true,
             expected_qe_mrsigner: String::new(),
             min_qe_isvsvn: 0,
+            allowed_tcb_statuses: vec!["UpToDate".to_string()],
+            min_tcb_evaluation_data_number: None,
         })
     }
 
@@ -2505,6 +2897,7 @@ mod tests {
             rd,
             &pem_der("intel-root-cert.pem"),
             &intel_crls(),
+            &TcbCollateralPolicy::AcceptUnevaluated,
             policy,
             now(),
         ))
@@ -2518,6 +2911,7 @@ mod tests {
             &golden_tdx_report_data(),
             &pem_der("intel-root-cert.pem"),
             &intel_crls(),
+            &TcbCollateralPolicy::AcceptUnevaluated,
             &tdx_policy(),
             now(),
         )?;
@@ -2611,10 +3005,148 @@ mod tests {
             &rd,
             &pem_der("nvidia-root-cert.pem"),
             &intel_crls(),
+            &TcbCollateralPolicy::AcceptUnevaluated,
             &policy,
             now(),
         );
         assert!(wrong_anchor.is_err());
+    }
+
+    // ---- Intel PCS collateral through the TDX verifier ----
+
+    fn pcs_only_config(
+        tcb: Option<&[u8]>,
+        qe: Option<&[u8]>,
+        signing: Option<&[u8]>,
+        accept_tcb: bool,
+    ) -> Result<OfflinePkiConfig, AttestError> {
+        let root = fixture_bytes("intel-pcs-root-cert.pem");
+        let crl = crate::test_support::pcs_crl_pem();
+        OfflinePkiConfig::from_pem_with_pcs(
+            PemInputs {
+                amd_ark_pem: None,
+                amd_cpu_chain_pem: None,
+                intel_root_pem: Some(&root),
+                gpu_root_pem: None,
+                crl_pem: Some(&crl),
+                accept_unevaluated_revocation: false,
+            },
+            PcsInputs {
+                tcb_info_json: tcb,
+                qe_identity_json: qe,
+                tcb_signing_chain_pem: signing,
+                accept_unevaluated_tcb: accept_tcb,
+            },
+            golden_policy(),
+        )
+    }
+
+    fn pcs_mock_quote(rd: &[u8; 64]) -> Result<Vec<u8>, AttestError> {
+        use crate::provider::AttestationProvider;
+        use base64::Engine as _;
+        let pck =
+            crate::test_support::pcs_pck_key().ok_or_else(|| invalid("PCS PCK key is missing"))?;
+        let mock = crate::test_support::MockPcsTdxCpuProvider {
+            pck,
+            override_report_data: None,
+            tee_tcb_svn: None,
+        };
+        let tee = mock.collect_evidence(rd)?;
+        let encoded = tee
+            .quote_base64()
+            .ok_or_else(|| invalid("mock TDX provider returned no quote"))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| invalid("mock TDX quote is not base64"))
+    }
+
+    fn pcs_inputs() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (
+            fixture_bytes("tcb-info-golden.json"),
+            fixture_bytes("qe-identity-golden.json"),
+            fixture_bytes("intel-tcb-signing-cert.pem"),
+        )
+    }
+
+    fn pcs_revocation() -> Result<RevocationPolicy, AttestError> {
+        Ok(RevocationPolicy::Crls(parse_pem_crls(
+            &crate::test_support::pcs_crl_pem(),
+        )?))
+    }
+
+    #[test]
+    fn pcs_enforced_tdx_quote_verifies_against_signed_collateral() -> Result<(), AttestError> {
+        let (tcb, qe, signing) = pcs_inputs();
+        let config = pcs_only_config(Some(&tcb), Some(&qe), Some(&signing), false)?;
+        assert!(config.tcb_evaluated());
+        let rd = golden_tdx_report_data();
+        let quote = pcs_mock_quote(&rd)?;
+        let tcb_policy = config
+            .tcb()
+            .ok_or_else(|| invalid("TCB policy is absent"))?;
+        verify_tdx_quote_pki(
+            &quote,
+            &rd,
+            &pem_der("intel-pcs-root-cert.pem"),
+            &pcs_revocation()?,
+            tcb_policy,
+            &tdx_policy(),
+            now(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn pcs_enforced_tdx_applies_the_evaluation_floor() -> Result<(), AttestError> {
+        let (tcb, qe, signing) = pcs_inputs();
+        let config = pcs_only_config(Some(&tcb), Some(&qe), Some(&signing), false)?;
+        let rd = golden_tdx_report_data();
+        let quote = pcs_mock_quote(&rd)?;
+        let tcb_policy = config
+            .tcb()
+            .ok_or_else(|| invalid("TCB policy is absent"))?;
+        let policy = TdxPolicy {
+            min_tcb_evaluation_data_number: Some(18),
+            ..tdx_policy()
+        };
+        let message = reason(verify_tdx_quote_pki(
+            &quote,
+            &rd,
+            &pem_der("intel-pcs-root-cert.pem"),
+            &pcs_revocation()?,
+            tcb_policy,
+            &policy,
+            now(),
+        ));
+        assert!(message.contains("policy floor"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn partial_or_conflicting_pcs_inputs_fail_closed() {
+        let (tcb, qe, signing) = pcs_inputs();
+        assert!(pcs_only_config(Some(&tcb), None, Some(&signing), false).is_err());
+        assert!(pcs_only_config(None, Some(&qe), Some(&signing), false).is_err());
+        assert!(pcs_only_config(Some(&tcb), Some(&qe), None, false).is_err());
+        assert!(pcs_only_config(Some(&tcb), Some(&qe), Some(&signing), true).is_err());
+    }
+
+    #[test]
+    fn accept_unevaluated_tcb_is_an_explicit_override() -> Result<(), AttestError> {
+        let config = pcs_only_config(None, None, None, true)?;
+        assert!(!config.tcb_evaluated());
+        assert!(matches!(
+            config.tcb(),
+            Some(TcbCollateralPolicy::AcceptUnevaluated)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn tdx_verifier_requires_a_tcb_policy() -> Result<(), AttestError> {
+        let config = pcs_only_config(None, None, None, false)?;
+        assert!(OfflinePkiQuoteVerifier::for_confidential_cpu(config, CpuFamily::Tdx).is_err());
+        Ok(())
     }
 
     // ---- NVIDIA GPU ----
@@ -2708,9 +3240,6 @@ mod tests {
         tampered.spdm_response_base64 = base64::engine::general_purpose::STANDARD.encode(response);
         assert!(gpu_check(&tampered, &golden_nonce(), &policy).contains("signature"));
 
-        let mut two = hopper.clone();
-        two.device_count = 2;
-        assert!(gpu_check(&two, &golden_nonce(), &policy).contains("device_count"));
         Ok(())
     }
 

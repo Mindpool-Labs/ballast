@@ -3,6 +3,7 @@
 //! Attestation provider traits and bounded-concurrency `/.well-known/attestation` service.
 
 pub mod http;
+pub mod pcs;
 pub mod provider;
 pub mod service;
 pub mod spdm;
@@ -17,13 +18,13 @@ pub use provider::{
     VerifiedTee,
 };
 pub use service::{
-    AttestationConfig, AttestationService, BundleSigner, DEFAULT_MAX_CONCURRENCY,
-    DEFAULT_REQUEST_TIMEOUT,
+    build_kms_bootstrap_bundle, AttestationConfig, AttestationService, BundleSigner,
+    DEFAULT_MAX_CONCURRENCY, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use verify::{
-    check_bundle_freshness, CertRole, CpuFamily, GpuPolicy, OfflinePkiConfig,
-    OfflinePkiQuoteVerifier, PemInputs, RevocationPolicy, SnpPolicy, SnpTcbFloor, TdxPolicy,
-    TeePolicy,
+    check_bundle_freshness, CertRole, CpuFamily, GpuPolicy, IntelCollateral, OfflinePkiConfig,
+    OfflinePkiQuoteVerifier, PcsInputs, PemInputs, RevocationPolicy, SnpPolicy, SnpTcbFloor,
+    TcbCollateralPolicy, TdxPolicy, TeePolicy,
 };
 
 use ballast_core::schema::SchemaError;

@@ -3,14 +3,14 @@
 //! Hardware/software attestation providers and the crate-sealed [`VerifiedTee`] token.
 
 use crate::verify::{
-    derive_gpu_nonce, gpu_bound_report_data, gpu_hardware_tee_label, parse_hardware_tee, CpuFamily,
+    derive_gpu_nonce, gpu_hardware_tee_label, parse_hardware_tee, CpuFamily,
     OfflinePkiQuoteVerifier,
 };
 use crate::AttestError;
 use aws_lc_rs::rand::fill;
 use ballast_core::schema::{
-    parse_json_no_duplicate_keys, GpuAttestRequestV1, GpuAttestationEvidenceV1,
-    GPU_ATTEST_REQ_SCHEMA_VERSION,
+    parse_json_no_duplicate_keys, GpuAttestBatchResponseV1, GpuAttestRequestV1,
+    GpuAttestationEvidenceV1, GPU_ATTEST_REQ_SCHEMA_VERSION,
 };
 use ballast_core::{AssuranceTier, HardwareTeeState};
 use base64::engine::general_purpose::STANDARD;
@@ -21,6 +21,7 @@ use rustix::fs::fstatfs;
 use rustix::fs::open;
 #[cfg(unix)]
 use rustix::fs::{mkdirat, openat, Mode, OFlags};
+use serde::Deserialize;
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
@@ -65,6 +66,7 @@ pub struct VerifiedTee {
     state: HardwareTeeState,
     quote_base64: Option<String>,
     gpu_attestation: Option<GpuAttestationEvidenceV1>,
+    additional_gpu_attestations: Option<Vec<GpuAttestationEvidenceV1>>,
 }
 
 impl VerifiedTee {
@@ -82,13 +84,25 @@ impl VerifiedTee {
             state,
             quote_base64,
             gpu_attestation: None,
+            additional_gpu_attestations: None,
         }
     }
 
-    /// Attaches verified GPU evidence to a `confidential-gpu` token.
+    /// Attaches a verified GPU batch to a `confidential-gpu` token.
+    ///
+    /// The first entry becomes the primary `gpu_attestation`. Any further entries are kept in
+    /// `additional_gpu_attestations`, and only for batches of two or more GPUs.
     #[must_use]
-    pub(crate) fn with_gpu_attestation(mut self, evidence: GpuAttestationEvidenceV1) -> Self {
-        self.gpu_attestation = Some(evidence);
+    pub(crate) fn with_gpu_attestations(
+        mut self,
+        mut evidences: Vec<GpuAttestationEvidenceV1>,
+    ) -> Self {
+        if evidences.is_empty() {
+            return self;
+        }
+        let rest = evidences.split_off(1);
+        self.gpu_attestation = evidences.pop();
+        self.additional_gpu_attestations = if rest.is_empty() { None } else { Some(rest) };
         self
     }
 
@@ -96,6 +110,12 @@ impl VerifiedTee {
     #[must_use]
     pub fn gpu_attestation(&self) -> Option<&GpuAttestationEvidenceV1> {
         self.gpu_attestation.as_ref()
+    }
+
+    /// Returns the GPUs after the primary one in a multi-GPU batch, `None` for a single GPU.
+    #[must_use]
+    pub fn additional_gpu_attestations(&self) -> Option<&[GpuAttestationEvidenceV1]> {
+        self.additional_gpu_attestations.as_deref()
     }
 
     /// Returns the wire `hardware_tee` label (`"none"`, `"sev-snp"`, `"tdx"`, `"gpu-cc"`, etc.).
@@ -602,6 +622,19 @@ pub trait GpuEvidenceCollector: Send + Sync {
     /// # Errors
     /// Returns [`AttestError`] when the collector is busy, times out, or returns malformed data.
     fn collect(&self, gpu_nonce: &[u8; 32]) -> Result<GpuAttestationEvidenceV1, AttestError>;
+
+    /// Collects every GPU of the node, in collector order, each bound to `gpu_nonce`.
+    ///
+    /// The default implementation wraps [`GpuEvidenceCollector::collect`] for one GPU.
+    ///
+    /// # Errors
+    /// Returns [`AttestError`] when the collector is busy, times out, or returns malformed data.
+    fn collect_all(
+        &self,
+        gpu_nonce: &[u8; 32],
+    ) -> Result<Vec<GpuAttestationEvidenceV1>, AttestError> {
+        self.collect(gpu_nonce).map(|evidence| vec![evidence])
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -609,7 +642,8 @@ const GPU_SOCKET_FILE: &str = "gpu-attest.sock";
 #[cfg(target_os = "linux")]
 const GPU_COLLECT_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_GPU_REQUEST_BYTES: usize = 1024;
-const MAX_GPU_RESPONSE_BYTES: usize = 131_072;
+/// Largest accepted collector frame: one `GpuAttestBatchResponseV1` of up to 16 GPUs (1 MiB).
+const MAX_GPU_RESPONSE_BYTES: usize = 1_048_576;
 
 /// GPU evidence collector that talks to a local `0o600` Unix domain socket.
 ///
@@ -661,8 +695,50 @@ impl NvidiaCcSocketCollector {
     }
 }
 
+/// Collector reply: one single-GPU evidence document or one multi-GPU batch.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GpuCollectorReply {
+    Batch(GpuAttestBatchResponseV1),
+    Single(GpuAttestationEvidenceV1),
+}
+
+/// Validates a collector reply and returns its GPUs in collector order.
+fn parse_gpu_reply(bytes: &[u8]) -> Result<Vec<GpuAttestationEvidenceV1>, AttestError> {
+    match parse_json_no_duplicate_keys::<GpuCollectorReply>(bytes)? {
+        GpuCollectorReply::Batch(batch) => {
+            batch.validate()?;
+            Ok(batch.gpus)
+        }
+        GpuCollectorReply::Single(single) => {
+            single.validate()?;
+            if single.device_count != 1 {
+                return Err(AttestError::InvalidQuote(
+                    "a single-GPU reply must declare device_count 1".to_string(),
+                ));
+            }
+            Ok(vec![single])
+        }
+    }
+}
+
 impl GpuEvidenceCollector for NvidiaCcSocketCollector {
     fn collect(&self, gpu_nonce: &[u8; 32]) -> Result<GpuAttestationEvidenceV1, AttestError> {
+        let mut all = self.collect_all(gpu_nonce)?;
+        if all.len() != 1 {
+            return Err(AttestError::InvalidQuote(
+                "the GPU collector returned a multi-GPU batch; use collect_all".to_string(),
+            ));
+        }
+        all.pop().ok_or_else(|| {
+            AttestError::InvalidQuote("the GPU collector returned no evidence".to_string())
+        })
+    }
+
+    fn collect_all(
+        &self,
+        gpu_nonce: &[u8; 32],
+    ) -> Result<Vec<GpuAttestationEvidenceV1>, AttestError> {
         let _in_flight = self.in_flight.try_lock().map_err(|err| match err {
             TryLockError::WouldBlock => AttestError::Busy,
             TryLockError::Poisoned(_) => {
@@ -689,9 +765,7 @@ impl GpuEvidenceCollector for NvidiaCcSocketCollector {
         line.push(b'\n');
         write_before(&mut stream, &line, deadline)?;
         let response = read_frame_before(&mut stream, deadline)?;
-        let evidence: GpuAttestationEvidenceV1 = parse_json_no_duplicate_keys(&response)?;
-        evidence.validate()?;
-        Ok(evidence)
+        parse_gpu_reply(&response)
     }
 }
 
@@ -792,10 +866,15 @@ fn collect_gpu_bound(
 ) -> Result<VerifiedTee, AttestError> {
     let now = unix_now()?;
     let gpu_nonce = derive_gpu_nonce(v2_transcript);
-    let evidence = gpu.collect(&gpu_nonce)?;
-    let verified_gpu =
-        verifier.verify_gpu_evidence(evidence.gpu_architecture, &evidence, &gpu_nonce, now)?;
-    let report_data_v3 = gpu_bound_report_data(v2_transcript, &verified_gpu)?;
+    let evidences = gpu.collect_all(&gpu_nonce)?;
+    let arch = evidences
+        .first()
+        .map(|evidence| evidence.gpu_architecture)
+        .ok_or_else(|| {
+            AttestError::InvalidQuote("the GPU collector returned no evidence".to_string())
+        })?;
+    let batch = verifier.verify_gpu_batch(arch, &evidences, v2_transcript, now)?;
+    let report_data_v3 = batch.report_data_v3;
 
     let cpu_tee = cpu.collect_evidence(&report_data_v3)?;
     if cpu_tee.tier() != AssuranceTier::ConfidentialCpu
@@ -811,7 +890,7 @@ fn collect_gpu_bound(
     let quote = STANDARD
         .decode(quote_b64)
         .map_err(|_| AttestError::InvalidQuote("CPU quote is not base64".to_string()))?;
-    let label = gpu_hardware_tee_label(family, evidence.gpu_architecture);
+    let label = gpu_hardware_tee_label(family, arch);
     verifier.verify_cpu_leg(family, &quote, &report_data_v3, now)?;
 
     Ok(VerifiedTee::new(
@@ -820,7 +899,7 @@ fn collect_gpu_bound(
         HardwareTeeState::CpuAndGpu,
         Some(quote_b64.to_string()),
     )
-    .with_gpu_attestation(evidence))
+    .with_gpu_attestations(evidences))
 }
 
 /// Draws a fresh random 64-byte startup challenge from the aws-lc-rs system RNG.
@@ -1034,7 +1113,7 @@ mod gpu_tests {
         crl_pem, fixture_bytes, golden_policy, golden_snp_report_data, golden_tdx_report_data,
         gpu_chain_pem, gpu_evidence, signing_key, MockSnpCpuProvider, MockTdxCpuProvider, TEST_NOW,
     };
-    use crate::verify::{OfflinePkiConfig, PemInputs};
+    use crate::verify::{OfflinePkiConfig, PcsInputs, PemInputs};
     use aws_lc_rs::signature::{
         EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING,
     };
@@ -1070,7 +1149,7 @@ mod gpu_tests {
         let ark = fixture_bytes("amd-ark-cert.pem");
         let crls: Vec<&str> = ALL_CRLS[..6].to_vec();
         let crl = crl_pem(&crls);
-        let config = OfflinePkiConfig::from_pem(
+        let config = OfflinePkiConfig::from_pem_with_pcs(
             PemInputs {
                 amd_ark_pem: Some(&ark),
                 amd_cpu_chain_pem: Some(&amd_chain),
@@ -1078,6 +1157,10 @@ mod gpu_tests {
                 gpu_root_pem: Some(&gpu_root),
                 crl_pem: Some(&crl),
                 accept_unevaluated_revocation: false,
+            },
+            PcsInputs {
+                accept_unevaluated_tcb: true,
+                ..PcsInputs::default()
             },
             golden_policy(),
         )?;

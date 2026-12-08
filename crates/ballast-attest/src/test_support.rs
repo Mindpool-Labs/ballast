@@ -50,6 +50,10 @@ pub const GOLDEN_MR_TD: [u8; 48] = [0x21; 48];
 pub const GOLDEN_MR_SEAM: [u8; 48] = [0x22; 48];
 /// Golden `TD_QE` `MRSIGNER` (32 bytes) shared with `tee-policy-golden.json`.
 pub const GOLDEN_QE_MRSIGNER: [u8; 32] = [0x33; 32];
+/// Golden `MRSIGNERSEAM` (48 bytes), matching the `TDX_03` module identity in the PCS fixture.
+pub const GOLDEN_MR_SIGNER_SEAM: [u8; 48] = [0x23; 48];
+/// Golden `TEE_TCB_SVN`: module minor 4, module major 3 (selects `TDX_03`), zero elsewhere.
+pub const GOLDEN_TEE_TCB_SVN: [u8; 16] = [4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 fn pattern_byte(index: usize, multiplier: usize, offset: usize) -> u8 {
     let value = index
@@ -229,6 +233,12 @@ pub struct TdxSpec {
     pub mr_seam: [u8; 48],
     /// TD attributes (first byte carries `DEBUG`).
     pub td_attributes: [u8; 8],
+    /// `TEE_TCB_SVN` (`quote[48..64]`).
+    pub tee_tcb_svn: [u8; 16],
+    /// `MRSIGNERSEAM` (`quote[112..160]`).
+    pub mr_signer_seam: [u8; 48],
+    /// `SEAMATTRIBUTES` (`quote[160..168]`).
+    pub seam_attributes: [u8; 8],
     /// `TD_QE` `ISVPRODID`.
     pub qe_prod_id: u16,
     /// `TD_QE` `MRSIGNER`.
@@ -247,6 +257,9 @@ impl TdxSpec {
             mr_td: GOLDEN_MR_TD,
             mr_seam: GOLDEN_MR_SEAM,
             td_attributes: [0; 8],
+            tee_tcb_svn: GOLDEN_TEE_TCB_SVN,
+            mr_signer_seam: GOLDEN_MR_SIGNER_SEAM,
+            seam_attributes: [0; 8],
             qe_prod_id: 2,
             qe_mrsigner: GOLDEN_QE_MRSIGNER,
             qe_svn: 3,
@@ -275,7 +288,10 @@ pub fn tdx_quote(spec: &TdxSpec, pck: &EcdsaKeyPair, pck_chain_pem: &[u8]) -> Ve
             0x06, 0x07,
         ],
     );
+    put(&mut head, 48, &spec.tee_tcb_svn);
     put(&mut head, 64, &spec.mr_seam);
+    put(&mut head, 112, &spec.mr_signer_seam);
+    put(&mut head, 160, &spec.seam_attributes);
     put(&mut head, 168, &spec.td_attributes);
     put(&mut head, 184, &spec.mr_td);
     put(&mut head, 568, &spec.report_data);
@@ -496,6 +512,90 @@ impl AttestationProvider for MockTdxCpuProvider {
         ]
         .concat();
         let quote = tdx_quote(&TdxSpec::golden(bound), &self.pck, &chain);
+        Ok(VerifiedTee::new(
+            AssuranceTier::ConfidentialCpu,
+            "tdx",
+            HardwareTeeState::CpuOnly,
+            Some(STANDARD.encode(quote)),
+        ))
+    }
+}
+
+/// Loads the `PCS` trust domain PCK leaf key (PKCS#8 DER) for TDX quotes.
+pub fn pcs_pck_key() -> Option<EcdsaKeyPair> {
+    signing_key("intel-pcs-pck-key.der", &ECDSA_P256_SHA256_FIXED_SIGNING)
+}
+
+/// Returns the `PCS` trust domain PCK chain, leaf first, ending at the `PCS` root.
+pub fn pcs_chain_pem() -> Vec<u8> {
+    [
+        fixture_bytes("intel-pcs-pck-cert.pem"),
+        fixture_bytes("intel-pcs-platform-cert.pem"),
+        fixture_bytes("intel-pcs-root-cert.pem"),
+    ]
+    .concat()
+}
+
+/// Returns the empty CRLs that cover the `PCS` chain issuers (root and platform).
+pub fn pcs_crl_pem() -> Vec<u8> {
+    crl_pem(&["intel-pcs-root.crl.pem", "intel-pcs-platform.crl.pem"])
+}
+
+/// Loads the Intel TCB Signing test key (PKCS#8 DER) that signs the collateral fixtures.
+pub fn tcb_signing_key() -> Option<EcdsaKeyPair> {
+    signing_key(
+        "intel-tcb-signing-key.der",
+        &ECDSA_P256_SHA256_FIXED_SIGNING,
+    )
+}
+
+/// Parses a golden collateral fixture and returns its signed member value.
+pub fn golden_collateral_body(fixture: &str, member: &str) -> serde_json::Value {
+    serde_json::from_slice::<serde_json::Value>(&fixture_bytes(fixture))
+        .ok()
+        .and_then(|doc| doc.get(member).cloned())
+        .unwrap_or_default()
+}
+
+/// Signs `body` with the TCB Signing key and wraps it as `{"member": body, "signature": hex}`.
+pub fn signed_collateral(member: &str, body: &serde_json::Value) -> Vec<u8> {
+    let Some(key) = tcb_signing_key() else {
+        return Vec::new();
+    };
+    let body_bytes = serde_json::to_vec(body).unwrap_or_default();
+    let signature = hex::encode(sign_fixed(&key, &body_bytes));
+    let mut out = format!("{{\"{member}\":").into_bytes();
+    out.extend_from_slice(&body_bytes);
+    out.extend_from_slice(format!(",\"signature\":\"{signature}\"}}").as_bytes());
+    out
+}
+
+/// Mock `confidential-cpu` TDX provider whose PCK chain is the `PCS` trust domain.
+pub struct MockPcsTdxCpuProvider {
+    /// `PCS` PCK leaf key that signs the QE report.
+    pub pck: EcdsaKeyPair,
+    /// Optional fixed report data used instead of the requested data.
+    pub override_report_data: Option<[u8; 64]>,
+    /// Quote `TEE_TCB_SVN` override; the golden value is used when `None`.
+    pub tee_tcb_svn: Option<[u8; 16]>,
+}
+
+impl AttestationProvider for MockPcsTdxCpuProvider {
+    fn tier(&self) -> AssuranceTier {
+        AssuranceTier::ConfidentialCpu
+    }
+
+    fn hardware_tee_label(&self) -> &'static str {
+        "tdx"
+    }
+
+    fn collect_evidence(&self, report_data: &[u8; 64]) -> Result<VerifiedTee, AttestError> {
+        let bound = self.override_report_data.unwrap_or(*report_data);
+        let mut spec = TdxSpec::golden(bound);
+        if let Some(svn) = self.tee_tcb_svn {
+            spec.tee_tcb_svn = svn;
+        }
+        let quote = tdx_quote(&spec, &self.pck, &pcs_chain_pem());
         Ok(VerifiedTee::new(
             AssuranceTier::ConfidentialCpu,
             "tdx",
