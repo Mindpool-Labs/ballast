@@ -462,7 +462,7 @@ data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}
         let (result, out, sanitizer) = chat(&[b"data: [DONE]\n\ndata: {\"id\":\"late\"}\n\n"]);
         assert_eq!(result, Ok(()));
         assert!(sanitizer.is_done());
-        assert!(out.is_empty());
+        assert_eq!(out, b"");
     }
 
     #[test]
@@ -528,7 +528,7 @@ data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}
     fn comments_and_keepalives_are_dropped() {
         let (result, out, _) = chat(&[b": keep-alive\n\n"]);
         assert_eq!(result, Ok(()));
-        assert!(out.is_empty());
+        assert_eq!(out, b"");
     }
 
     #[test]

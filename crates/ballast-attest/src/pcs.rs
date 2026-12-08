@@ -536,7 +536,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
     } else {
         month.checked_add(9)?
     };
-    let doy = mp
+    let day_of_year = mp
         .checked_mul(153)?
         .checked_add(2)?
         .div_euclid(5)
@@ -545,7 +545,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
         .checked_mul(365)?
         .checked_add(yoe.div_euclid(4))?
         .checked_sub(yoe.div_euclid(100))?
-        .checked_add(doy)?;
+        .checked_add(day_of_year)?;
     era.checked_mul(146_097)?
         .checked_add(doe)?
         .checked_sub(719_468)

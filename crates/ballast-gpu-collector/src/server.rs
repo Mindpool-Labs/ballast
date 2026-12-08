@@ -695,7 +695,7 @@ mod tests {
         .await?;
         let mut frame = request_line(1);
         frame.extend_from_slice(b"extra");
-        assert!(exchange(&running.socket, &frame).await?.is_empty());
+        assert_eq!(exchange(&running.socket, &frame).await?, b"");
         running.stop().await?;
         Ok(())
     }
@@ -715,7 +715,7 @@ mod tests {
         stream.shutdown().await?;
         let mut out = Vec::new();
         timeout(IO_TIMEOUT, stream.read_to_end(&mut out)).await??;
-        assert!(out.is_empty());
+        assert_eq!(out, b"");
         running.stop().await?;
         Ok(())
     }
@@ -731,7 +731,7 @@ mod tests {
         )
         .await?;
         let frame = vec![b'a'; MAX_GPU_REQUEST_BYTES];
-        assert!(exchange(&running.socket, &frame).await?.is_empty());
+        assert_eq!(exchange(&running.socket, &frame).await?, b"");
         running.stop().await?;
         Ok(())
     }
@@ -750,9 +750,7 @@ mod tests {
             "{{\"schema_version\":\"wrong\",\"gpu_nonce_hex\":\"{}\"}}\n",
             hex::encode([2u8; 32])
         );
-        assert!(exchange(&running.socket, frame.as_bytes())
-            .await?
-            .is_empty());
+        assert_eq!(exchange(&running.socket, frame.as_bytes()).await?, b"");
         running.stop().await?;
         Ok(())
     }
@@ -771,7 +769,7 @@ mod tests {
         let mut stream = UnixStream::connect(&running.socket).await?;
         let mut out = Vec::new();
         timeout(IO_TIMEOUT, stream.read_to_end(&mut out)).await??;
-        assert!(out.is_empty());
+        assert_eq!(out, b"");
         assert!(started.elapsed() < Duration::from_secs(5));
         running.stop().await?;
         Ok(())
@@ -803,9 +801,7 @@ mod tests {
         let sock_dir = private_dir(&base, "sock")?;
         let transport = fixture(Err(CollectorError::HelperTimeout), 0);
         let running = start(&sock_dir, transport, COLLECT_CONNECTION_DEADLINE).await?;
-        assert!(exchange(&running.socket, &request_line(6))
-            .await?
-            .is_empty());
+        assert_eq!(exchange(&running.socket, &request_line(6)).await?, b"");
         running.stop().await?;
         Ok(())
     }
@@ -881,7 +877,7 @@ mod tests {
 
         // The client gets no response and the connection closes at its deadline.
         let first = exchange(&running.socket, &request_line(1)).await?;
-        assert!(first.is_empty());
+        assert_eq!(first, b"");
         // The helper ignores SIGTERM and has a grace period before SIGKILL, so it still runs.
         let leader = *logged_pids(&pids)?.first().ok_or("no helper started")?;
         assert!(

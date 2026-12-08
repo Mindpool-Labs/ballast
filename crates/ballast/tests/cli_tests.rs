@@ -2245,7 +2245,7 @@ async fn cli_request_and_chat_e2e_hpke_single_shot_stream_and_fail_closed(
     )
     .await?;
     assert!(!emb_stream_fail.status.success());
-    assert!(emb_stream_fail.stdout.is_empty());
+    assert_eq!(emb_stream_fail.stdout, b"");
 
     server_handle.abort();
     Ok(())
