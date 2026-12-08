@@ -239,6 +239,7 @@ impl AttestationService {
             fips_tls_active: config.fips_mode,
             kv_offload: KvOffloadMode::Disabled,
             hardware_tee: startup_tee.state(),
+            weight_verification: config.weight_verification,
             verified_weight_sha256: Some(config.model_manifest_sha256.clone()),
         };
         validate_startup(&guardrail).map_err(|err| AttestError::InvalidConfig(err.to_string()))?;

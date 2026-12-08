@@ -173,6 +173,7 @@ impl ProxyState {
             prompt_tokens: usage.map(|u| u.prompt_tokens),
             completion_tokens: usage.map(|u| u.completion_tokens),
             outcome,
+            response_envelope_sha256: None,
             issued_at_unix,
         };
         let signature = sign_receipt(&self.instance_key, &payload)?;

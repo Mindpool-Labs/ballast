@@ -515,6 +515,7 @@ mod tests {
             prompt_tokens: Some(128),
             completion_tokens: Some(64),
             outcome: ReceiptOutcome::Succeeded,
+            response_envelope_sha256: None,
             issued_at_unix: 1_765_200_000,
         };
         let sig = sign_receipt(&kp, &payload)?;

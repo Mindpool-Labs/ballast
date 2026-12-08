@@ -153,6 +153,7 @@ fn cli_verify_receipt_valid_tampered_and_wrong_pubkey() -> Result<(), Box<dyn Er
         prompt_tokens: Some(100),
         completion_tokens: Some(50),
         outcome: ReceiptOutcome::Succeeded,
+        response_envelope_sha256: None,
         issued_at_unix: 1_765_200_000,
     };
     let sig = sign_receipt(&kp, &payload)?;

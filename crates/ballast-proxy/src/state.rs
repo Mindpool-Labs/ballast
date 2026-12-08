@@ -101,6 +101,7 @@ impl ProxyState {
             fips_tls_active: tls.fips_active(),
             kv_offload: KvOffloadMode::Disabled,
             hardware_tee: HardwareTeeState::None,
+            weight_verification: weights.verification_mode(),
             verified_weight_sha256: Some(weights.manifest_sha256().to_string()),
         })?;
         if config.assurance_tier != AssuranceTier::SovereignLocal {

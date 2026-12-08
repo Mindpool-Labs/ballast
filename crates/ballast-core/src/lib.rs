@@ -7,6 +7,7 @@ pub mod endpoint;
 pub mod schema;
 pub mod secrets;
 
+use crate::schema::WeightVerificationMode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -85,6 +86,7 @@ pub struct GuardrailConfig {
     pub fips_tls_active: bool,
     pub kv_offload: KvOffloadMode,
     pub hardware_tee: HardwareTeeState,
+    pub weight_verification: WeightVerificationMode,
     pub verified_weight_sha256: Option<String>,
 }
 
@@ -101,6 +103,8 @@ pub enum GuardrailError {
     GpuTeeRequired,
     #[error("verified streaming SHA-256 weight manifest digest (64 lowercase hex) is required")]
     InvalidWeightDigest,
+    #[error("confidential tiers require pinned or RAM-only unsealed weights")]
+    PinnedWeightsRequired,
 }
 
 /// Validates a 64-character lowercase hex SHA-256 digest.
@@ -154,6 +158,9 @@ pub fn validate_startup(cfg: &GuardrailConfig) -> Result<(), GuardrailError> {
             if cfg.kv_offload != KvOffloadMode::Disabled {
                 return Err(GuardrailError::DiskKvOffloadForbidden);
             }
+            if cfg.weight_verification == WeightVerificationMode::MeasuredLocalDir {
+                return Err(GuardrailError::PinnedWeightsRequired);
+            }
             if matches!(cfg.hardware_tee, HardwareTeeState::None) {
                 return Err(GuardrailError::CpuTeeRequired);
             }
@@ -166,12 +173,48 @@ pub fn validate_startup(cfg: &GuardrailConfig) -> Result<(), GuardrailError> {
             if cfg.kv_offload != KvOffloadMode::Disabled {
                 return Err(GuardrailError::DiskKvOffloadForbidden);
             }
+            if cfg.weight_verification == WeightVerificationMode::MeasuredLocalDir {
+                return Err(GuardrailError::PinnedWeightsRequired);
+            }
             if cfg.hardware_tee != HardwareTeeState::CpuAndGpu {
                 return Err(GuardrailError::GpuTeeRequired);
             }
             Ok(())
         }
     }
+}
+
+/// Disables OS core dumps for the current process so sensitive key/prompt memory is never written
+/// to disk on crash.
+///
+/// # Errors
+/// Returns an `std::io::Error` if the OS refuses to set `RLIMIT_CORE` to zero.
+#[cfg(unix)]
+pub fn disable_core_dumps() -> std::io::Result<()> {
+    use rustix::process::{setrlimit, Resource, Rlimit};
+    setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )
+    .map_err(std::io::Error::from)?;
+    #[cfg(target_os = "linux")]
+    {
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+            .map_err(std::io::Error::from)?;
+    }
+    Ok(())
+}
+
+/// Non-Unix no-op stub for core dump disabling.
+///
+/// # Errors
+/// Never returns an error on non-Unix platforms.
+#[cfg(not(unix))]
+pub fn disable_core_dumps() -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -212,19 +255,21 @@ mod tests {
             fips_tls_active: false,
             kv_offload: KvOffloadMode::Disabled,
             hardware_tee: HardwareTeeState::None,
+            weight_verification: WeightVerificationMode::MeasuredLocalDir,
             verified_weight_sha256: Some(valid_digest()),
         };
         assert_eq!(validate_startup(&cfg), Ok(()));
     }
 
     #[test]
-    fn confidential_cpu_rejects_missing_fips_or_disk_kv_offload() {
+    fn confidential_cpu_rejects_missing_fips_disk_kv_or_unpinned_weights() {
         let mut cfg = GuardrailConfig {
             assurance_tier: AssuranceTier::ConfidentialCpu,
             backend: BackendKind::LlamaCpp,
             fips_tls_active: false,
             kv_offload: KvOffloadMode::Disabled,
             hardware_tee: HardwareTeeState::CpuOnly,
+            weight_verification: WeightVerificationMode::RamOnlyUnsealed,
             verified_weight_sha256: Some(valid_digest()),
         };
         assert_eq!(validate_startup(&cfg), Err(GuardrailError::FipsTlsRequired));
@@ -237,6 +282,13 @@ mod tests {
         );
 
         cfg.kv_offload = KvOffloadMode::Disabled;
+        cfg.weight_verification = WeightVerificationMode::MeasuredLocalDir;
+        assert_eq!(
+            validate_startup(&cfg),
+            Err(GuardrailError::PinnedWeightsRequired)
+        );
+
+        cfg.weight_verification = WeightVerificationMode::PinnedLocalDir;
         assert_eq!(validate_startup(&cfg), Ok(()));
     }
 
@@ -248,6 +300,7 @@ mod tests {
             fips_tls_active: true,
             kv_offload: KvOffloadMode::Disabled,
             hardware_tee: HardwareTeeState::CpuOnly,
+            weight_verification: WeightVerificationMode::RamOnlyUnsealed,
             verified_weight_sha256: Some(valid_digest()),
         };
         assert_eq!(validate_startup(&cfg), Err(GuardrailError::GpuTeeRequired));
@@ -264,6 +317,7 @@ mod tests {
             fips_tls_active: true,
             kv_offload: KvOffloadMode::Disabled,
             hardware_tee: HardwareTeeState::None,
+            weight_verification: WeightVerificationMode::MeasuredLocalDir,
             verified_weight_sha256: Some("not-a-sha256".to_string()),
         };
         assert_eq!(

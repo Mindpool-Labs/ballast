@@ -22,6 +22,10 @@ pub const GRANT_SCHEMA_VERSION: &str = "oags.inference-grant.v1";
 pub const RECEIPT_SCHEMA_VERSION: &str = "oags.inference-receipt.v1";
 /// Schema version constant for [`OipsLocalitySignalV1`].
 pub const OIPS_SCHEMA_VERSION: &str = "oips.locality-signal.v1";
+/// Schema version constant for [`HpkeRequestEnvelopeV1`] and [`HpkeResponseEnvelopeV1`].
+pub const HPKE_SCHEMA_VERSION: &str = "ballast.hpke.v1";
+/// HTTP media type for HPKE-encrypted inference requests and responses.
+pub const HPKE_MEDIA_TYPE: &str = "application/vnd.ballast.hpke+json";
 
 /// Domain separator prefix for Ed25519 signing of [`AttestationBundleV1`].
 pub const ATTESTATION_DOMAIN: &[u8] = b"ballast:attestation:v1\0";
@@ -29,6 +33,12 @@ pub const ATTESTATION_DOMAIN: &[u8] = b"ballast:attestation:v1\0";
 pub const GRANT_DOMAIN: &[u8] = b"ballast:oags:inference-grant:v1\0";
 /// Domain separator prefix for Ed25519 signing of [`InferenceReceiptV1`].
 pub const RECEIPT_DOMAIN: &[u8] = b"ballast:oags:inference-receipt:v1\0";
+/// Domain separator prefix for HPKE request AAD.
+pub const HPKE_REQUEST_AAD_DOMAIN: &[u8] = b"ballast:hpke:req:v1\0";
+/// Domain separator prefix for HPKE response AAD.
+pub const HPKE_RESPONSE_AAD_DOMAIN: &[u8] = b"ballast:hpke:resp:v1\0";
+/// Domain separator prefix for v2 hardware quote `report_data` transcript hashing.
+pub const REPORT_DATA_V2_DOMAIN: &[u8] = b"ballast:report-data:v2\0";
 
 /// Honest description of how local weights were verified at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +48,8 @@ pub enum WeightVerificationMode {
     MeasuredLocalDir,
     /// Streaming SHA-256 computed over local directory and matched against an expected pin.
     PinnedLocalDir,
+    /// Sealed archive decrypted directly into swap-free `ramfs` and matched against an expected pin.
+    RamOnlyUnsealed,
 }
 
 /// Wire schema validation and parsing errors.
@@ -411,6 +423,8 @@ pub struct InferenceReceiptPayloadV1 {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub outcome: ReceiptOutcome,
+    #[serde(default)]
+    pub response_envelope_sha256: Option<String>,
     pub issued_at_unix: u64,
 }
 
@@ -483,6 +497,14 @@ impl InferenceReceiptPayloadV1 {
         if let Some(c) = self.completion_tokens {
             check_safe_int("completion_tokens", c)?;
         }
+        if let Some(ref digest) = self.response_envelope_sha256 {
+            if !is_valid_sha256_hex(digest) {
+                return Err(SchemaError::InvalidField {
+                    field: "response_envelope_sha256",
+                    reason: "must be 64 lowercase hex characters when present",
+                });
+            }
+        }
         check_safe_int("issued_at_unix", self.issued_at_unix)?;
         Ok(())
     }
@@ -507,6 +529,7 @@ impl InferenceReceiptPayloadV1 {
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
             outcome: self.outcome,
+            response_envelope_sha256: self.response_envelope_sha256,
             issued_at_unix: self.issued_at_unix,
             signature_base64,
         }
@@ -533,6 +556,8 @@ pub struct InferenceReceiptV1 {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub outcome: ReceiptOutcome,
+    #[serde(default)]
+    pub response_envelope_sha256: Option<String>,
     pub issued_at_unix: u64,
     pub signature_base64: String,
 }
@@ -558,6 +583,7 @@ impl InferenceReceiptV1 {
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
             outcome: self.outcome,
+            response_envelope_sha256: self.response_envelope_sha256.clone(),
             issued_at_unix: self.issued_at_unix,
         }
     }
@@ -575,6 +601,175 @@ pub struct OipsLocalitySignalV1 {
     pub max_concurrency: u64,
     pub prefix_block_digests: Vec<String>,
     pub observed_at_unix: u64,
+}
+
+/// End-to-end HPKE-encrypted inference request envelope (`application/vnd.ballast.hpke+json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HpkeRequestEnvelopeV1 {
+    pub schema_version: String,
+    pub request_id: String,
+    pub expires_at_unix: u64,
+    pub enc_base64: String,
+    pub ciphertext_base64: String,
+    pub response_enc_pubkey_base64: String,
+}
+
+impl HpkeRequestEnvelopeV1 {
+    /// Validates structural bounds of the HPKE request envelope.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if `schema_version`, `request_id`, or `expires_at_unix` is invalid.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != HPKE_SCHEMA_VERSION {
+            return Err(SchemaError::InvalidSchemaVersion {
+                expected: HPKE_SCHEMA_VERSION,
+                actual: self.schema_version.clone(),
+            });
+        }
+        if !is_valid_tenant_id(&self.request_id) {
+            return Err(SchemaError::InvalidField {
+                field: "request_id",
+                reason: "must be 1-128 ASCII [a-zA-Z0-9._-] characters",
+            });
+        }
+        check_safe_int("expires_at_unix", self.expires_at_unix)?;
+        if self.enc_base64.is_empty()
+            || self.ciphertext_base64.is_empty()
+            || self.response_enc_pubkey_base64.is_empty()
+        {
+            return Err(SchemaError::InvalidField {
+                field: "enc_base64",
+                reason: "HPKE fields must not be empty",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// End-to-end HPKE-encrypted inference response envelope (`application/vnd.ballast.hpke+json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HpkeResponseEnvelopeV1 {
+    pub schema_version: String,
+    pub request_id: String,
+    pub enc_base64: String,
+    pub ciphertext_base64: String,
+}
+
+impl HpkeResponseEnvelopeV1 {
+    /// Validates structural bounds of the HPKE response envelope.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if `schema_version`, `request_id`, or payload fields are invalid.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != HPKE_SCHEMA_VERSION {
+            return Err(SchemaError::InvalidSchemaVersion {
+                expected: HPKE_SCHEMA_VERSION,
+                actual: self.schema_version.clone(),
+            });
+        }
+        if !is_valid_tenant_id(&self.request_id) {
+            return Err(SchemaError::InvalidField {
+                field: "request_id",
+                reason: "must be 1-128 ASCII [a-zA-Z0-9._-] characters",
+            });
+        }
+        if self.enc_base64.is_empty() || self.ciphertext_base64.is_empty() {
+            return Err(SchemaError::InvalidField {
+                field: "enc_base64",
+                reason: "HPKE fields must not be empty",
+            });
+        }
+        Ok(())
+    }
+}
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), SchemaError> {
+    let len = u32::try_from(bytes.len()).map_err(|_| SchemaError::InvalidField {
+        field: "aad_component",
+        reason: "exceeds u32 length bound",
+    })?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Returns the canonical wire label for an [`AssuranceTier`].
+#[must_use]
+pub const fn assurance_tier_str(tier: AssuranceTier) -> &'static str {
+    match tier {
+        AssuranceTier::SovereignLocal => "sovereign-local",
+        AssuranceTier::ConfidentialCpu => "confidential-cpu",
+        AssuranceTier::ConfidentialGpu => "confidential-gpu",
+    }
+}
+
+/// Builds length-prefixed Request AAD binding `(request_id, grant_id, tier, expires_at_unix, response_enc_pubkey)`.
+///
+/// # Errors
+/// Returns [`SchemaError`] if any field exceeds `u32` byte length.
+pub fn build_hpke_request_aad(
+    request_id: &str,
+    grant_id: &str,
+    tier: AssuranceTier,
+    expires_at_unix: u64,
+    response_enc_pubkey: &[u8; 32],
+) -> Result<Vec<u8>, SchemaError> {
+    let mut out = Vec::new();
+    out.extend_from_slice(HPKE_REQUEST_AAD_DOMAIN);
+    push_len_prefixed(&mut out, request_id.as_bytes())?;
+    push_len_prefixed(&mut out, grant_id.as_bytes())?;
+    push_len_prefixed(&mut out, assurance_tier_str(tier).as_bytes())?;
+    out.extend_from_slice(&expires_at_unix.to_be_bytes());
+    push_len_prefixed(&mut out, response_enc_pubkey)?;
+    Ok(out)
+}
+
+/// Builds length-prefixed Response AAD binding `(request_id, grant_id, tier, request_enc)`.
+///
+/// # Errors
+/// Returns [`SchemaError`] if any field exceeds `u32` byte length.
+pub fn build_hpke_response_aad(
+    request_id: &str,
+    grant_id: &str,
+    tier: AssuranceTier,
+    request_enc: &[u8; 32],
+) -> Result<Vec<u8>, SchemaError> {
+    let mut out = Vec::new();
+    out.extend_from_slice(HPKE_RESPONSE_AAD_DOMAIN);
+    push_len_prefixed(&mut out, request_id.as_bytes())?;
+    push_len_prefixed(&mut out, grant_id.as_bytes())?;
+    push_len_prefixed(&mut out, assurance_tier_str(tier).as_bytes())?;
+    push_len_prefixed(&mut out, request_enc)?;
+    Ok(out)
+}
+
+/// Builds the canonical length-prefixed v2 transcript hashed with SHA-512 to form 64-byte hardware
+/// quote `report_data`.
+///
+/// # Errors
+/// Returns [`SchemaError`] if any component exceeds `u32` byte length.
+pub fn build_report_data_v2_transcript(
+    decoded_nonce: &[u8],
+    tls_spki_sha256: &str,
+    model_manifest_sha256: &str,
+    receipt_verifying_key: &[u8; 32],
+    hpke_public_key: Option<&[u8; 32]>,
+) -> Result<Vec<u8>, SchemaError> {
+    let mut out = Vec::new();
+    out.extend_from_slice(REPORT_DATA_V2_DOMAIN);
+    push_len_prefixed(&mut out, decoded_nonce)?;
+    push_len_prefixed(&mut out, tls_spki_sha256.as_bytes())?;
+    push_len_prefixed(&mut out, model_manifest_sha256.as_bytes())?;
+    push_len_prefixed(&mut out, receipt_verifying_key)?;
+    if let Some(hpke_pub) = hpke_public_key {
+        out.push(1);
+        push_len_prefixed(&mut out, hpke_pub)?;
+    } else {
+        out.push(0);
+    }
+    Ok(out)
 }
 
 /// Allowlisted `OpenAI` chat message roles in Phase 1.
@@ -726,6 +921,7 @@ mod tests {
             prompt_tokens: Some(128),
             completion_tokens: Some(64),
             outcome: ReceiptOutcome::Succeeded,
+            response_envelope_sha256: None,
             issued_at_unix: 1_765_200_000,
         };
 
@@ -733,6 +929,63 @@ mod tests {
         let b2 = payload.signing_bytes()?;
         assert_eq!(b1, b2);
         assert!(b1.starts_with(RECEIPT_DOMAIN));
+        Ok(())
+    }
+
+    #[test]
+    fn hpke_envelopes_and_v2_transcript_are_deterministic_and_strict(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let req = HpkeRequestEnvelopeV1 {
+            schema_version: HPKE_SCHEMA_VERSION.to_string(),
+            request_id: "req_01".to_string(),
+            expires_at_unix: 1_765_200_300,
+            enc_base64: "AAAA".to_string(),
+            ciphertext_base64: "BBBB".to_string(),
+            response_enc_pubkey_base64: "CCCC".to_string(),
+        };
+        assert_eq!(req.validate(), Ok(()));
+
+        let resp = HpkeResponseEnvelopeV1 {
+            schema_version: HPKE_SCHEMA_VERSION.to_string(),
+            request_id: "req_01".to_string(),
+            enc_base64: "DDDD".to_string(),
+            ciphertext_base64: "EEEE".to_string(),
+        };
+        assert_eq!(resp.validate(), Ok(()));
+
+        let aad1 = build_hpke_request_aad(
+            "req_01",
+            "grt_1",
+            AssuranceTier::ConfidentialCpu,
+            1_765_200_300,
+            &[0x11u8; 32],
+        )?;
+        let aad2 = build_hpke_request_aad(
+            "req_01",
+            "grt_1",
+            AssuranceTier::ConfidentialCpu,
+            1_765_200_300,
+            &[0x22u8; 32],
+        )?;
+        assert_ne!(aad1, aad2);
+        assert!(aad1.starts_with(HPKE_REQUEST_AAD_DOMAIN));
+
+        let t_without = build_report_data_v2_transcript(
+            &[0xaa; 16],
+            &hex64('a'),
+            &hex64('b'),
+            &[0x33; 32],
+            None,
+        )?;
+        let t_with = build_report_data_v2_transcript(
+            &[0xaa; 16],
+            &hex64('a'),
+            &hex64('b'),
+            &[0x33; 32],
+            Some(&[0x44; 32]),
+        )?;
+        assert_ne!(t_without, t_with);
+        assert!(t_with.starts_with(REPORT_DATA_V2_DOMAIN));
         Ok(())
     }
 }
