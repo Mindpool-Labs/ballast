@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Core types, 3-tier honest assurance profiles, and fail-closed startup guardrails for Ballast.
+//! Core types, 3-tier honest assurance profiles, fail-closed startup guardrails,
+//! zeroized secret wrappers, endpoint validation, and versioned wire schemas for Ballast.
+
+pub mod endpoint;
+pub mod schema;
+pub mod secrets;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Honest assurance tier declared in `GET /.well-known/attestation` and enforced by policy.
+///
+/// Variant declaration order is load-bearing (`SovereignLocal < ConfidentialCpu < ConfidentialGpu`)
+/// and pinned by unit tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AssuranceTier {
@@ -26,6 +34,28 @@ pub enum BackendKind {
     Sglang,
     Mlx,
     LlamaCpp,
+}
+
+/// Multi-tenant prompt/KV cache isolation strategy enforced per backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackendIsolationMode {
+    /// Strips client `cache_salt` and injects server-derived HMAC `cache_salt`.
+    HmacCacheSalt,
+    /// Injects `cache_prompt: false` to disable cross-tenant slot caching.
+    DisablePromptCache,
+    /// Locks proxy process to the first authenticated `tenant_id` (rejects 2nd tenant with `403`).
+    SingleTenantProcessLock,
+}
+
+/// Returns the fail-closed cache isolation strategy for a given [`BackendKind`].
+#[must_use]
+pub const fn backend_isolation_mode(backend: BackendKind) -> BackendIsolationMode {
+    match backend {
+        BackendKind::Vllm => BackendIsolationMode::HmacCacheSalt,
+        BackendKind::LlamaCpp => BackendIsolationMode::DisablePromptCache,
+        BackendKind::Sglang | BackendKind::Mlx => BackendIsolationMode::SingleTenantProcessLock,
+    }
 }
 
 /// KV-cache offload posture enforced at startup.
@@ -82,6 +112,25 @@ pub fn is_valid_sha256_hex(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Validates a lowercase hex nonce of 32–128 characters (16–64 decoded bytes, even length).
+#[must_use]
+pub fn is_valid_nonce_hex(value: &str) -> bool {
+    (32..=128).contains(&value.len())
+        && (value.len() & 1) == 0
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validates a tenant identifier: 1–128 ASCII characters in `[a-zA-Z0-9._-]`.
+#[must_use]
+pub fn is_valid_tenant_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Enforces Ballast's fail-closed startup invariants across all three assurance tiers.
 ///
 /// # Errors
@@ -131,6 +180,28 @@ mod tests {
 
     fn valid_digest() -> String {
         "a".repeat(64)
+    }
+
+    #[test]
+    fn assurance_tier_ordering_is_pinned() {
+        assert!(AssuranceTier::SovereignLocal < AssuranceTier::ConfidentialCpu);
+        assert!(AssuranceTier::ConfidentialCpu < AssuranceTier::ConfidentialGpu);
+        assert!(AssuranceTier::SovereignLocal < AssuranceTier::ConfidentialGpu);
+    }
+
+    #[test]
+    fn nonce_and_tenant_id_validators_enforce_strict_bounds() {
+        assert!(is_valid_nonce_hex(&"0a".repeat(16)));
+        assert!(is_valid_nonce_hex(&"ff".repeat(64)));
+        assert!(!is_valid_nonce_hex(&"0a".repeat(15)));
+        assert!(!is_valid_nonce_hex(&"0A".repeat(16)));
+        assert!(!is_valid_nonce_hex("a".repeat(33).as_str()));
+
+        assert!(is_valid_tenant_id("tenant-alpha_01.prod"));
+        assert!(!is_valid_tenant_id(""));
+        assert!(!is_valid_tenant_id("bad tenant"));
+        assert!(!is_valid_tenant_id("bad/tenant"));
+        assert!(!is_valid_tenant_id(&"a".repeat(129)));
     }
 
     #[test]

@@ -1,0 +1,25 @@
+[package]
+name = "ballast-attest"
+description = "Attestation provider traits and bounded-concurrency /.well-known/attestation endpoint for Ballast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+ballast-core.workspace = true
+ballast-crypto.workspace = true
+base64.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+http-body-util.workspace = true
+
+[lints]
+workspace = true
