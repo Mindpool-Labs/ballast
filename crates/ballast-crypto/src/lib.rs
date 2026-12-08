@@ -41,3 +41,9 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
 pub fn fill_random(dest: &mut [u8]) -> Result<()> {
     aws_lc_rs::rand::fill(dest).map_err(|_| CryptoError::Random)
 }
+
+/// Compares two byte slices in constant time via `aws-lc-rs`.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
