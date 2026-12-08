@@ -1,0 +1,37 @@
+[Unit]
+Description=Ballast Confidential GPU SPDM Attestation Collector
+Before=ballast.service
+
+[Service]
+Type=simple
+# MUST run under the exact same UID as ballast.service (enforced via Linux SO_PEERCRED).
+User=ballast
+Group=ballast
+# Grant access to NVIDIA Confidential Computing device nodes (/dev/nvidia*).
+SupplementaryGroups=video render
+EnvironmentFile=/etc/ballast/gpu-collector.env
+
+# Creates /run/ballast-gpu owned by ballast:ballast with strict 0o700 permissions.
+RuntimeDirectory=ballast-gpu
+RuntimeDirectoryMode=0700
+
+KillMode=control-group
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/ballast-gpu
+LimitCORE=0
+
+ExecStart=/usr/local/bin/ballast-gpu-collector \
+  --socket-dir /run/ballast-gpu \
+  --helper-bin /usr/local/libexec/ballast/nvidia-cc-attest \
+  --helper-sha256 ${GPU_HELPER_SHA256} \
+  --helper-timeout-ms 3500
+
+[Install]
+WantedBy=multi-user.target

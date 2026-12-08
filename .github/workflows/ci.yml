@@ -19,7 +19,7 @@ env:
 
 jobs:
   rust-check:
-    name: Rust Check (${{ matrix.os }})
+    name: Rust Check (${{ matrix.os }}, stable)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -29,7 +29,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Workspace MSRV is 1.85 (see Cargo.toml rust-version).
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -42,7 +41,35 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+  msrv-check:
+    name: MSRV Check (${{ matrix.os }}, 1.88.0)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Workspace MSRV is 1.88 (see Cargo.toml rust-version).
+      - name: Install Rust 1.88.0 toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88.0"
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: msrv-1.88.0
+
+      - name: Check workspace with MSRV
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Run workspace tests with MSRV
+        run: cargo test --locked --workspace

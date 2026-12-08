@@ -1,0 +1,267 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MSRV_TOOLCHAIN: "1.88.0"
+
+# Release checklist: pin all third-party actions in this workflow to verified 40-char commit SHAs
+# (e.g. via `pinact` or `gh api`) before tagging an official release.
+jobs:
+  gate:
+    name: Pre-Publish Release Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag is on main, matches Cargo.toml, and has CHANGELOG entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main --depth=1
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Release tag commit $GITHUB_SHA is not reachable from origin/main" >&2
+            exit 1
+          fi
+
+          cargo_version="$(awk '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+          expected_tag="v${cargo_version}"
+          if [ "$GITHUB_REF_NAME" != "$expected_tag" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml workspace version $expected_tag" >&2
+            exit 1
+          fi
+
+          if ! grep -Fxq "## [${cargo_version}]" CHANGELOG.md; then
+            echo "CHANGELOG.md is missing heading '## [${cargo_version}]'" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: gate
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            fips: false
+            include_collector: true
+            archive: ballast-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
+          - name: x86_64-unknown-linux-gnu-fips
+            os: ubuntu-latest
+            fips: true
+            include_collector: true
+            archive: ballast-${{ github.ref_name }}-x86_64-unknown-linux-gnu-fips.tar.gz
+          - name: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            fips: false
+            include_collector: true
+            archive: ballast-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz
+          - name: aarch64-apple-darwin
+            os: macos-latest
+            fips: false
+            include_collector: false
+            archive: ballast-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV_TOOLCHAIN }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.name }}
+
+      - name: Install FIPS build prerequisites
+        if: matrix.fips
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake golang perl libclang-dev
+
+      - name: Verify runtime FIPS activation
+        if: matrix.fips
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_file="$(mktemp)"
+          cargo test --locked -p ballast-crypto --features fips tls::tests::fips_mode_active_when_enabled -- --exact --nocapture | tee "$log_file"
+          grep -Eq 'test result: ok\. 1 passed;' "$log_file"
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src"
+          features_flag=()
+          if [ "${{ matrix.fips }}" = "true" ]; then
+            features_flag=(--features fips)
+          fi
+
+          cargo build --release --locked "${features_flag[@]}" --bin ballast
+          mkdir -p dist
+          cp target/release/ballast dist/ballast
+
+          if [ "${{ matrix.include_collector }}" = "true" ]; then
+            cargo build --release --locked --bin ballast-gpu-collector
+            cp target/release/ballast-gpu-collector dist/ballast-gpu-collector
+          fi
+
+          tar -C dist -czf "${{ matrix.archive }}" .
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.name }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+
+  sbom:
+    name: Generate CycloneDX SBOM
+    needs: gate
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV_TOOLCHAIN }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-sbom
+
+      - name: Install cargo-cyclonedx (pinned)
+        run: cargo install --locked cargo-cyclonedx --version 0.5.7
+
+      - name: Generate CycloneDX SBOMs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p sbom-out
+
+          cargo cyclonedx \
+            --manifest-path crates/ballast/Cargo.toml \
+            --format json \
+            --override-filename cyclonedx
+          if [ -f crates/ballast/cyclonedx.json ]; then
+            mv crates/ballast/cyclonedx.json sbom-out/ballast.cdx.json
+          elif [ -f crates/ballast/cyclonedx.cdx.json ]; then
+            mv crates/ballast/cyclonedx.cdx.json sbom-out/ballast.cdx.json
+          else
+            echo "Expected CycloneDX SBOM for ballast not found" >&2
+            exit 1
+          fi
+
+          cargo cyclonedx \
+            --manifest-path crates/ballast-gpu-collector/Cargo.toml \
+            --format json \
+            --override-filename cyclonedx
+          if [ -f crates/ballast-gpu-collector/cyclonedx.json ]; then
+            mv crates/ballast-gpu-collector/cyclonedx.json sbom-out/ballast-gpu-collector.cdx.json
+          elif [ -f crates/ballast-gpu-collector/cyclonedx.cdx.json ]; then
+            mv crates/ballast-gpu-collector/cyclonedx.cdx.json sbom-out/ballast-gpu-collector.cdx.json
+          else
+            echo "Expected CycloneDX SBOM for ballast-gpu-collector not found" >&2
+            exit 1
+          fi
+
+      - name: Upload CycloneDX SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-sbom
+          path: sbom-out/*.cdx.json
+          if-no-files-found: error
+
+  publish:
+    name: Sign & Publish GitHub Release
+    needs: [build, sbom]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build archives and SBOMs
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          LC_ALL=C sha256sum ballast-*.tar.gz *.cdx.json > SHA256SUMS
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign SHA256SUMS with Cosign keyless OIDC
+        working-directory: release-assets
+        run: |
+          cosign sign-blob \
+            --yes \
+            --bundle SHA256SUMS.sigstore.json \
+            SHA256SUMS
+
+      - name: Attest SLSA build provenance for release archives
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/ballast-*.tar.gz
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Ballast $GITHUB_REF_NAME" \
+            --generate-notes \
+            release-assets/*

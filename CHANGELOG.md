@@ -1,0 +1,67 @@
+# Changelog
+
+All notable changes to Ballast are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.4.0]
+
+### Added
+- **`ballast-gpu-collector` (`crates/ballast-gpu-collector`):**
+  - Reference `#![forbid(unsafe_code)]` Linux GPU Confidential Computing attestation collector serving `GpuAttestRequestV1` -> `GpuAttestBatchResponseV1` over `0o600` Unix domain sockets (`<socket-dir>/gpu-attest.sock`).
+  - `SO_PEERCRED` same-UID enforcement, `0o700` socket directory validation, exclusive non-blocking `flock` lockfile (`.gpu-attest.lock`), stale-socket cleanup, and asymmetric newline-framed parsing with `4.5s` per-connection deadline.
+  - Pluggable `GpuSpdmTransport` trait and production `CommandBridgeTransport` enforcing `openat` component traversal, mandatory `--helper-sha256` verification, sanitized environment (`env_clear()`, fixed `PATH`, denied `LD_*`/`DYLD_*`/`PYTHON*`/`BALLAST_*`/`OAGS_*`), `/proc/self/fd/<fd>` execution on Linux, and `SIGTERM` -> `SIGKILL` process-group cleanup before reaping.
+- **Opt-In Local Backend Supervision (`ballast serve --spawn-bin`):**
+  - Added `--spawn-bin`, `--spawn-arg`, `--spawn-env`, and `--spawn-ready-timeout-secs` on `ServeArgs` strictly for `--assurance-tier sovereign-local` (rejected fail-closed on `confidential-cpu` and `confidential-gpu`).
+  - Deterministic placeholder expansion (`{BALLAST_UPSTREAM_UDS}`, `{BALLAST_UPSTREAM_LOOPBACK}`, `{BALLAST_WEIGHTS_DIR}`), `openat` binary validation, `umask(0o077)` + `0o600` socket tightening, interruptible readiness probing (`GET /v1/models`), `tokio::task::JoinSet` graceful TLS connection drain, deterministic RAM weight wiping, and fail-closed process-group teardown on unexpected child exit or signal.
+- **Shared Core & Proxy Contracts:**
+  - `ballast_core::endpoint::{EndpointError::SocketNotFound, validate_endpoint_pre_spawn}`.
+  - `ballast_crypto::sha256_reader` streaming digest helper.
+  - `ballast_proxy::PendingProxyState` typestate and `ProxyState::{wait_pending_receipts, wipe_ram_weights}`.
+- **OSS Launch Documentation, Examples & Release Pipeline:**
+  - Added `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `docs/architecture.md`, and backend guides (`docs/backends/{vllm,sglang,mlx,llamacpp}.md`).
+  - Added systemd deployment examples in `examples/sovereign-local/` and `examples/confidential-gpu/` (including `tee-policy.example.json`).
+  - Added multi-stage non-root `Dockerfile` and `.github/workflows/release.yml` (gate, multi-target + FIPS builds, CycloneDX SBOM, `SHA256SUMS`, Cosign keyless OIDC signing, SLSA build provenance).
+  - Added MSRV `1.88.0` CI job in `.github/workflows/ci.yml`.
+
+### Changed
+- Bumped workspace version to `0.4.0` and updated MSRV (`rust-version`) to `1.88`.
+
+## [0.3.0]
+
+### Added
+- **Multi-Endpoint Inference & Route-Bound HPKE AAD:**
+  - Added `POST /v1/completions` (`CompletionRequestV1`) and opt-in `POST /v1/embeddings` (`EmbeddingRequestV1`, gated behind `--enable-embeddings` and returning `501` when disabled).
+  - Added `HPKE_REQUEST_AAD_V2_DOMAIN` (`ballast:hpke:req:v2\0`) binding `endpoint_path` on `/v1/completions` and `/v1/embeddings`.
+- **End-to-End HPKE SSE Streaming:**
+  - Added `HpkeStreamChunkV1` (`ballast.hpke.stream.v1`, `event: hpke_chunk`), `HPKE_STREAM_INFO_V1`, `HPKE_STREAM_CHUNK_AAD_DOMAIN`, `X-Ballast-HPKE-Stream`, and `X-Ballast-HPKE-Response-Enc`.
+  - Added 64-byte SSE comment padding on non-final stream frames and incremental `response_envelope_sha256` transcript digesting (`HPKE_STREAM_DIGEST_DOMAIN`).
+- **Verifying CLI Inference Client (`ballast request` & `ballast chat`):**
+  - Added `ballast request --endpoint <chat|completions|embeddings>` and `ballast chat` performing remote attestation verification, SPKI-pinned TLS 1.3 transport, HPKE request/response encryption (single-shot and streaming), and OAGS receipt signature verification before emitting output.
+
+## [0.2.0]
+
+### Added
+- **Attested KMS Weight-Key Release:**
+  - Added `WeightVerificationMode::KmsBootstrapPinned`, `KmsChallengeResponseV1`, `WeightKeyReleaseRequestV1`, and `WeightKeyReleaseResponseV1`.
+  - Integrated `HttpAttestedKeyProvider` (`GET /v1/kms/challenge` + `POST /v1/kms/release`) over SPKI-pinned TLS 1.3 with HPKE-sealed DEK unwrapping (`--weight-kms-url`, `--weight-kms-ca-cert`, `--weight-kms-pin-spki`).
+- **Multi-GPU & Intel PCS Verification:**
+  - Added `GpuAttestBatchResponseV1` and `build_gpu_binding_multi_input` supporting 1–16 GPUs per `confidential-gpu` bundle.
+  - Added offline signed Intel PCS `TCBInfo` v3 (`--intel-tcb-info-json`) and `QEIdentity` v2 (`--intel-qe-identity-json`, `--intel-tcb-signing-chain-pem`) verification for TDX.
+- **Content-Free OIPS & Durable OAGS Exporters:**
+  - Added durable fsynced JSONL receipt logging (`--receipt-log-dir`) and non-blocking TLS 1.3 exporters (`--oips-export-url`, `--oags-receipt-export-url`).
+
+## [0.1.0]
+
+### Added
+- **Core Assurance & Schema Foundation:**
+  - Initialized Apache-2.0 workspace (`ballast-core`, `ballast-crypto`, `ballast-attest`, `ballast-proxy`, `ballast`) with `#![forbid(unsafe_code)]` and strict lints.
+  - Implemented 3-tier honest assurance profiles (`sovereign-local`, `confidential-cpu`, `confidential-gpu`), fail-closed startup guardrails, `disable_core_dumps()`, zeroized secrets, and strict duplicate-key-rejecting JSON parsing.
+- **TLS 1.3 Perimeter, Weight Integrity & OAGS Enforcement:**
+  - Implemented FIPS 140-3 capable TLS 1.3 server (`rustls` + `aws-lc-rs`), streaming weight SHA-256 verification (`verify-weights`), `BLSTW01` AES-256-GCM weight sealing (`seal-weights`) and `ramfs` unsealing.
+  - Implemented Ed25519 `OagsInferenceGrantV1` verification, atomic token budget ledger, hash-chained `InferenceReceiptV1` generation and verification (`verify-receipt`, `keygen`), and backend cache isolation (`vllm`, `sglang`, `mlx`, `llama-cpp`).
+  - Implemented allowlisted `POST /v1/chat/completions`, `GET /v1/models`, `GET /healthz`, `GET /v1/oips/signal`, and `GET /.well-known/attestation` over `0o600` UDS or opted-in loopback TCP.
+- **Hardware TEE Attestation & HPKE:**
+  - Added Linux `configfs-tsm` AMD SEV-SNP and Intel TDX quote collection, v2 `report_data` transcript binding, RFC 9180 HPKE single-shot envelopes (`HpkeRequestEnvelopeV1` / `HpkeResponseEnvelopeV1`), and bounded replay cache.
+  - Added `confidential-gpu` DMTF SPDM 1.2 verification, v3 dual CPU+GPU `report_data` chaining (`sev-snp-h100`, `tdx-h100`, `sev-snp-b200`, `tdx-b200`), offline vendor PKI/CRL validation, and fail-closed `TeePolicy`.

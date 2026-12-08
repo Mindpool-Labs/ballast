@@ -1,0 +1,59 @@
+[Unit]
+Description=Ballast Sovereign-Local Confidential Inference Perimeter (vLLM Supervised)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ballast
+Group=ballast
+# Add GPU device group access if required by /dev/nvidia* permissions on your host:
+SupplementaryGroups=video render
+EnvironmentFile=/etc/ballast/sovereign-local.env
+
+# Creates /run/ballast owned by ballast:ballast with strict 0o700 permissions.
+RuntimeDirectory=ballast
+RuntimeDirectoryMode=0700
+
+# Ensure the entire supervised process group is cleaned up even on hard service stops.
+KillMode=control-group
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/ballast /var/lib/ballast/receipts
+LimitCORE=0
+
+ExecStart=/usr/local/bin/ballast serve \
+  --listen 0.0.0.0:8443 \
+  --tls-cert /etc/ballast/server.crt.pem \
+  --tls-key /etc/ballast/server.key.pem \
+  --assurance-tier sovereign-local \
+  --backend vllm \
+  --upstream-uds /run/ballast/vllm.sock \
+  --model-id ${BALLAST_MODEL_ID} \
+  --weights-path /opt/models/meta-llama-3-8b \
+  --expected-weight-sha256 ${BALLAST_WEIGHT_SHA256} \
+  --oags-issuer-id ${BALLAST_OAGS_ISSUER_ID} \
+  --oags-issuer-pubkey ${BALLAST_OAGS_ISSUER_PUBKEY} \
+  --receipt-log-dir /var/lib/ballast/receipts \
+  --enable-hpke \
+  --spawn-bin /usr/local/bin/vllm \
+  --spawn-arg serve \
+  --spawn-arg {BALLAST_WEIGHTS_DIR} \
+  --spawn-arg --served-model-name \
+  --spawn-arg ${BALLAST_MODEL_ID} \
+  --spawn-arg --uds \
+  --spawn-arg {BALLAST_UPSTREAM_UDS} \
+  --spawn-arg --enable-prefix-caching \
+  --spawn-arg --disable-log-requests \
+  --spawn-env CUDA_VISIBLE_DEVICES \
+  --spawn-env HF_HUB_OFFLINE \
+  --spawn-ready-timeout-secs 180
+
+[Install]
+WantedBy=multi-user.target
