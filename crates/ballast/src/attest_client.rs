@@ -978,6 +978,7 @@ mod tests {
             issued_at_unix: 1_765_200_000,
             tee_quote_base64: quote_bytes.map(|q| STANDARD.encode(q)),
             gpu_attestation: None,
+            additional_gpu_attestations: None,
         };
         let sig = sign_attestation(signer, &payload)?;
         Ok(payload.into_signed(sig))
@@ -1526,6 +1527,7 @@ mod tests {
             issued_at_unix,
             tee_quote_base64: Some(STANDARD.encode(cpu_quote)),
             gpu_attestation: Some(gpu),
+            additional_gpu_attestations: None,
         };
         let sig = sign_attestation(signer, &payload)?;
         Ok(payload.into_signed(sig))

@@ -322,6 +322,7 @@ mod tests {
             issued_at_unix: 1_765_200_000,
             tee_quote_base64: None,
             gpu_attestation: None,
+            additional_gpu_attestations: None,
         }
     }
 

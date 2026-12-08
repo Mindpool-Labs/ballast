@@ -377,6 +377,7 @@ impl AttestationService {
             issued_at_unix,
             tee_quote_base64: verified_tee.quote_base64().map(ToOwned::to_owned),
             gpu_attestation: verified_tee.gpu_attestation().cloned(),
+            additional_gpu_attestations: None,
         };
 
         let signature_base64 = self.signer.sign_attestation(&payload)?;

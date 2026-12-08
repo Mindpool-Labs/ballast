@@ -794,6 +794,7 @@ fn build_cli_test_gpu_bundle(
         issued_at_unix: now,
         tee_quote_base64: Some(STANDARD.encode(snp_quote)),
         gpu_attestation: Some(gpu_evidence),
+        additional_gpu_attestations: None,
     };
     let sig = sign_attestation(signer, &payload)?;
     Ok(payload.into_signed(sig))

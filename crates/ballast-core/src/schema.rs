@@ -47,10 +47,22 @@ pub const REPORT_DATA_V3_DOMAIN: &[u8] = b"ballast:report-data:v3\0";
 pub const GPU_NONCE_V1_DOMAIN: &[u8] = b"ballast:gpu-nonce:v1\0";
 /// Domain separator prefix for binding verified GPU SPDM evidence and leaf cert DER into v3 `report_data`.
 pub const GPU_BIND_V1_DOMAIN: &[u8] = b"ballast:gpu-bind:v1\0";
+/// Domain separator prefix for binding multi-GPU SPDM evidence and leaf cert DERs into v3 `report_data`.
+pub const GPU_BIND_MULTI_V1_DOMAIN: &[u8] = b"ballast:gpu-bind-multi:v1\0";
+/// Maximum number of GPUs supported in a multi-GPU `confidential-gpu` bundle.
+pub const MAX_GPU_DEVICES: u8 = 16;
 /// Schema version constant for [`GpuAttestationEvidenceV1`].
 pub const GPU_ATTESTATION_SCHEMA_VERSION: &str = "ballast.gpu-attestation.v1";
 /// Schema version constant for [`GpuAttestRequestV1`].
 pub const GPU_ATTEST_REQ_SCHEMA_VERSION: &str = "ballast.gpu-attest-req.v1";
+/// Schema version constant for [`GpuAttestBatchResponseV1`].
+pub const GPU_ATTEST_BATCH_SCHEMA_VERSION: &str = "ballast.gpu-attest-batch.v1";
+/// Schema version constant for [`KmsChallengeResponseV1`].
+pub const KMS_CHALLENGE_SCHEMA_VERSION: &str = "ballast.kms-challenge.v1";
+/// Schema version constant for [`WeightKeyReleaseRequestV1`] and [`WeightKeyReleaseResponseV1`].
+pub const KMS_DEK_RELEASE_SCHEMA_VERSION: &str = "ballast.kms-dek-release.v1";
+/// Domain separator prefix for KMS HPKE info and AAD.
+pub const KMS_DEK_AAD_DOMAIN: &[u8] = b"ballast:kms-dek:v1\0";
 
 /// Supported Confidential Computing GPU architectures for Phase 3 (`confidential-gpu`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,10 +99,10 @@ impl GpuAttestationEvidenceV1 {
                 actual: self.schema_version.clone(),
             });
         }
-        if self.device_count != 1 {
+        if !(1..=MAX_GPU_DEVICES).contains(&self.device_count) {
             return Err(SchemaError::InvalidField {
                 field: "device_count",
-                reason: "Phase 3 confidential-gpu requires single-GPU CVM (device_count == 1)",
+                reason: "confidential-gpu requires device_count in 1..=16",
             });
         }
         let req_bytes =
@@ -162,6 +174,206 @@ impl GpuAttestRequestV1 {
     }
 }
 
+/// Multi-GPU batch response from the `0o600` UDS GPU attestation collector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuAttestBatchResponseV1 {
+    pub schema_version: String,
+    pub gpus: Vec<GpuAttestationEvidenceV1>,
+}
+
+impl GpuAttestBatchResponseV1 {
+    /// Validates batch bounds, uniform architecture, and consistent `device_count`.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] on malformed batch structure.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != GPU_ATTEST_BATCH_SCHEMA_VERSION {
+            return Err(SchemaError::InvalidSchemaVersion {
+                expected: GPU_ATTEST_BATCH_SCHEMA_VERSION,
+                actual: self.schema_version.clone(),
+            });
+        }
+        let count = u8::try_from(self.gpus.len()).map_err(|_| SchemaError::InvalidField {
+            field: "gpus",
+            reason: "gpu batch exceeds MAX_GPU_DEVICES (16)",
+        })?;
+        if !(1..=MAX_GPU_DEVICES).contains(&count) {
+            return Err(SchemaError::InvalidField {
+                field: "gpus",
+                reason: "gpu batch must contain 1..=16 entries",
+            });
+        }
+        let first = self.gpus.first().ok_or(SchemaError::InvalidField {
+            field: "gpus",
+            reason: "gpu batch must not be empty",
+        })?;
+        for gpu in &self.gpus {
+            gpu.validate()?;
+            if gpu.device_count != count {
+                return Err(SchemaError::InvalidField {
+                    field: "device_count",
+                    reason: "every GPU entry must declare device_count matching batch length",
+                });
+            }
+            if gpu.gpu_architecture != first.gpu_architecture {
+                return Err(SchemaError::InvalidField {
+                    field: "gpu_architecture",
+                    reason: "all GPUs in a batch must share the same architecture",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Challenge returned by `GET /v1/kms/challenge` for two-step attested DEK release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KmsChallengeResponseV1 {
+    pub schema_version: String,
+    pub challenge_nonce_hex: String,
+    pub key_id: String,
+    pub expires_at_unix: u64,
+}
+
+impl KmsChallengeResponseV1 {
+    /// Validates structural bounds of the KMS challenge response.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] on invalid schema version, nonce, key ID, or timestamp.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != KMS_CHALLENGE_SCHEMA_VERSION {
+            return Err(SchemaError::InvalidSchemaVersion {
+                expected: KMS_CHALLENGE_SCHEMA_VERSION,
+                actual: self.schema_version.clone(),
+            });
+        }
+        if !is_valid_nonce_hex(&self.challenge_nonce_hex) {
+            return Err(SchemaError::InvalidField {
+                field: "challenge_nonce_hex",
+                reason: "must be 32-128 lowercase hex characters (even length)",
+            });
+        }
+        if !is_valid_tenant_id(&self.key_id) {
+            return Err(SchemaError::InvalidField {
+                field: "key_id",
+                reason: "must be 1-128 ASCII [a-zA-Z0-9._-]",
+            });
+        }
+        check_safe_int("expires_at_unix", self.expires_at_unix)?;
+        Ok(())
+    }
+}
+
+/// Request sent to `POST /v1/kms/release` carrying a `KmsBootstrapPinned` attestation bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightKeyReleaseRequestV1 {
+    pub schema_version: String,
+    pub key_id: String,
+    pub expected_weight_sha256: String,
+    pub attestation_bundle: AttestationBundleV1,
+}
+
+impl WeightKeyReleaseRequestV1 {
+    /// Validates structural invariants of the KMS key release request.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] on malformed fields or non-bootstrap attestation bundle.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != KMS_DEK_RELEASE_SCHEMA_VERSION {
+            return Err(SchemaError::InvalidSchemaVersion {
+                expected: KMS_DEK_RELEASE_SCHEMA_VERSION,
+                actual: self.schema_version.clone(),
+            });
+        }
+        if !is_valid_tenant_id(&self.key_id) {
+            return Err(SchemaError::InvalidField {
+                field: "key_id",
+                reason: "must be 1-128 ASCII [a-zA-Z0-9._-]",
+            });
+        }
+        if !is_valid_sha256_hex(&self.expected_weight_sha256) {
+            return Err(SchemaError::InvalidField {
+                field: "expected_weight_sha256",
+                reason: "must be 64 lowercase hex characters",
+            });
+        }
+        if self.attestation_bundle.weight_verification != WeightVerificationMode::KmsBootstrapPinned
+        {
+            return Err(SchemaError::InvalidField {
+                field: "attestation_bundle",
+                reason: "KMS release requires WeightVerificationMode::KmsBootstrapPinned",
+            });
+        }
+        if self.attestation_bundle.model_manifest_sha256 != self.expected_weight_sha256 {
+            return Err(SchemaError::InvalidField {
+                field: "expected_weight_sha256",
+                reason: "must match attestation_bundle.model_manifest_sha256",
+            });
+        }
+        self.attestation_bundle.payload().validate()?;
+        Ok(())
+    }
+}
+
+/// HPKE-sealed 32-byte DEK returned by `POST /v1/kms/release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightKeyReleaseResponseV1 {
+    pub schema_version: String,
+    pub key_id: String,
+    pub enc_base64: String,
+    pub ciphertext_base64: String,
+}
+
+impl WeightKeyReleaseResponseV1 {
+    /// Validates structural bounds of the HPKE-sealed DEK response.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] on malformed fields.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != KMS_DEK_RELEASE_SCHEMA_VERSION {
+            return Err(SchemaError::InvalidSchemaVersion {
+                expected: KMS_DEK_RELEASE_SCHEMA_VERSION,
+                actual: self.schema_version.clone(),
+            });
+        }
+        if !is_valid_tenant_id(&self.key_id) {
+            return Err(SchemaError::InvalidField {
+                field: "key_id",
+                reason: "must be 1-128 ASCII [a-zA-Z0-9._-]",
+            });
+        }
+        let enc = STANDARD
+            .decode(&self.enc_base64)
+            .map_err(|_| SchemaError::InvalidField {
+                field: "enc_base64",
+                reason: "must be valid standard base64",
+            })?;
+        if enc.len() != 32 {
+            return Err(SchemaError::InvalidField {
+                field: "enc_base64",
+                reason: "must decode to 32 bytes",
+            });
+        }
+        let ct =
+            STANDARD
+                .decode(&self.ciphertext_base64)
+                .map_err(|_| SchemaError::InvalidField {
+                    field: "ciphertext_base64",
+                    reason: "must be valid standard base64",
+                })?;
+        if ct.len() != 48 {
+            return Err(SchemaError::InvalidField {
+                field: "ciphertext_base64",
+                reason: "sealed 32-byte DEK ciphertext must decode to 48 bytes (32B + 16B tag)",
+            });
+        }
+        Ok(())
+    }
+}
 /// Honest description of how local weights were verified at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -172,6 +384,9 @@ pub enum WeightVerificationMode {
     PinnedLocalDir,
     /// Sealed archive decrypted directly into swap-free `ramfs` and matched against an expected pin.
     RamOnlyUnsealed,
+    /// Pre-unseal KMS key-release bootstrap bundle carrying only an expected pinned digest.
+    /// Rejected fail-closed by `validate_startup` and serving attestation verifiers.
+    KmsBootstrapPinned,
 }
 
 /// Wire schema validation and parsing errors.
@@ -307,6 +522,8 @@ pub struct AttestationBundlePayloadV1 {
     pub tee_quote_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_attestation: Option<GpuAttestationEvidenceV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_gpu_attestations: Option<Vec<GpuAttestationEvidenceV1>>,
 }
 
 impl AttestationBundlePayloadV1 {
@@ -354,54 +571,7 @@ impl AttestationBundlePayloadV1 {
         }
         check_safe_int("issued_at_unix", self.issued_at_unix)?;
         match self.assurance_tier {
-            AssuranceTier::ConfidentialGpu => {
-                if !self.fips_mode {
-                    return Err(SchemaError::InvalidField {
-                        field: "fips_mode",
-                        reason: "confidential-gpu requires fips_mode == true",
-                    });
-                }
-                if self.weight_verification == WeightVerificationMode::MeasuredLocalDir {
-                    return Err(SchemaError::InvalidField {
-                        field: "weight_verification",
-                        reason: "confidential-gpu requires pinned or RAM-only unsealed weights",
-                    });
-                }
-                if self.hpke_public_key_base64.is_none() {
-                    return Err(SchemaError::InvalidField {
-                        field: "hpke_public_key_base64",
-                        reason: "confidential-gpu requires an attested HPKE public key",
-                    });
-                }
-                if self.tee_quote_base64.is_none() {
-                    return Err(SchemaError::InvalidField {
-                        field: "tee_quote_base64",
-                        reason: "confidential-gpu requires a CPU TEE quote",
-                    });
-                }
-                let gpu = self
-                    .gpu_attestation
-                    .as_ref()
-                    .ok_or(SchemaError::InvalidField {
-                        field: "gpu_attestation",
-                        reason: "confidential-gpu requires gpu_attestation evidence",
-                    })?;
-                gpu.validate()?;
-                let valid_label = match gpu.gpu_architecture {
-                    GpuArchitecture::HopperH100 => {
-                        matches!(self.hardware_tee.as_str(), "sev-snp-h100" | "tdx-h100")
-                    }
-                    GpuArchitecture::BlackwellB200 => {
-                        matches!(self.hardware_tee.as_str(), "sev-snp-b200" | "tdx-b200")
-                    }
-                };
-                if !valid_label {
-                    return Err(SchemaError::InvalidField {
-                        field: "hardware_tee",
-                        reason: "hardware_tee label does not match gpu_architecture",
-                    });
-                }
-            }
+            AssuranceTier::ConfidentialGpu => self.validate_confidential_gpu_fields()?,
             AssuranceTier::SovereignLocal | AssuranceTier::ConfidentialCpu => {
                 if self.gpu_attestation.is_some() {
                     return Err(SchemaError::InvalidField {
@@ -409,6 +579,101 @@ impl AttestationBundlePayloadV1 {
                         reason: "gpu_attestation is only permitted for confidential-gpu tier",
                     });
                 }
+                if self.additional_gpu_attestations.is_some() {
+                    return Err(SchemaError::InvalidField {
+                        field: "additional_gpu_attestations",
+                        reason:
+                            "additional_gpu_attestations is only permitted for confidential-gpu tier",
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_confidential_gpu_fields(&self) -> Result<(), SchemaError> {
+        if !self.fips_mode {
+            return Err(SchemaError::InvalidField {
+                field: "fips_mode",
+                reason: "confidential-gpu requires fips_mode == true",
+            });
+        }
+        if self.weight_verification == WeightVerificationMode::MeasuredLocalDir {
+            return Err(SchemaError::InvalidField {
+                field: "weight_verification",
+                reason: "confidential-gpu requires pinned or RAM-only unsealed weights",
+            });
+        }
+        if self.hpke_public_key_base64.is_none() {
+            return Err(SchemaError::InvalidField {
+                field: "hpke_public_key_base64",
+                reason: "confidential-gpu requires an attested HPKE public key",
+            });
+        }
+        if self.tee_quote_base64.is_none() {
+            return Err(SchemaError::InvalidField {
+                field: "tee_quote_base64",
+                reason: "confidential-gpu requires a CPU TEE quote",
+            });
+        }
+        let gpu = self
+            .gpu_attestation
+            .as_ref()
+            .ok_or(SchemaError::InvalidField {
+                field: "gpu_attestation",
+                reason: "confidential-gpu requires gpu_attestation evidence",
+            })?;
+        gpu.validate()?;
+        let valid_label = match gpu.gpu_architecture {
+            GpuArchitecture::HopperH100 => {
+                matches!(self.hardware_tee.as_str(), "sev-snp-h100" | "tdx-h100")
+            }
+            GpuArchitecture::BlackwellB200 => {
+                matches!(self.hardware_tee.as_str(), "sev-snp-b200" | "tdx-b200")
+            }
+        };
+        if !valid_label {
+            return Err(SchemaError::InvalidField {
+                field: "hardware_tee",
+                reason: "hardware_tee label does not match gpu_architecture",
+            });
+        }
+        if gpu.device_count == 1 {
+            if self.additional_gpu_attestations.is_some() {
+                return Err(SchemaError::InvalidField {
+                    field: "additional_gpu_attestations",
+                    reason: "additional_gpu_attestations must be absent when device_count == 1",
+                });
+            }
+            return Ok(());
+        }
+        let expected_extra = usize::from(gpu.device_count.saturating_sub(1));
+        let rest = self
+            .additional_gpu_attestations
+            .as_ref()
+            .ok_or(SchemaError::InvalidField {
+                field: "additional_gpu_attestations",
+                reason: "additional_gpu_attestations required when device_count > 1",
+            })?;
+        if rest.len() != expected_extra {
+            return Err(SchemaError::InvalidField {
+                field: "additional_gpu_attestations",
+                reason: "additional_gpu_attestations length must equal device_count - 1",
+            });
+        }
+        for extra in rest {
+            extra.validate()?;
+            if extra.device_count != gpu.device_count {
+                return Err(SchemaError::InvalidField {
+                    field: "additional_gpu_attestations",
+                    reason: "every GPU entry must declare matching device_count",
+                });
+            }
+            if extra.gpu_architecture != gpu.gpu_architecture {
+                return Err(SchemaError::InvalidField {
+                    field: "additional_gpu_attestations",
+                    reason: "every GPU entry must share the same gpu_architecture",
+                });
             }
         }
         Ok(())
@@ -434,6 +699,7 @@ impl AttestationBundlePayloadV1 {
             tee_quote_base64: self.tee_quote_base64,
             signature_base64,
             gpu_attestation: self.gpu_attestation,
+            additional_gpu_attestations: self.additional_gpu_attestations,
         }
     }
 }
@@ -459,6 +725,8 @@ pub struct AttestationBundleV1 {
     pub signature_base64: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_attestation: Option<GpuAttestationEvidenceV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_gpu_attestations: Option<Vec<GpuAttestationEvidenceV1>>,
 }
 
 impl AttestationBundleV1 {
@@ -481,6 +749,7 @@ impl AttestationBundleV1 {
             issued_at_unix: self.issued_at_unix,
             tee_quote_base64: self.tee_quote_base64.clone(),
             gpu_attestation: self.gpu_attestation.clone(),
+            additional_gpu_attestations: self.additional_gpu_attestations.clone(),
         }
     }
 }
@@ -990,6 +1259,64 @@ pub fn build_gpu_binding_input(
     Ok(out)
 }
 
+/// Builds the canonical length-prefixed multi-GPU binding input hashed with SHA-256 to form
+/// `gpu_binding_sha256` for `device_count` in `2..=16`.
+///
+/// Callers MUST sort `entries` canonically by `leaf_cert_der` ascending before calling.
+///
+/// # Errors
+/// Returns [`SchemaError`] if `entries.len()` is outside `2..=16` or any slice exceeds `u32`.
+pub fn build_gpu_binding_multi_input(entries: &[(&[u8], &[u8])]) -> Result<Vec<u8>, SchemaError> {
+    if !(2..=usize::from(MAX_GPU_DEVICES)).contains(&entries.len()) {
+        return Err(SchemaError::InvalidField {
+            field: "additional_gpu_attestations",
+            reason: "multi-GPU binding requires 2..=16 GPU entries",
+        });
+    }
+    let count = u32::try_from(entries.len()).map_err(|_| SchemaError::InvalidField {
+        field: "additional_gpu_attestations",
+        reason: "entry count exceeds u32",
+    })?;
+    let mut out = Vec::new();
+    out.extend_from_slice(GPU_BIND_MULTI_V1_DOMAIN);
+    out.extend_from_slice(&count.to_be_bytes());
+    for (spdm_l1_l2, leaf_cert_der) in entries {
+        push_len_prefixed(&mut out, spdm_l1_l2)?;
+        push_len_prefixed(&mut out, leaf_cert_der)?;
+    }
+    Ok(out)
+}
+
+/// Builds the HPKE `info` string for KMS DEK release: `b"ballast:kms-dek:v1\0" || key_id`.
+#[must_use]
+pub fn build_kms_dek_info(key_id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(KMS_DEK_AAD_DOMAIN.len().saturating_add(key_id.len()));
+    out.extend_from_slice(KMS_DEK_AAD_DOMAIN);
+    out.extend_from_slice(key_id.as_bytes());
+    out
+}
+
+/// Builds the canonical length-prefixed AAD for KMS DEK release HPKE sealing.
+///
+/// # Errors
+/// Returns [`SchemaError`] if any component exceeds `u32` byte length.
+pub fn build_kms_dek_aad(
+    key_id: &str,
+    expected_weight_sha256: &str,
+    challenge_nonce_hex: &str,
+    kms_hpke_pub_32: &[u8; 32],
+    bundle_payload_sha512: &[u8; 64],
+) -> Result<Vec<u8>, SchemaError> {
+    let mut out = Vec::new();
+    out.extend_from_slice(KMS_DEK_AAD_DOMAIN);
+    push_len_prefixed(&mut out, key_id.as_bytes())?;
+    push_len_prefixed(&mut out, expected_weight_sha256.as_bytes())?;
+    push_len_prefixed(&mut out, challenge_nonce_hex.as_bytes())?;
+    push_len_prefixed(&mut out, kms_hpke_pub_32)?;
+    push_len_prefixed(&mut out, bundle_payload_sha512)?;
+    Ok(out)
+}
+
 /// Builds the canonical length-prefixed v3 transcript hashed with SHA-512 to form 64-byte CPU
 /// hardware quote `report_data` for `confidential-gpu` (binding CPU quote over GPU evidence).
 ///
@@ -1244,7 +1571,15 @@ mod tests {
         assert_eq!(valid_gpu.validate(), Ok(()));
 
         let mut bad_count = valid_gpu.clone();
-        bad_count.device_count = 2;
+        bad_count.device_count = 0;
+        assert!(matches!(
+            bad_count.validate(),
+            Err(SchemaError::InvalidField {
+                field: "device_count",
+                ..
+            })
+        ));
+        bad_count.device_count = 17;
         assert!(matches!(
             bad_count.validate(),
             Err(SchemaError::InvalidField {
@@ -1270,9 +1605,11 @@ mod tests {
             issued_at_unix: 1_765_200_000,
             tee_quote_base64: None,
             gpu_attestation: None,
+            additional_gpu_attestations: None,
         };
         let c1_bytes = c1_payload.signing_bytes()?;
         assert!(!String::from_utf8_lossy(&c1_bytes).contains("gpu_attestation"));
+        assert!(!String::from_utf8_lossy(&c1_bytes).contains("additional_gpu_attestations"));
 
         // C3 bundle enforces all C3 invariants and pins gpu_attestation as last field.
         let mut c3_payload = AttestationBundlePayloadV1 {
@@ -1291,6 +1628,7 @@ mod tests {
             issued_at_unix: 1_765_200_000,
             tee_quote_base64: Some(STANDARD.encode([0xAAu8; 1184])),
             gpu_attestation: Some(valid_gpu.clone()),
+            additional_gpu_attestations: None,
         };
         let c3_bytes = c3_payload.signing_bytes()?;
         let c3_json = String::from_utf8_lossy(&c3_bytes);
@@ -1327,6 +1665,77 @@ mod tests {
 
         let v3 = build_report_data_v3_transcript(b"v2-transcript", &[0x99u8; 32])?;
         assert!(v3.starts_with(REPORT_DATA_V3_DOMAIN));
+        Ok(())
+    }
+
+    #[test]
+    fn phase4_multi_gpu_and_kms_schemas_validate() -> Result<(), Box<dyn std::error::Error>> {
+        let gpu2 = GpuAttestationEvidenceV1 {
+            schema_version: GPU_ATTESTATION_SCHEMA_VERSION.to_string(),
+            device_count: 2,
+            gpu_architecture: GpuArchitecture::HopperH100,
+            spdm_request_base64: STANDARD.encode([0x12u8; 36]),
+            spdm_response_base64: STANDARD.encode([0x60u8; 160]),
+            cert_chain_pem: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+                .to_string(),
+        };
+        let mut multi_payload = AttestationBundlePayloadV1 {
+            schema_version: ATTESTATION_SCHEMA_VERSION.to_string(),
+            assurance_tier: AssuranceTier::ConfidentialGpu,
+            hardware_tee: "sev-snp-h100".to_string(),
+            fips_mode: true,
+            weight_verification: WeightVerificationMode::RamOnlyUnsealed,
+            model_id: "llama-3".to_string(),
+            image_digest: None,
+            model_manifest_sha256: hex64('a'),
+            tls_spki_sha256: hex64('b'),
+            hpke_public_key_base64: Some(STANDARD.encode([2u8; 32])),
+            receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
+            nonce: "0123456789abcdef".repeat(2),
+            issued_at_unix: 1_765_200_000,
+            tee_quote_base64: Some(STANDARD.encode([0xAAu8; 1184])),
+            gpu_attestation: Some(gpu2.clone()),
+            additional_gpu_attestations: None,
+        };
+        assert!(multi_payload.validate().is_err());
+        multi_payload.additional_gpu_attestations = Some(vec![gpu2.clone()]);
+        assert_eq!(multi_payload.validate(), Ok(()));
+
+        let batch = GpuAttestBatchResponseV1 {
+            schema_version: GPU_ATTEST_BATCH_SCHEMA_VERSION.to_string(),
+            gpus: vec![gpu2.clone(), gpu2],
+        };
+        assert_eq!(batch.validate(), Ok(()));
+
+        let multi_bind = build_gpu_binding_multi_input(&[(b"a", b"d1"), (b"b", b"d2")])?;
+        assert!(multi_bind.starts_with(GPU_BIND_MULTI_V1_DOMAIN));
+        assert!(build_gpu_binding_multi_input(&[(b"a", b"d1")]).is_err());
+
+        let challenge = KmsChallengeResponseV1 {
+            schema_version: KMS_CHALLENGE_SCHEMA_VERSION.to_string(),
+            challenge_nonce_hex: "0123456789abcdef".repeat(2),
+            key_id: "dek-llama3-v1".to_string(),
+            expires_at_unix: 1_765_200_300,
+        };
+        assert_eq!(challenge.validate(), Ok(()));
+
+        let kms_aad = build_kms_dek_aad(
+            "dek-llama3-v1",
+            &hex64('a'),
+            &challenge.challenge_nonce_hex,
+            &[0x11u8; 32],
+            &[0x22u8; 64],
+        )?;
+        assert!(kms_aad.starts_with(KMS_DEK_AAD_DOMAIN));
+        assert!(build_kms_dek_info("dek-llama3-v1").starts_with(KMS_DEK_AAD_DOMAIN));
+
+        let kms_resp = WeightKeyReleaseResponseV1 {
+            schema_version: KMS_DEK_RELEASE_SCHEMA_VERSION.to_string(),
+            key_id: "dek-llama3-v1".to_string(),
+            enc_base64: STANDARD.encode([0x33u8; 32]),
+            ciphertext_base64: STANDARD.encode([0x44u8; 48]),
+        };
+        assert_eq!(kms_resp.validate(), Ok(()));
         Ok(())
     }
 }

@@ -149,6 +149,10 @@ pub fn validate_startup(cfg: &GuardrailConfig) -> Result<(), GuardrailError> {
         return Err(GuardrailError::InvalidWeightDigest);
     }
 
+    if cfg.weight_verification == WeightVerificationMode::KmsBootstrapPinned {
+        return Err(GuardrailError::PinnedWeightsRequired);
+    }
+
     match cfg.assurance_tier {
         AssuranceTier::SovereignLocal => Ok(()),
         AssuranceTier::ConfidentialCpu => {
