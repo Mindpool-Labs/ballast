@@ -87,7 +87,11 @@ fn map_attest_error(err: &AttestError) -> Response {
             false,
         ),
         AttestError::Timeout => error_response(StatusCode::GATEWAY_TIMEOUT, "timeout", false),
-        AttestError::InvalidConfig(_) | AttestError::Signing(_) | AttestError::Schema(_) => {
+        AttestError::InvalidConfig(_)
+        | AttestError::UnsupportedTeeProvider
+        | AttestError::InvalidQuote(_)
+        | AttestError::Signing(_)
+        | AttestError::Schema(_) => {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", false)
         }
     }

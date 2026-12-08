@@ -49,9 +49,43 @@ impl VerifiedWeights {
     }
 }
 
-struct FileEntry {
-    relative: String,
-    absolute: PathBuf,
+/// One regular file found by [`collect_files`].
+pub(crate) struct FileEntry {
+    pub(crate) relative: String,
+    pub(crate) absolute: PathBuf,
+}
+
+/// Folds per-file digests into the root manifest digest, in the order the caller adds them.
+pub(crate) struct ManifestFolder {
+    root: Context,
+}
+
+impl ManifestFolder {
+    pub(crate) fn new() -> Self {
+        Self {
+            root: Context::new(&SHA256),
+        }
+    }
+
+    /// Adds one file: `u32_be(path.len()) || path || u64_be(length) || digest`.
+    pub(crate) fn add_file(
+        &mut self,
+        relative: &[u8],
+        length: u64,
+        digest: &[u8; 32],
+    ) -> Result<()> {
+        let path_len =
+            u32::try_from(relative.len()).map_err(|_| CryptoError::WeightsNonUtf8Path)?;
+        self.root.update(&path_len.to_be_bytes());
+        self.root.update(relative);
+        self.root.update(&length.to_be_bytes());
+        self.root.update(digest);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> [u8; 32] {
+        crate::fixed(self.root.finish().as_ref())
+    }
 }
 
 /// Measures a local weight directory and optionally checks it against a pinned digest.
@@ -79,17 +113,12 @@ pub fn verify_weights_path(path: &Path, expected_sha256: Option<&str>) -> Result
     collect_files(path, "", &mut files)?;
     files.sort_by(|a, b| a.relative.as_bytes().cmp(b.relative.as_bytes()));
 
-    let mut root = Context::new(&SHA256);
+    let mut root = ManifestFolder::new();
     for file in &files {
         let (digest, length) = stream_sha256_of_file(&file.absolute)?;
-        let path_len =
-            u32::try_from(file.relative.len()).map_err(|_| CryptoError::WeightsNonUtf8Path)?;
-        root.update(&path_len.to_be_bytes());
-        root.update(file.relative.as_bytes());
-        root.update(&length.to_be_bytes());
-        root.update(&digest);
+        root.add_file(file.relative.as_bytes(), length, &digest)?;
     }
-    let manifest: [u8; 32] = crate::fixed(root.finish().as_ref());
+    let manifest: [u8; 32] = root.finish();
     let manifest_hex = hex::encode(manifest);
 
     match expected {
@@ -107,7 +136,7 @@ pub fn verify_weights_path(path: &Path, expected_sha256: Option<&str>) -> Result
 
 /// Walks one directory and appends its regular files. Rejects symlinks, other entry
 /// kinds, and any directory with no entries.
-fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<()> {
+pub(crate) fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<()> {
     let mut entries = 0usize;
     for item in fs::read_dir(dir)? {
         let entry = item?;
@@ -143,12 +172,16 @@ fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<(
 
 /// Streams one file through SHA-256 in 64 KiB chunks. Returns the digest and the byte count read.
 fn stream_sha256_of_file(path: &Path) -> Result<([u8; 32], u64)> {
-    let mut file = open_regular_file(path)?;
+    stream_sha256(open_regular_file(path)?)
+}
+
+/// Streams any reader through SHA-256 in 64 KiB chunks. Returns the digest and the byte count read.
+pub(crate) fn stream_sha256<R: Read>(mut reader: R) -> Result<([u8; 32], u64)> {
     let mut ctx = Context::new(&SHA256);
     let mut buf = vec![0u8; CHUNK_BYTES];
     let mut total: u64 = 0;
     loop {
-        let read = match file.read(&mut buf) {
+        let read = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -166,7 +199,7 @@ fn stream_sha256_of_file(path: &Path) -> Result<([u8; 32], u64)> {
 
 /// Opens one file for hashing. On unix, the device and inode captured before
 /// the open must match the opened handle, so a swap during the open fails closed.
-fn open_regular_file(path: &Path) -> Result<File> {
+pub(crate) fn open_regular_file(path: &Path) -> Result<File> {
     #[cfg(unix)]
     let pinned = pinned_identity(path)?;
     let file = File::open(path)?;
@@ -201,7 +234,7 @@ fn verify_opened_identity(path: &Path, pinned: (u64, u64), opened: &fs::Metadata
     Ok(())
 }
 
-fn parse_expected_digest(value: &str) -> Result<[u8; 32]> {
+pub(crate) fn parse_expected_digest(value: &str) -> Result<[u8; 32]> {
     let valid = value.len() == 64
         && value
             .bytes()
@@ -213,7 +246,7 @@ fn parse_expected_digest(value: &str) -> Result<[u8; 32]> {
     <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| CryptoError::InvalidExpectedDigest)
 }
 
-fn display(path: &Path) -> String {
+pub(crate) fn display(path: &Path) -> String {
     path.display().to_string()
 }
 

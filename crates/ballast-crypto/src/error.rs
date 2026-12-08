@@ -58,6 +58,30 @@ pub enum CryptoError {
     HpkeOpen,
     #[error("HPKE context was already used")]
     HpkeContextReused,
+    #[error("weight key file is invalid: {0}")]
+    WeightKeyFile(&'static str),
+    #[error("sealed weights archive is malformed: {0}")]
+    SealedArchive(&'static str),
+    #[error("sealed weights path is rejected: {0}")]
+    SealedPath(&'static str),
+    #[error("sealed weights chunk failed authentication")]
+    SealedAuthentication,
+    #[error("sealed weights manifest does not match the extracted bytes")]
+    SealedManifestMismatch,
+    #[error("sealed weights archive already exists: {0}")]
+    SealedArchiveExists(String),
+    #[error("RAM weights directory is invalid: {0}")]
+    RamDir(&'static str),
+    #[error("RAM weights directory is not on ramfs")]
+    RamDirNotRamfs,
+    #[error("operation requires Linux ramfs and is unavailable on this platform")]
+    UnsupportedPlatform,
+}
+
+impl From<rustix::io::Errno> for CryptoError {
+    fn from(err: rustix::io::Errno) -> Self {
+        Self::from(std::io::Error::from(err))
+    }
 }
 
 impl From<std::io::Error> for CryptoError {

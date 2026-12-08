@@ -7,6 +7,8 @@ pub mod error;
 pub mod hpke;
 pub mod keys;
 pub mod receipt;
+#[cfg(unix)]
+pub mod sealed_weights;
 pub mod tls;
 pub mod weights;
 

@@ -5,16 +5,19 @@
 use crate::provider::AttestationProvider;
 use crate::AttestError;
 use ballast_core::schema::{
-    AttestationBundlePayloadV1, AttestationBundleV1, WeightVerificationMode,
-    ATTESTATION_SCHEMA_VERSION,
+    build_report_data_v2_transcript, AttestationBundlePayloadV1, AttestationBundleV1,
+    WeightVerificationMode, ATTESTATION_SCHEMA_VERSION,
 };
 use ballast_core::{
     is_valid_nonce_hex, is_valid_sha256_hex, validate_startup, AssuranceTier, BackendKind,
     GuardrailConfig, KvOffloadMode,
 };
+use ballast_crypto::hpke::VerifiedHpkeKey;
 use ballast_crypto::receipt::{sha512_chunks, sign_attestation, Ed25519Keypair};
 use ballast_crypto::tls::TlsServerConfig;
 use ballast_crypto::weights::VerifiedWeights;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,11 +70,14 @@ impl BundleSigner for Ed25519Keypair {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttestationConfig {
     assurance_tier: AssuranceTier,
+    backend: BackendKind,
+    kv_offload: KvOffloadMode,
     fips_mode: bool,
     weight_verification: WeightVerificationMode,
     model_id: String,
     model_manifest_sha256: String,
     tls_spki_sha256: String,
+    hpke_public_key: Option<[u8; 32]>,
     max_concurrency: usize,
     request_timeout: Duration,
 }
@@ -91,16 +97,38 @@ impl AttestationConfig {
     ) -> Result<Self, AttestError> {
         let cfg = Self {
             assurance_tier,
+            backend: BackendKind::Vllm,
+            kv_offload: KvOffloadMode::Disabled,
             fips_mode: tls.fips_active(),
             weight_verification: weights.verification_mode(),
             model_id,
             model_manifest_sha256: weights.manifest_sha256().to_string(),
             tls_spki_sha256: tls.spki_sha256().to_string(),
+            hpke_public_key: None,
             max_concurrency,
             request_timeout,
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Sets the active backend kind and KV-cache offload posture validated at startup.
+    #[must_use]
+    pub const fn with_runtime_posture(
+        mut self,
+        backend: BackendKind,
+        kv_offload: KvOffloadMode,
+    ) -> Self {
+        self.backend = backend;
+        self.kv_offload = kv_offload;
+        self
+    }
+
+    /// Binds a crate-sealed [`VerifiedHpkeKey`] into the attestation bundle and quote transcript.
+    #[must_use]
+    pub const fn with_hpke_public_key(mut self, key: &VerifiedHpkeKey) -> Self {
+        self.hpke_public_key = Some(key.public_key_bytes());
+        self
     }
 
     /// Validates startup configuration invariants fail-closed.
@@ -172,6 +200,12 @@ impl AttestationConfig {
         &self.tls_spki_sha256
     }
 
+    /// Returns the optional 32-byte X25519 HPKE public key bound into the attestation bundle.
+    #[must_use]
+    pub const fn hpke_public_key(&self) -> Option<[u8; 32]> {
+        self.hpke_public_key
+    }
+
     /// Returns the configured concurrency bound.
     #[must_use]
     pub const fn max_concurrency(&self) -> usize {
@@ -235,9 +269,9 @@ impl AttestationService {
 
         let guardrail = GuardrailConfig {
             assurance_tier: config.assurance_tier,
-            backend: BackendKind::Vllm,
+            backend: config.backend,
             fips_tls_active: config.fips_mode,
-            kv_offload: KvOffloadMode::Disabled,
+            kv_offload: config.kv_offload,
             hardware_tee: startup_tee.state(),
             weight_verification: config.weight_verification,
             verified_weight_sha256: Some(config.model_manifest_sha256.clone()),
@@ -302,12 +336,21 @@ impl AttestationService {
         let decoded_nonce = hex::decode(nonce_hex).map_err(|_| AttestError::InvalidNonce)?;
 
         let verifying_key_base64 = self.signer.verifying_key_base64();
-        let report_data = self.signer.sha512_chunks(&[
+        let verifying_key_bytes = STANDARD
+            .decode(&verifying_key_base64)
+            .map_err(|err| AttestError::Signing(format!("invalid verifying key base64: {err}")))?;
+        let verifying_key_raw: [u8; 32] = verifying_key_bytes
+            .try_into()
+            .map_err(|_| AttestError::Signing("verifying key must be 32 bytes".to_string()))?;
+
+        let transcript = build_report_data_v2_transcript(
             &decoded_nonce,
-            self.config.tls_spki_sha256.as_bytes(),
-            self.config.model_manifest_sha256.as_bytes(),
-            verifying_key_base64.as_bytes(),
-        ]);
+            &self.config.tls_spki_sha256,
+            &self.config.model_manifest_sha256,
+            &verifying_key_raw,
+            self.config.hpke_public_key.as_ref(),
+        )?;
+        let report_data = self.signer.sha512_chunks(&[&transcript]);
 
         let verified_tee = self.provider.collect_evidence(&report_data)?;
         if verified_tee.tier() != self.config.assurance_tier
@@ -328,7 +371,7 @@ impl AttestationService {
             image_digest: None,
             model_manifest_sha256: self.config.model_manifest_sha256.clone(),
             tls_spki_sha256: self.config.tls_spki_sha256.clone(),
-            hpke_public_key_base64: None,
+            hpke_public_key_base64: self.config.hpke_public_key.map(|k| STANDARD.encode(k)),
             receipt_verifying_key_base64: verifying_key_base64,
             nonce: nonce_hex.to_string(),
             issued_at_unix,

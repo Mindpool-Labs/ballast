@@ -14,6 +14,8 @@ use std::fmt;
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
 use aws_lc_rs::rand::fill;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::keys::{hkdf_expand, hkdf_extract};
@@ -40,6 +42,65 @@ pub struct RecipientSecretKey([u8; SECRET_LEN]);
 impl fmt::Debug for RecipientSecretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RecipientSecretKey([REDACTED])")
+    }
+}
+
+/// Recipient public key that only this crate can construct.
+///
+/// Attestation code accepts this type, so a key that never came from a
+/// [`RecipientKeypair`] cannot reach a quote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedHpkeKey([u8; PUBLIC_KEY_LEN]);
+
+impl VerifiedHpkeKey {
+    /// Wraps raw public key bytes. Only this crate may mint the token.
+    pub(crate) const fn new(bytes: [u8; PUBLIC_KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the raw 32-byte X25519 public key.
+    #[must_use]
+    pub const fn public_key_bytes(&self) -> [u8; PUBLIC_KEY_LEN] {
+        self.0
+    }
+
+    /// Returns the standard base64 encoding of the public key.
+    #[must_use]
+    pub fn public_key_base64(&self) -> String {
+        STANDARD.encode(self.0)
+    }
+}
+
+/// Recipient key pair whose public half is a [`VerifiedHpkeKey`].
+#[derive(Debug)]
+pub struct RecipientKeypair {
+    secret: RecipientSecretKey,
+    public: VerifiedHpkeKey,
+}
+
+impl RecipientKeypair {
+    /// Generates a fresh recipient key pair from the operating system random source.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError`] when the random source or key parsing fails.
+    pub fn generate() -> Result<Self> {
+        let (secret, public) = generate_recipient_key()?;
+        Ok(Self {
+            secret,
+            public: VerifiedHpkeKey::new(public),
+        })
+    }
+
+    /// Returns the secret half. Keep it inside the process.
+    #[must_use]
+    pub const fn secret(&self) -> &RecipientSecretKey {
+        &self.secret
+    }
+
+    /// Returns the verified public half.
+    #[must_use]
+    pub const fn public_key(&self) -> &VerifiedHpkeKey {
+        &self.public
     }
 }
 
@@ -110,11 +171,52 @@ impl fmt::Debug for RecipientContext {
 pub fn setup_base_sender(
     recipient_public_key: &[u8],
 ) -> Result<([u8; PUBLIC_KEY_LEN], SenderContext)> {
+    start_sender(recipient_public_key, HPKE_INFO_V1)
+}
+
+fn start_sender(
+    recipient_public_key: &[u8],
+    info: &[u8],
+) -> Result<([u8; PUBLIC_KEY_LEN], SenderContext)> {
     let recipient = parse_key(recipient_public_key)?;
     let mut ephemeral = Zeroizing::new([0u8; SECRET_LEN]);
     fill(&mut *ephemeral).map_err(|_| CryptoError::Random)?;
-    let setup = sender_setup(&ephemeral, &recipient, HPKE_INFO_V1)?;
+    let setup = sender_setup(&ephemeral, &recipient, info)?;
     Ok((setup.enc, SenderContext(setup.context)))
+}
+
+/// Seals one message under [`HPKE_INFO_V1`] in a single call.
+///
+/// Returns the encapsulated key `enc` and the ciphertext with its tag.
+///
+/// # Errors
+/// Returns [`CryptoError`] when the public key is malformed or sealing fails.
+pub fn seal_once(
+    recipient_public_key: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (enc, mut context) = start_sender(recipient_public_key, info)?;
+    let ciphertext = context.seal(aad, plaintext)?;
+    Ok((enc.to_vec(), ciphertext))
+}
+
+/// Opens one message sealed by [`seal_once`] in a single call.
+///
+/// # Errors
+/// Returns [`CryptoError`] when `enc` is malformed, or [`CryptoError::HpkeOpen`]
+/// when authentication fails under the given `info`, `aad`, or recipient key.
+pub fn open_once(
+    recipient_secret: &RecipientSecretKey,
+    enc: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let enc = parse_key(enc)?;
+    let mut context = recipient_setup(&enc, &recipient_secret.0, info).map(RecipientContext)?;
+    context.open(aad, ciphertext)
 }
 
 /// Starts a recipient context from an encapsulated key under [`HPKE_INFO_V1`].
@@ -262,25 +364,25 @@ fn key_schedule(shared_secret: &[u8], info: &[u8]) -> Result<AeadContext> {
     context_info.extend_from_slice(&info_hash[..]);
 
     let secret = labeled_extract(shared_secret, HPKE_SUITE_ID, b"secret", &[]);
-    let mut key = [0u8; KEY_LEN];
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
     labeled_expand(
         secret.as_slice(),
         HPKE_SUITE_ID,
         b"key",
         &context_info,
-        &mut key,
+        &mut *key,
     )?;
-    let mut base_nonce = [0u8; NONCE_LEN];
+    let mut base_nonce = Zeroizing::new([0u8; NONCE_LEN]);
     labeled_expand(
         secret.as_slice(),
         HPKE_SUITE_ID,
         b"base_nonce",
         &context_info,
-        &mut base_nonce,
+        &mut *base_nonce,
     )?;
     Ok(AeadContext {
-        key,
-        base_nonce,
+        key: *key,
+        base_nonce: *base_nonce,
         used: false,
     })
 }
@@ -509,6 +611,59 @@ mod tests {
     fn recipient_secret_debug_is_redacted() -> std::result::Result<(), Box<dyn Error>> {
         let (secret, _) = generate_recipient_key()?;
         assert_eq!(format!("{secret:?}"), "RecipientSecretKey([REDACTED])");
+        Ok(())
+    }
+
+    #[test]
+    fn recipient_keypair_exposes_matching_verified_key() -> std::result::Result<(), Box<dyn Error>>
+    {
+        let keypair = RecipientKeypair::generate()?;
+        let expected = recipient_public_key(keypair.secret())?;
+        assert_eq!(keypair.public_key().public_key_bytes(), expected);
+        let encoded = keypair.public_key().public_key_base64();
+        assert_eq!(encoded.len(), 44);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.decode(encoded)?,
+            expected.to_vec()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn seal_once_and_open_once_roundtrip() -> std::result::Result<(), Box<dyn Error>> {
+        let keypair = RecipientKeypair::generate()?;
+        let public = keypair.public_key().public_key_bytes();
+        let (enc, ciphertext) = seal_once(&public, HPKE_INFO_V1, b"aad", b"prompt bytes")?;
+        let plaintext = open_once(keypair.secret(), &enc, HPKE_INFO_V1, b"aad", &ciphertext)?;
+        assert_eq!(plaintext.as_slice(), b"prompt bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn open_once_rejects_wrong_info_aad_and_recipient() -> std::result::Result<(), Box<dyn Error>> {
+        let keypair = RecipientKeypair::generate()?;
+        let other = RecipientKeypair::generate()?;
+        let public = keypair.public_key().public_key_bytes();
+        let (enc, ciphertext) = seal_once(&public, b"ballast:other", b"aad", b"message")?;
+        assert_eq!(
+            open_once(keypair.secret(), &enc, HPKE_INFO_V1, b"aad", &ciphertext).err(),
+            Some(CryptoError::HpkeOpen)
+        );
+        assert_eq!(
+            open_once(
+                keypair.secret(),
+                &enc,
+                b"ballast:other",
+                b"other",
+                &ciphertext
+            )
+            .err(),
+            Some(CryptoError::HpkeOpen)
+        );
+        assert_eq!(
+            open_once(other.secret(), &enc, b"ballast:other", b"aad", &ciphertext).err(),
+            Some(CryptoError::HpkeOpen)
+        );
         Ok(())
     }
 }
