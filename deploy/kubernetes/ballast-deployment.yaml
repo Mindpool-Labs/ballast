@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Hardened Kubernetes Deployment, Service, and NetworkPolicy for Ballast
+# using the zero-network-Python sidecar pattern:
+#   - The inference backend (`vllm`) listens exclusively on a `0o600` Unix domain
+#     socket inside a shared `0o700` `emptyDir` (`/run/ballast`) and declares zero
+#     container ports.
+#   - `ballast` is the sole network-facing container, terminating TLS 1.3 on :8443.
+#
+# Confidential Computing Note:
+#   Kubernetes `emptyDir: { medium: Memory }` is backed by `tmpfs`. For
+#   `confidential-cpu` and `confidential-gpu` weight unsealing (`BLSTW01`),
+#   Ballast strictly requires Linux `ramfs` (`RAMFS_MAGIC`). On confidential VM
+#   nodes, provide a host-mounted `ramfs` directory for `/run/ballast/ram-weights`
+#   and switch `--assurance-tier` to `confidential-cpu` or `confidential-gpu`
+#   with `--require-fips`, `--require-hpke`, `--sealed-weights-archive`, and
+#   `--weight-kms-*` flags (plus `--gpu-attest-socket` and PKI/policy files for
+#   `confidential-gpu`).
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ballast
+  labels:
+    app.kubernetes.io/name: ballast
+    app.kubernetes.io/component: inference-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ballast
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ballast
+        app.kubernetes.io/component: inference-proxy
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: init-uds-dir
+          image: registry.example.invalid/ballast/busybox-minimal@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command:
+            - sh
+            - -c
+            - mkdir -p /run/ballast/uds /run/ballast/ram-weights/weights && chmod 0700 /run/ballast/uds /run/ballast/ram-weights/weights
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: uds-socket-dir
+              mountPath: /run/ballast
+            - name: ram-weights
+              mountPath: /run/ballast/ram-weights
+      containers:
+        - name: ballast
+          image: registry.example.invalid/ballast/ballast@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          args:
+            - serve
+            - --listen
+            - 0.0.0.0:8443
+            - --tls-cert
+            - /etc/ballast/tls/tls.crt
+            - --tls-key
+            - /etc/ballast/tls/tls.key
+            - --backend
+            - vllm
+            - --upstream-uds
+            - /run/ballast/uds/vllm.sock
+            - --model-id
+            - meta-llama-3-8b
+            - --weights-path
+            - /run/ballast/ram-weights/weights
+            - --assurance-tier
+            - sovereign-local
+            - --enable-hpke
+            - --metrics-token-file
+            - /etc/ballast/metrics/token
+            - --receipt-log-dir
+            - /var/lib/ballast/receipts
+            - --oags-issuer-id
+            - <oags-issuer-id>
+            - --oags-issuer-pubkey
+            - <base64-ed25519-oags-verifying-key>
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: uds-socket-dir
+              mountPath: /run/ballast
+            - name: ram-weights
+              mountPath: /run/ballast/ram-weights
+            - name: tls-certs
+              mountPath: /etc/ballast/tls
+              readOnly: true
+            - name: metrics-token
+              mountPath: /etc/ballast/metrics
+              readOnly: true
+            - name: receipt-logs
+              mountPath: /var/lib/ballast/receipts
+        - name: vllm-backend
+          image: registry.example.invalid/vllm/vllm-openai@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          # Zero exposed container ports: communication occurs strictly over UDS.
+          # Note: Kubernetes pods share one network namespace; remove control-plane egress below
+          # when running offline without KMS/OIPS/OAGS sinks so the backend has zero egress.
+          args:
+            - --model
+            - /run/ballast/ram-weights/weights
+            - --served-model-name
+            - meta-llama-3-8b
+            - --uds
+            - /run/ballast/uds/vllm.sock
+            - --enable-prefix-caching
+            - --disable-log-requests
+            - --uvicorn-log-level
+            - warning
+          env:
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: HOME
+              value: /tmp
+          resources:
+            requests:
+              cpu: "4"
+              memory: "16Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "8"
+              memory: "24Gi"
+              nvidia.com/gpu: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: uds-socket-dir
+              mountPath: /run/ballast
+            - name: ram-weights
+              mountPath: /run/ballast/ram-weights
+              readOnly: true
+            - name: backend-tmp
+              mountPath: /tmp
+      volumes:
+        - name: uds-socket-dir
+          emptyDir: {}
+        - name: ram-weights
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+        - name: backend-tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: receipt-logs
+          persistentVolumeClaim:
+            claimName: ballast-receipts-pvc
+        - name: tls-certs
+          secret:
+            secretName: ballast-tls
+            defaultMode: 384 # 0o600
+        - name: metrics-token
+          secret:
+            secretName: ballast-metrics-token
+            defaultMode: 384 # 0o600
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ballast
+  labels:
+    app.kubernetes.io/name: ballast
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ballast
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ballast-ingress-egress
+  labels:
+    app.kubernetes.io/name: ballast
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ballast
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              ballast.example.org/client-access: "allowed"
+      ports:
+        - protocol: TCP
+          port: 8443
+  egress:
+    # Allow DNS resolution for optional KMS / OIPS / OAGS sink endpoints.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow outbound TLS to labeled KMS / OAGS / OIPS control-plane pods only.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              ballast.example.org/control-plane: "allowed"
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: ballast-control-plane
+      ports:
+        - protocol: TCP
+          port: 8443

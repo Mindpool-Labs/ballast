@@ -104,6 +104,7 @@ pub(crate) fn plan_completion(
         fields,
         shape: Shape::Completion { prompts },
         include_usage: client_includes_usage(stream_options),
+        allowed_tools: Vec::new(),
     })
 }
 

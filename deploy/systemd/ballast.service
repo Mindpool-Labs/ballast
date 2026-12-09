@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Hardened systemd unit for `ballast serve`.
+# Configure flags for `confidential-cpu` or `confidential-gpu` in
+# `/etc/ballast/ballast.env` (see `deploy/systemd/ballast.env.example`).
+
+[Unit]
+Description=Ballast Confidential Inference Proxy
+Documentation=https://github.com/Mindpool-Labs/ballast
+After=network-online.target ballast-gpu-collector.service
+Wants=network-online.target
+# For `confidential-gpu`, uncomment or add in a systemd drop-in:
+# Requires=ballast-gpu-collector.service
+RequiresMountsFor=/run/ballast/ram-weights
+
+[Service]
+Type=simple
+User=ballast
+Group=ballast
+EnvironmentFile=/etc/ballast/ballast.env
+
+# File creation mask and core dump prevention
+UMask=0077
+LimitCORE=0
+
+# Ensure the swap-free ramfs mount root is owned by `ballast` (`0o700`).
+ExecStartPre=+/usr/bin/chown ballast:ballast /run/ballast/ram-weights
+
+# Process, memory, and filesystem hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/ballast/receipts /run/ballast/ram-weights
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+KillMode=control-group
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=2
+
+ExecStart=/usr/local/bin/ballast serve $BALLAST_SERVE_ARGS
+
+[Install]
+WantedBy=multi-user.target

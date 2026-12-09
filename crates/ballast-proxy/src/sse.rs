@@ -29,6 +29,8 @@ pub(crate) const DONE_EVENT: &[u8] = b"data: [DONE]\n\n";
 const MAX_DELIMITER_BYTES: usize = 4;
 /// Largest number of choices a streamed frame may carry.
 const MAX_CHOICES: usize = 1;
+/// Maximum number of distinct tool calls (and maximum index + 1) allowed in one streamed choice.
+const MAX_STREAM_TOOL_CALLS: usize = 64;
 
 /// Endpoint-specific frame shape. Each kind has its own allowlisted choice fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,8 @@ pub(crate) enum SseError {
 pub(crate) struct SseSanitizer {
     kind: SseKind,
     include_usage: bool,
+    allowed_tools: Vec<String>,
+    tool_call_names: std::collections::BTreeMap<u64, String>,
     pending: Zeroizing<Vec<u8>>,
     usage: Option<UpstreamUsage>,
     emitted: usize,
@@ -62,10 +66,12 @@ pub(crate) struct SseSanitizer {
 impl SseSanitizer {
     /// Starts a sanitizer for one stream. A `false` `include_usage` strips usage-only frames
     /// and the `usage` field from the client stream. Usage is still recorded for settlement.
-    pub(crate) fn new(kind: SseKind, include_usage: bool) -> Self {
+    pub(crate) fn new(kind: SseKind, include_usage: bool, allowed_tools: Vec<String>) -> Self {
         Self {
             kind,
             include_usage,
+            allowed_tools,
+            tool_call_names: std::collections::BTreeMap::new(),
             pending: Zeroizing::new(Vec::new()),
             usage: None,
             emitted: 0,
@@ -178,7 +184,13 @@ impl SseSanitizer {
             return Err(SseError::UpstreamErrorEvent);
         }
         let mut usage = self.usage;
-        let mut sanitized = ZeroizingValue(sanitize_chunk(self.kind, object, &mut usage)?);
+        let mut sanitized = ZeroizingValue(sanitize_chunk(
+            self.kind,
+            object,
+            &mut usage,
+            &self.allowed_tools,
+            &mut self.tool_call_names,
+        )?);
         self.usage = usage;
         let usage_only = sanitized
             .get("choices")
@@ -229,6 +241,8 @@ fn sanitize_chunk(
     kind: SseKind,
     object: &Map<String, Value>,
     usage: &mut Option<UpstreamUsage>,
+    allowed_tools: &[String],
+    tool_call_names: &mut std::collections::BTreeMap<u64, String>,
 ) -> Result<Value, SseError> {
     let mut out = Map::new();
     for key in ["id", "object", "model"] {
@@ -248,7 +262,12 @@ fn sanitize_chunk(
     }
     let mut sanitized = Vec::with_capacity(choices.len());
     for choice in choices {
-        sanitized.push(sanitize_choice(kind, choice)?);
+        sanitized.push(sanitize_choice(
+            kind,
+            choice,
+            allowed_tools,
+            tool_call_names,
+        )?);
     }
     out.insert("choices".to_string(), Value::Array(sanitized));
     if let Some(found) = object.get("usage").and_then(usage_from) {
@@ -258,7 +277,12 @@ fn sanitize_chunk(
     Ok(Value::Object(out))
 }
 
-fn sanitize_choice(kind: SseKind, choice: &Value) -> Result<Value, SseError> {
+fn sanitize_choice(
+    kind: SseKind,
+    choice: &Value,
+    allowed_tools: &[String],
+    tool_call_names: &mut std::collections::BTreeMap<u64, String>,
+) -> Result<Value, SseError> {
     let obj = choice.as_object().ok_or(SseError::Malformed)?;
     let index = obj.get("index").and_then(Value::as_u64).unwrap_or(0);
     let finish_reason = obj.get("finish_reason").and_then(Value::as_str);
@@ -271,9 +295,40 @@ fn sanitize_choice(kind: SseKind, choice: &Value) -> Result<Value, SseError> {
             };
             let role = delta.and_then(|d| d.get("role")).and_then(Value::as_str);
             let content = delta.and_then(|d| d.get("content")).and_then(Value::as_str);
+            let mut delta_out = Map::new();
+            delta_out.insert(
+                "role".to_string(),
+                role.map_or(Value::Null, |r| Value::String(r.to_string())),
+            );
+            delta_out.insert(
+                "content".to_string(),
+                content.map_or(Value::Null, |c| Value::String(c.to_string())),
+            );
+            if let Some(raw_calls) = delta
+                .and_then(|d| d.get("tool_calls"))
+                .and_then(Value::as_array)
+            {
+                if allowed_tools.is_empty() && !raw_calls.is_empty() {
+                    return Err(SseError::Malformed);
+                }
+                if raw_calls.len() > MAX_STREAM_TOOL_CALLS {
+                    return Err(SseError::Malformed);
+                }
+                let mut sanitized_calls = Vec::with_capacity(raw_calls.len());
+                for raw_call in raw_calls {
+                    sanitized_calls.push(sanitize_delta_tool_call(
+                        raw_call,
+                        allowed_tools,
+                        tool_call_names,
+                    )?);
+                }
+                if !sanitized_calls.is_empty() {
+                    delta_out.insert("tool_calls".to_string(), Value::Array(sanitized_calls));
+                }
+            }
             Ok(json!({
                 "index": index,
-                "delta": { "role": role, "content": content },
+                "delta": Value::Object(delta_out),
                 "finish_reason": finish_reason,
             }))
         }
@@ -286,6 +341,53 @@ fn sanitize_choice(kind: SseKind, choice: &Value) -> Result<Value, SseError> {
             }))
         }
     }
+}
+
+fn sanitize_delta_tool_call(
+    call: &Value,
+    allowed_tools: &[String],
+    tool_call_names: &mut std::collections::BTreeMap<u64, String>,
+) -> Result<Value, SseError> {
+    let obj = call.as_object().ok_or(SseError::Malformed)?;
+    let index = obj
+        .get("index")
+        .and_then(Value::as_u64)
+        .ok_or(SseError::Malformed)?;
+    if index >= u64::try_from(MAX_STREAM_TOOL_CALLS).unwrap_or(64) {
+        return Err(SseError::Malformed);
+    }
+    let mut out = Map::new();
+    out.insert("index".to_string(), Value::from(index));
+    if let Some(id) = obj.get("id").and_then(Value::as_str) {
+        out.insert("id".to_string(), Value::String(id.to_string()));
+    }
+    if let Some(kind) = obj.get("type").and_then(Value::as_str) {
+        if kind != "function" {
+            return Err(SseError::Malformed);
+        }
+        out.insert("type".to_string(), Value::String("function".to_string()));
+    }
+    if let Some(func) = obj.get("function").and_then(Value::as_object) {
+        let mut func_out = Map::new();
+        if let Some(name_chunk) = func.get("name").and_then(Value::as_str) {
+            let acc = tool_call_names.entry(index).or_default();
+            acc.push_str(name_chunk);
+            if !allowed_tools
+                .iter()
+                .any(|allowed| allowed.starts_with(acc.as_str()))
+            {
+                return Err(SseError::Malformed);
+            }
+            func_out.insert("name".to_string(), Value::String(name_chunk.to_string()));
+        }
+        if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+            func_out.insert("arguments".to_string(), Value::String(args.to_string()));
+        }
+        if !func_out.is_empty() {
+            out.insert("function".to_string(), Value::Object(func_out));
+        }
+    }
+    Ok(Value::Object(out))
 }
 
 /// Fixed, content-free error event emitted in place of any upstream failure.
@@ -310,7 +412,7 @@ mod tests {
         include_usage: bool,
         chunks: &[&[u8]],
     ) -> (Result<(), SseError>, Vec<u8>, SseSanitizer) {
-        let mut sanitizer = SseSanitizer::new(kind, include_usage);
+        let mut sanitizer = SseSanitizer::new(kind, include_usage, Vec::new());
         let mut frames = VecDeque::new();
         let mut result = Ok(());
         for chunk in chunks {
@@ -481,7 +583,7 @@ data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}
 
     #[test]
     fn unfinished_frame_is_refused_before_the_buffer_grows_past_the_bound() {
-        let mut sanitizer = SseSanitizer::new(SseKind::Chat, true);
+        let mut sanitizer = SseSanitizer::new(SseKind::Chat, true, Vec::new());
         let mut frames = VecDeque::new();
         let chunk = vec![b'a'; MAX_SSE_FRAME_BYTES];
         assert_eq!(sanitizer.push(&chunk, &mut frames), Ok(()));
@@ -510,7 +612,7 @@ data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}
             "a".repeat(60 * 1024)
         );
         let bytes = frame.as_bytes();
-        let mut sanitizer = SseSanitizer::new(SseKind::Chat, true);
+        let mut sanitizer = SseSanitizer::new(SseKind::Chat, true, Vec::new());
         let mut frames = VecDeque::new();
         let mut refused = None;
         for count in 0..400 {
@@ -545,5 +647,30 @@ data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}
             receipt,
             b"event: oags_receipt\ndata: {\"seq\":1}\n\n".to_vec()
         );
+    }
+
+    #[test]
+    fn chat_delta_tool_calls_are_allowlisted_and_extra_fields_dropped() {
+        let frame = b"data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"extra\":\"drop\",\"function\":{\"name\":\"run_sql\",\"arguments\":\"{\\\"sql\\\":\",\"leaked\":\"drop\"}}]},\"finish_reason\":null}]}\n\n";
+        let mut sanitizer = SseSanitizer::new(SseKind::Chat, true, vec!["run_sql".to_string()]);
+        let mut frames = VecDeque::new();
+        assert_eq!(sanitizer.push(frame, &mut frames), Ok(()));
+        let out: Vec<u8> = frames.into_iter().flat_map(|f| f.to_vec()).collect();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\"tool_calls\""));
+        assert!(text.contains("\"call_1\""));
+        assert!(text.contains("\"run_sql\""));
+        assert!(!text.contains("\"extra\""));
+        assert!(!text.contains("\"leaked\""));
+
+        // Undeclared tool name and out-of-bounds index must fail closed.
+        let mut no_tools = SseSanitizer::new(SseKind::Chat, true, Vec::new());
+        let mut f2 = VecDeque::new();
+        assert_eq!(no_tools.push(frame, &mut f2), Err(SseError::Malformed));
+
+        let bad_idx = b"data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":999,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"run_sql\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n";
+        let mut s_idx = SseSanitizer::new(SseKind::Chat, true, vec!["run_sql".to_string()]);
+        let mut f3 = VecDeque::new();
+        assert_eq!(s_idx.push(bad_idx, &mut f3), Err(SseError::Malformed));
     }
 }

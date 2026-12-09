@@ -102,6 +102,7 @@ pub(crate) fn plan_embedding(
         fields,
         shape: Shape::Embedding { inputs, dimensions },
         include_usage: false,
+        allowed_tools: Vec::new(),
     })
 }
 

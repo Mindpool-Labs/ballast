@@ -5,6 +5,17 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0]
+
+### Added
+- **OpenAI Tool Calling on `/v1/chat/completions` (Non-Streaming & SSE Streaming):**
+  - Strictly allowlisted `tools` (max 64 tools, zero-allocation <= 128 KiB byte check, max JSON nesting depth 16), `tool_choice` (`"none" | "auto" | "required"` or declared named function), `parallel_tool_calls`, `role: "tool"` with `tool_call_id`, and assistant `tool_calls` (all bytes counted against OAGS prompt byte and token budgets; redacted `Debug` implementations).
+  - Non-streaming `message.tool_calls` and streaming SSE `delta.tool_calls` allowlisted sanitization stripping all unknown upstream fields.
+- **Production Deployment Kit (`deploy/`):**
+  - Hardened systemd units (`ballast.service`, `ballast-gpu-collector.service`, swap-free `ramfs` `ballast-ram-weights.mount`, and `ballast.env.example`).
+  - Hardened Kubernetes Deployment, Service, and NetworkPolicy (`deploy/kubernetes/ballast-deployment.yaml`) implementing the zero-network-Python UDS sidecar pattern.
+  - Production deployment and offline PKI/CRL/TeePolicy/ledger verification runbook (`deploy/README.md`).
+
 ## [0.5.0]
 
 ### Added

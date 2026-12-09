@@ -648,11 +648,21 @@ async fn forward(state: Arc<ProxyState>, dispatch: Dispatch) -> Response {
             StreamRequest {
                 kind,
                 include_usage,
+                allowed_tools: plan.allowed_tools,
                 delivery,
             },
         );
     }
-    complete_response(&state, settlement, response, &request_id, shape, delivery).await
+    complete_response(
+        &state,
+        settlement,
+        response,
+        &request_id,
+        shape,
+        &plan.allowed_tools,
+        delivery,
+    )
+    .await
 }
 
 /// Non-streaming path: reads, sanitizes, settles, and returns one response.
@@ -662,6 +672,7 @@ async fn complete_response(
     response: hyper::Response<hyper::body::Incoming>,
     request_id: &str,
     shape: Shape,
+    allowed_tools: &[String],
     delivery: Delivery,
 ) -> Response {
     let collected = timeout(
@@ -670,7 +681,7 @@ async fn complete_response(
     )
     .await;
     let sanitized = match collected {
-        Ok(Ok(bytes)) => match sanitize_non_stream(shape, &bytes) {
+        Ok(Ok(bytes)) => match sanitize_non_stream(shape, allowed_tools, &bytes) {
             Ok(sanitized) => sanitized,
             Err(_) => {
                 return upstream_failure(settlement, StatusCode::BAD_GATEWAY, request_id).await
@@ -752,6 +763,7 @@ async fn complete_response(
 struct StreamRequest {
     kind: crate::sse::SseKind,
     include_usage: bool,
+    allowed_tools: Vec<String>,
     delivery: Delivery,
 }
 
@@ -767,6 +779,7 @@ fn stream_response(
     let StreamRequest {
         kind,
         include_usage,
+        allowed_tools,
         delivery,
     } = request;
     let (sealer, hpke_headers) = match delivery {
@@ -796,6 +809,7 @@ fn stream_response(
     let setup = StreamSetup {
         kind,
         include_usage,
+        allowed_tools,
         idle_timeout: state.upstream.timeout(),
         settlement,
         permit,

@@ -7,16 +7,26 @@ use crate::json_guard::ZeroizingValue;
 use crate::route::{Plan, Route, Shape};
 use crate::ProxyError;
 use ballast_core::schema::{
-    parse_json_no_duplicate_keys, ChatCompletionRequestV1, ChatMessageRole, OagsInferenceGrantV1,
-    ResponseFormatV1, StreamOptionsV1,
+    parse_json_no_duplicate_keys, ChatCompletionRequestV1, ChatMessage, ChatMessageRole,
+    OagsInferenceGrantV1, ResponseFormatV1, StreamOptionsV1, ToolChoiceV1, ToolDefinitionV1,
 };
 
 /// Maximum serialized byte size of an inbound `response_format` object (32 KiB).
 const MAX_RESPONSE_FORMAT_BYTES: usize = 32 * 1024;
-/// Maximum JSON nesting depth allowed inside `response_format.json_schema.schema`.
+/// Maximum JSON nesting depth allowed inside `response_format.json_schema.schema` and tool parameters.
 const MAX_RESPONSE_FORMAT_DEPTH: usize = 16;
-/// Maximum byte length of `response_format.json_schema.name`.
+/// Maximum byte length of `response_format.json_schema.name` and tool function names.
 const MAX_SCHEMA_NAME_BYTES: usize = 64;
+/// Maximum number of tool definitions accepted per chat request.
+const MAX_TOOLS_COUNT: usize = 64;
+/// Maximum serialized byte size of the `tools` array (128 KiB).
+const MAX_TOOLS_BYTES: usize = 128 * 1024;
+/// Maximum number of `tool_calls` allowed on one inbound assistant message.
+const MAX_TOOL_CALLS_PER_MESSAGE: usize = 32;
+/// Maximum byte length of a `tool_call_id` or `tool_calls[].id`.
+const MAX_TOOL_CALL_ID_BYTES: usize = 128;
+/// Maximum number of `tool_calls` retained when sanitizing an upstream assistant message.
+const MAX_SANITIZED_TOOL_CALLS: usize = 64;
 use ballast_core::{backend_isolation_mode, BackendIsolationMode, BackendKind};
 use ballast_crypto::keys::{derive_cache_salt, BootSecret};
 use serde_json::{json, Map, Value};
@@ -51,6 +61,7 @@ pub(crate) enum PlanRejection {
 /// # Errors
 /// Returns [`PlanRejection::Invalid`] for an empty message list, a zero cap, a non-finite
 /// sampling value, or a prompt bound that exceeds the grant.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn plan_chat(
     req: ChatCompletionRequestV1,
     grant: &OagsInferenceGrantV1,
@@ -71,13 +82,53 @@ pub(crate) fn plan_chat(
         }
         None => (None, 0),
     };
-    let content_bytes: usize = req.messages.iter().fold(response_format_bytes, |acc, m| {
-        acc.saturating_add(m.content.len())
-    });
+    let (tools_value, tools_bytes) = match req.tools.as_deref() {
+        Some(tools) => {
+            let (val, len) = validate_tools(tools)?;
+            (Some(val), len)
+        }
+        None => (None, 0),
+    };
+    let (tool_choice_value, tool_choice_bytes) = match req.tool_choice.as_ref() {
+        Some(choice) => {
+            let (val, len) = validate_tool_choice(choice, req.tools.as_deref())?;
+            (Some(val), len)
+        }
+        None => (None, 0),
+    };
+    let allowed_tools = compute_allowed_tools(req.tools.as_deref(), req.tool_choice.as_ref());
+    if req.parallel_tool_calls.is_some()
+        && req
+            .tools
+            .as_deref()
+            .is_none_or(<[ToolDefinitionV1]>::is_empty)
+    {
+        return Err(PlanRejection::Invalid(
+            "parallel_tool_calls requires non-empty tools",
+        ));
+    }
+
+    let mut sanitized_messages = Vec::with_capacity(req.messages.len());
+    let mut message_bytes: usize = 0;
+    let mut framing_units: usize = req.messages.len();
+    for msg in &req.messages {
+        let (msg_val, msg_len, msg_calls) = validate_and_serialize_message(msg)?;
+        message_bytes = message_bytes.saturating_add(msg_len);
+        framing_units = framing_units.saturating_add(msg_calls);
+        sanitized_messages.push(msg_val);
+    }
+    if let Some(tools) = req.tools.as_deref() {
+        framing_units = framing_units.saturating_add(tools.len());
+    }
+
+    let extra_bytes = response_format_bytes
+        .saturating_add(tools_bytes)
+        .saturating_add(tool_choice_bytes);
+    let content_bytes = message_bytes.saturating_add(extra_bytes);
     if content_bytes > limits.max_prompt_bytes {
         return Err(PlanRejection::Invalid("prompt exceeds the byte limit"));
     }
-    let prompt_bound = prompt_upper_bound(&req, response_format_bytes, limits)
+    let prompt_bound = prompt_upper_bound(framing_units, content_bytes, limits)
         .filter(|bound| *bound <= grant.max_prompt_tokens)
         .ok_or(PlanRejection::Invalid("prompt exceeds grant prompt budget"))?;
     let reserved = prompt_bound
@@ -88,15 +139,7 @@ pub(crate) fn plan_chat(
     let include_usage = client_includes_usage(req.stream_options);
     let mut fields = Map::new();
     fields.insert("model".to_string(), Value::String(req.model.clone()));
-    fields.insert(
-        "messages".to_string(),
-        Value::Array(
-            req.messages
-                .iter()
-                .map(|m| json!({ "role": role_name(m.role), "content": m.content }))
-                .collect(),
-        ),
-    );
+    fields.insert("messages".to_string(), Value::Array(sanitized_messages));
     fields.insert("max_tokens".to_string(), Value::from(effective));
     fields.insert("stream".to_string(), Value::Bool(stream));
     if stream {
@@ -117,6 +160,15 @@ pub(crate) fn plan_chat(
     if let Some(response_format) = response_format_value {
         fields.insert("response_format".to_string(), response_format);
     }
+    if let Some(tools) = tools_value {
+        fields.insert("tools".to_string(), tools);
+    }
+    if let Some(tool_choice) = tool_choice_value {
+        fields.insert("tool_choice".to_string(), tool_choice);
+    }
+    if let Some(parallel) = req.parallel_tool_calls {
+        fields.insert("parallel_tool_calls".to_string(), Value::Bool(parallel));
+    }
     if let Some(stop) = req.stop {
         fields.insert(
             "stop".to_string(),
@@ -130,6 +182,7 @@ pub(crate) fn plan_chat(
         fields,
         shape: Shape::Chat,
         include_usage,
+        allowed_tools,
     })
 }
 
@@ -237,17 +290,193 @@ fn check_json_depth(root: &Value, max_depth: usize) -> Result<(), PlanRejection>
     Ok(())
 }
 
+fn is_valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_SCHEMA_NAME_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_tool_call_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_TOOL_CALL_ID_BYTES
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn validate_tools(tools: &[ToolDefinitionV1]) -> Result<(Value, usize), PlanRejection> {
+    if tools.is_empty() || tools.len() > MAX_TOOLS_COUNT {
+        return Err(PlanRejection::Invalid(
+            "tools must contain 1 to 64 definitions",
+        ));
+    }
+    let mut counter = BoundedByteCounter {
+        count: 0,
+        limit: MAX_TOOLS_BYTES,
+    };
+    serde_json::to_writer(&mut counter, tools)
+        .map_err(|_| PlanRejection::Invalid("tools exceeds byte limit"))?;
+    let serialized_len = counter.count;
+
+    for tool in tools {
+        if !is_valid_tool_name(&tool.function.name) {
+            return Err(PlanRejection::Invalid("invalid tool function name"));
+        }
+        if let Some(params) = tool.function.parameters.as_ref() {
+            if !params.is_object() {
+                return Err(PlanRejection::Invalid(
+                    "tool function.parameters must be a JSON object",
+                ));
+            }
+            check_json_depth(params, MAX_RESPONSE_FORMAT_DEPTH)?;
+        }
+    }
+    let value = serde_json::to_value(tools)
+        .map_err(|_| PlanRejection::Invalid("tools serialization failed"))?;
+    Ok((value, serialized_len))
+}
+
+fn validate_tool_choice(
+    choice: &ToolChoiceV1,
+    tools: Option<&[ToolDefinitionV1]>,
+) -> Result<(Value, usize), PlanRejection> {
+    let Some(tools) = tools.filter(|t| !t.is_empty()) else {
+        return Err(PlanRejection::Invalid(
+            "tool_choice requires non-empty tools",
+        ));
+    };
+    if let ToolChoiceV1::Named(named) = choice {
+        if !is_valid_tool_name(&named.function.name) {
+            return Err(PlanRejection::Invalid("invalid tool_choice function name"));
+        }
+        if !tools.iter().any(|t| t.function.name == named.function.name) {
+            return Err(PlanRejection::Invalid(
+                "tool_choice function name is not declared in tools",
+            ));
+        }
+    }
+    let mut counter = BoundedByteCounter {
+        count: 0,
+        limit: 512,
+    };
+    serde_json::to_writer(&mut counter, choice)
+        .map_err(|_| PlanRejection::Invalid("tool_choice exceeds byte limit"))?;
+    let val = serde_json::to_value(choice)
+        .map_err(|_| PlanRejection::Invalid("tool_choice serialization failed"))?;
+    Ok((val, counter.count))
+}
+
+fn compute_allowed_tools(
+    tools: Option<&[ToolDefinitionV1]>,
+    choice: Option<&ToolChoiceV1>,
+) -> Vec<String> {
+    use ballast_core::schema::ToolChoiceModeV1;
+    let Some(tools) = tools.filter(|t| !t.is_empty()) else {
+        return Vec::new();
+    };
+    match choice {
+        Some(ToolChoiceV1::Mode(ToolChoiceModeV1::None)) => Vec::new(),
+        Some(ToolChoiceV1::Named(named)) => vec![named.function.name.clone()],
+        _ => tools.iter().map(|t| t.function.name.clone()).collect(),
+    }
+}
+
+fn validate_and_serialize_message(
+    msg: &ChatMessage,
+) -> Result<(Value, usize, usize), PlanRejection> {
+    let mut bytes: usize = 0;
+    if let Some(name) = msg.name.as_deref() {
+        if !is_valid_tool_name(name) {
+            return Err(PlanRejection::Invalid("invalid message name"));
+        }
+        bytes = bytes.saturating_add(name.len());
+    }
+    match msg.role {
+        ChatMessageRole::System | ChatMessageRole::User => {
+            if msg.content.is_none() || msg.tool_call_id.is_some() || msg.tool_calls.is_some() {
+                return Err(PlanRejection::Invalid(
+                    "system/user messages require content and disallow tool fields",
+                ));
+            }
+        }
+        ChatMessageRole::Tool => {
+            let Some(id) = msg.tool_call_id.as_deref() else {
+                return Err(PlanRejection::Invalid("tool messages require tool_call_id"));
+            };
+            if !is_valid_tool_call_id(id) || msg.content.is_none() || msg.tool_calls.is_some() {
+                return Err(PlanRejection::Invalid("invalid tool message fields"));
+            }
+            bytes = bytes.saturating_add(id.len());
+        }
+        ChatMessageRole::Assistant => {
+            if msg.tool_call_id.is_some() {
+                return Err(PlanRejection::Invalid(
+                    "assistant messages cannot carry tool_call_id",
+                ));
+            }
+            let has_calls = msg.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
+            if msg.content.is_none() && !has_calls {
+                return Err(PlanRejection::Invalid(
+                    "assistant messages require content or non-empty tool_calls",
+                ));
+            }
+            if let Some(calls) = msg.tool_calls.as_ref() {
+                if calls.len() > MAX_TOOL_CALLS_PER_MESSAGE {
+                    return Err(PlanRejection::Invalid("too many tool_calls in message"));
+                }
+                for call in calls {
+                    if !is_valid_tool_call_id(&call.id) || !is_valid_tool_name(&call.function.name)
+                    {
+                        return Err(PlanRejection::Invalid("invalid assistant tool_call"));
+                    }
+                    bytes = bytes
+                        .saturating_add(call.id.len())
+                        .saturating_add(call.function.name.len())
+                        .saturating_add(call.function.arguments.len());
+                }
+            }
+        }
+    }
+    if let Some(content) = msg.content.as_deref() {
+        bytes = bytes.saturating_add(content.len());
+    }
+    let mut obj = Map::new();
+    obj.insert(
+        "role".to_string(),
+        Value::String(role_name(msg.role).to_string()),
+    );
+    match msg.content.as_deref() {
+        Some(text) => {
+            obj.insert("content".to_string(), Value::String(text.to_string()));
+        }
+        None => {
+            obj.insert("content".to_string(), Value::Null);
+        }
+    }
+    if let Some(id) = msg.tool_call_id.as_deref() {
+        obj.insert("tool_call_id".to_string(), Value::String(id.to_string()));
+    }
+    if let Some(name) = msg.name.as_deref() {
+        obj.insert("name".to_string(), Value::String(name.to_string()));
+    }
+    if let Some(calls) = msg.tool_calls.as_ref() {
+        let calls_val = serde_json::to_value(calls)
+            .map_err(|_| PlanRejection::Invalid("tool_calls serialization failed"))?;
+        obj.insert("tool_calls".to_string(), calls_val);
+    }
+    let call_count = msg.tool_calls.as_ref().map_or(0, Vec::len);
+    Ok((Value::Object(obj), bytes, call_count))
+}
+
 fn prompt_upper_bound(
-    req: &ChatCompletionRequestV1,
-    extra_bytes: usize,
+    message_count: usize,
+    total_content_bytes: usize,
     limits: PromptLimits,
 ) -> Option<u64> {
-    let mut content_bytes: u64 = u64::try_from(extra_bytes).ok()?;
-    for message in &req.messages {
-        let len = u64::try_from(message.content.len()).ok()?;
-        content_bytes = content_bytes.checked_add(len)?;
-    }
-    let count = u64::try_from(req.messages.len()).ok()?;
+    let content_bytes = u64::try_from(total_content_bytes).ok()?;
+    let count = u64::try_from(message_count).ok()?;
     let per_message = count.checked_mul(limits.per_message)?;
     content_bytes
         .checked_add(per_message)?
@@ -265,6 +494,7 @@ const fn role_name(role: ChatMessageRole) -> &'static str {
         ChatMessageRole::System => "system",
         ChatMessageRole::User => "user",
         ChatMessageRole::Assistant => "assistant",
+        ChatMessageRole::Tool => "tool",
     }
 }
 
@@ -311,7 +541,10 @@ pub(crate) struct SanitizeRejection;
 /// # Errors
 /// Returns [`SanitizeRejection`] when the body is not strict JSON, is an error object, or
 /// has the wrong shape.
-pub(crate) fn sanitize_completion(bytes: &[u8]) -> Result<SanitizedBody, SanitizeRejection> {
+pub(crate) fn sanitize_completion(
+    bytes: &[u8],
+    allowed_tools: &[String],
+) -> Result<SanitizedBody, SanitizeRejection> {
     let value = ZeroizingValue(
         parse_json_no_duplicate_keys::<Value>(bytes).map_err(|_| SanitizeRejection)?,
     );
@@ -330,8 +563,10 @@ pub(crate) fn sanitize_completion(bytes: &[u8]) -> Result<SanitizedBody, Sanitiz
         .get("choices")
         .and_then(Value::as_array)
         .ok_or(SanitizeRejection)?;
-    let sanitized_choices: Vec<Value> =
-        choices.iter().filter_map(sanitize_message_choice).collect();
+    let mut sanitized_choices = Vec::with_capacity(choices.len());
+    for choice in choices {
+        sanitized_choices.push(sanitize_message_choice(choice, allowed_tools)?);
+    }
     out.insert("choices".to_string(), Value::Array(sanitized_choices));
     let usage = object.get("usage").and_then(usage_from);
     if let Some(found) = usage {
@@ -342,18 +577,82 @@ pub(crate) fn sanitize_completion(bytes: &[u8]) -> Result<SanitizedBody, Sanitiz
     Ok(SanitizedBody { body, usage })
 }
 
-fn sanitize_message_choice(choice: &Value) -> Option<Value> {
-    let obj = choice.as_object()?;
+fn sanitize_message_choice(
+    choice: &Value,
+    allowed_tools: &[String],
+) -> Result<Value, SanitizeRejection> {
+    let obj = choice.as_object().ok_or(SanitizeRejection)?;
     let index = obj.get("index").and_then(Value::as_u64).unwrap_or(0);
     let message = obj.get("message").and_then(Value::as_object);
     let role = message.and_then(|m| m.get("role")).and_then(Value::as_str);
     let content = message
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str);
-    Some(json!({
+    let mut msg_out = Map::new();
+    msg_out.insert(
+        "role".to_string(),
+        role.map_or(Value::Null, |r| Value::String(r.to_string())),
+    );
+    msg_out.insert(
+        "content".to_string(),
+        content.map_or(Value::Null, |c| Value::String(c.to_string())),
+    );
+    if let Some(raw_calls) = message
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(Value::as_array)
+    {
+        if !raw_calls.is_empty() && allowed_tools.is_empty() {
+            return Err(SanitizeRejection);
+        }
+        if raw_calls.len() > MAX_SANITIZED_TOOL_CALLS {
+            return Err(SanitizeRejection);
+        }
+        let mut sanitized_calls = Vec::with_capacity(raw_calls.len());
+        for raw_call in raw_calls {
+            sanitized_calls.push(sanitize_tool_call(raw_call, allowed_tools)?);
+        }
+        if !sanitized_calls.is_empty() {
+            msg_out.insert("tool_calls".to_string(), Value::Array(sanitized_calls));
+        }
+    }
+    Ok(json!({
         "index": index,
-        "message": { "role": role, "content": content },
+        "message": Value::Object(msg_out),
         "finish_reason": obj.get("finish_reason").and_then(Value::as_str),
+    }))
+}
+
+fn sanitize_tool_call(call: &Value, allowed_tools: &[String]) -> Result<Value, SanitizeRejection> {
+    let obj = call.as_object().ok_or(SanitizeRejection)?;
+    if obj.get("type").and_then(Value::as_str) != Some("function") {
+        return Err(SanitizeRejection);
+    }
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or(SanitizeRejection)?;
+    let func = obj
+        .get("function")
+        .and_then(Value::as_object)
+        .ok_or(SanitizeRejection)?;
+    let name = func
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(SanitizeRejection)?;
+    if !allowed_tools.iter().any(|allowed| allowed == name) {
+        return Err(SanitizeRejection);
+    }
+    let arguments = func
+        .get("arguments")
+        .and_then(Value::as_str)
+        .ok_or(SanitizeRejection)?;
+    Ok(json!({
+        "id": id,
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": arguments,
+        }
     }))
 }
 
@@ -409,7 +708,10 @@ mod tests {
             model: "m".to_string(),
             messages: vec![ChatMessage {
                 role: ChatMessageRole::User,
-                content: content.to_string(),
+                content: Some(content.to_string()),
+                tool_call_id: None,
+                tool_calls: None,
+                name: None,
             }],
             max_tokens: None,
             max_completion_tokens: None,
@@ -417,6 +719,9 @@ mod tests {
             top_p: None,
             seed: None,
             response_format: None,
+            tools: None,
+            tool_choice: None,
+            parallel_tool_calls: None,
             stream: None,
             stream_options: None,
             stop: None,
@@ -514,7 +819,7 @@ mod tests {
     #[test]
     fn completion_sanitizer_drops_extra_fields_and_reads_usage() -> Result<(), SanitizeRejection> {
         let raw = br#"{"id":"c","object":"chat.completion","created":7,"model":"m","system_fingerprint":"fp","choices":[{"index":0,"message":{"role":"assistant","content":"ok","refusal":null},"finish_reason":"stop","logprobs":{"x":1}}],"usage":{"prompt_tokens":4,"completion_tokens":2,"extra":1}}"#;
-        let done = sanitize_completion(raw)?;
+        let done = sanitize_completion(raw, &[])?;
         let text = String::from_utf8_lossy(&done.body).to_string();
         assert!(!text.contains("system_fingerprint"));
         assert!(!text.contains("logprobs"));
@@ -532,9 +837,9 @@ mod tests {
 
     #[test]
     fn completion_error_objects_and_duplicate_keys_are_refused() {
-        assert!(sanitize_completion(br#"{"error":{"message":"x"}}"#).is_err());
-        assert!(sanitize_completion(br#"{"choices":[],"choices":[]}"#).is_err());
-        assert!(sanitize_completion(br#"{"id":"no-choices"}"#).is_err());
+        assert!(sanitize_completion(br#"{"error":{"message":"x"}}"#, &[]).is_err());
+        assert!(sanitize_completion(br#"{"choices":[],"choices":[]}"#, &[]).is_err());
+        assert!(sanitize_completion(br#"{"id":"no-choices"}"#, &[]).is_err());
     }
 
     #[test]
@@ -615,6 +920,87 @@ mod tests {
             parse_json_no_duplicate_keys::<ResponseFormatV1>(br#"{"type":"json_object"}"#).is_ok()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn tool_calling_request_and_response_sanitization_are_fail_closed() -> Result<(), PlanRejection>
+    {
+        use ballast_core::schema::{
+            ChatToolCallFunctionV1, ChatToolCallV1, ToolChoiceFunctionNameV1, ToolChoiceNamedV1,
+            ToolChoiceV1, ToolDefinitionV1, ToolFunctionSpecV1, ToolTypeV1,
+        };
+
+        let mut req = request("query sales");
+        req.messages.push(ChatMessage {
+            role: ChatMessageRole::Assistant,
+            content: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![ChatToolCallV1 {
+                id: "call_1".to_string(),
+                kind: ToolTypeV1::Function,
+                function: ChatToolCallFunctionV1 {
+                    name: "run_sql".to_string(),
+                    arguments: "{\"sql\":\"SELECT 1\"}".to_string(),
+                },
+            }]),
+            name: None,
+        });
+        req.messages.push(ChatMessage {
+            role: ChatMessageRole::Tool,
+            content: Some("{\"rows\":[[1]]}".to_string()),
+            tool_call_id: Some("call_1".to_string()),
+            tool_calls: None,
+            name: Some("run_sql".to_string()),
+        });
+        req.tools = Some(vec![ToolDefinitionV1 {
+            kind: ToolTypeV1::Function,
+            function: ToolFunctionSpecV1 {
+                name: "run_sql".to_string(),
+                description: Some("Execute read-only SQL".to_string()),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": { "sql": { "type": "string" } }
+                })),
+                strict: Some(true),
+            },
+        }]);
+        req.tool_choice = Some(ToolChoiceV1::Named(ToolChoiceNamedV1 {
+            kind: ToolTypeV1::Function,
+            function: ToolChoiceFunctionNameV1 {
+                name: "run_sql".to_string(),
+            },
+        }));
+        req.parallel_tool_calls = Some(false);
+
+        let plan = plan_chat(req.clone(), &grant(), LIMITS)?;
+        assert!(plan.fields.get("tools").is_some());
+        assert!(plan.fields.get("tool_choice").is_some());
+        assert_eq!(plan.fields.get("parallel_tool_calls"), Some(&json!(false)));
+
+        // Undeclared tool_choice must be rejected fail-closed.
+        let mut bad_choice = req;
+        bad_choice.tool_choice = Some(ToolChoiceV1::Named(ToolChoiceNamedV1 {
+            kind: ToolTypeV1::Function,
+            function: ToolChoiceFunctionNameV1 {
+                name: "undeclared_fn".to_string(),
+            },
+        }));
+        assert!(plan_chat(bad_choice, &grant(), LIMITS).is_err());
+
+        // Response sanitizer retains allowlisted tool_calls and strips unknown fields.
+        let upstream = br#"{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_9","type":"function","extra":"drop","function":{"name":"run_sql","arguments":"{}","secret":"drop"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+        let sanitized = sanitize_completion(upstream, &["run_sql".to_string()])
+            .map_err(|_| PlanRejection::Invalid("sanitize failed"))?;
+        let text = String::from_utf8_lossy(&sanitized.body);
+        assert!(text.contains("\"tool_calls\""));
+        assert!(text.contains("\"call_9\""));
+        assert!(!text.contains("\"extra\""));
+        assert!(!text.contains("\"secret\""));
+
+        // Undeclared tool calls (or tool_choice: none) must be rejected fail-closed.
+        assert!(sanitize_completion(upstream, &[]).is_err());
+        assert!(sanitize_completion(upstream, &["other_fn".to_string()]).is_err());
         Ok(())
     }
 }

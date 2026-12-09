@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Hardened systemd unit for `ballast-gpu-collector`.
+# Serves GPU SPDM attestation batches over a `0o600` Unix domain socket in
+# `/run/ballast-gpu/gpu-attest.sock`. Must run as the exact same UID as
+# `ballast.service` (enforced via Linux `SO_PEERCRED`).
+
+[Unit]
+Description=Ballast Confidential GPU SPDM Attestation Collector
+Documentation=https://github.com/Mindpool-Labs/ballast
+Before=ballast.service
+
+[Service]
+Type=simple
+User=ballast
+Group=ballast
+# Grant access to NVIDIA Confidential Computing device nodes (`/dev/nvidia*`).
+SupplementaryGroups=video render
+EnvironmentFile=/etc/ballast/gpu-collector.env
+
+# Creates `/run/ballast-gpu` owned by `ballast:ballast` with `0o700` permissions.
+RuntimeDirectory=ballast-gpu
+RuntimeDirectoryMode=0700
+UMask=0077
+
+# Process & filesystem hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/ballast-gpu
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitCORE=0
+
+KillMode=control-group
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=2
+
+ExecStart=/usr/local/bin/ballast-gpu-collector \
+  --socket-dir /run/ballast-gpu \
+  --helper-bin ${GPU_HELPER_BIN} \
+  --helper-sha256 ${GPU_HELPER_SHA256} \
+  --helper-timeout-ms 3500
+
+[Install]
+WantedBy=multi-user.target

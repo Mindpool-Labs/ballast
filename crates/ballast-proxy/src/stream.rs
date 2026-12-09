@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 pub(crate) struct StreamSetup {
     pub(crate) kind: SseKind,
     pub(crate) include_usage: bool,
+    pub(crate) allowed_tools: Vec<String>,
     pub(crate) idle_timeout: Duration,
     pub(crate) settlement: Settlement,
     pub(crate) permit: OwnedSemaphorePermit,
@@ -63,7 +64,7 @@ where
     pub(crate) fn new(body: B, setup: StreamSetup) -> Self {
         Self {
             body,
-            sanitizer: SseSanitizer::new(setup.kind, setup.include_usage),
+            sanitizer: SseSanitizer::new(setup.kind, setup.include_usage, setup.allowed_tools),
             frames: VecDeque::new(),
             sealer: setup.sealer,
             settlement: Some(setup.settlement),
@@ -325,6 +326,7 @@ mod tests {
         Ok(StreamSetup {
             kind,
             include_usage,
+            allowed_tools: Vec::new(),
             idle_timeout: Duration::from_secs(5),
             settlement,
             permit,

@@ -1431,21 +1431,197 @@ pub fn build_report_data_v3_transcript(
     Ok(out)
 }
 
-/// Allowlisted `OpenAI` chat message roles in Phase 1.
+/// Allowlisted `OpenAI` chat message roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatMessageRole {
     System,
     User,
     Assistant,
+    Tool,
 }
 
-/// Strict text-only `OpenAI` chat message (rejects multimodal arrays and unknown fields).
+/// Allowlisted tool type (`"function"` only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolTypeV1 {
+    Function,
+}
+
+/// Function call payload inside an assistant `tool_calls` entry.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatToolCallFunctionV1 {
+    pub name: String,
+    pub arguments: String,
+}
+
+impl Drop for ChatToolCallFunctionV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.name.zeroize();
+        self.arguments.zeroize();
+    }
+}
+
+impl fmt::Debug for ChatToolCallFunctionV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatToolCallFunctionV1")
+            .field("name", &"[REDACTED]")
+            .field("arguments", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// One tool call emitted by an assistant message in conversation history.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatToolCallV1 {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: ToolTypeV1,
+    pub function: ChatToolCallFunctionV1,
+}
+
+impl fmt::Debug for ChatToolCallV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatToolCallV1")
+            .field("id", &"[REDACTED]")
+            .field("kind", &self.kind)
+            .field("function", &self.function)
+            .finish()
+    }
+}
+
+/// Function specification inside an inbound `tools` array entry.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolFunctionSpecV1 {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+impl Drop for ToolFunctionSpecV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.name.zeroize();
+        if let Some(desc) = self.description.as_mut() {
+            desc.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for ToolFunctionSpecV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolFunctionSpecV1")
+            .field("name", &"[REDACTED]")
+            .field("strict", &self.strict)
+            .field("parameters", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// One allowlisted tool definition in `ChatCompletionRequestV1::tools`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDefinitionV1 {
+    #[serde(rename = "type")]
+    pub kind: ToolTypeV1,
+    pub function: ToolFunctionSpecV1,
+}
+
+impl fmt::Debug for ToolDefinitionV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolDefinitionV1")
+            .field("kind", &self.kind)
+            .field("function", &self.function)
+            .finish()
+    }
+}
+
+/// String mode variants for `tool_choice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoiceModeV1 {
+    None,
+    Auto,
+    Required,
+}
+
+/// Named function selector inside `tool_choice`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolChoiceFunctionNameV1 {
+    pub name: String,
+}
+
+impl fmt::Debug for ToolChoiceFunctionNameV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolChoiceFunctionNameV1")
+            .field("name", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Object form of `tool_choice` forcing one named function.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolChoiceNamedV1 {
+    #[serde(rename = "type")]
+    pub kind: ToolTypeV1,
+    pub function: ToolChoiceFunctionNameV1,
+}
+
+impl fmt::Debug for ToolChoiceNamedV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolChoiceNamedV1")
+            .field("kind", &self.kind)
+            .field("function", &self.function)
+            .finish()
+    }
+}
+
+/// Allowlisted `tool_choice` parameter (`"none" | "auto" | "required"` or named function).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolChoiceV1 {
+    Mode(ToolChoiceModeV1),
+    Named(ToolChoiceNamedV1),
+}
+
+/// Strict text & tool-call `OpenAI` chat message (rejects multimodal arrays and unknown fields).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatMessage {
     pub role: ChatMessageRole,
-    pub content: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ChatToolCallV1>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Drop for ChatMessage {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(content) = self.content.as_mut() {
+            content.zeroize();
+        }
+        if let Some(id) = self.tool_call_id.as_mut() {
+            id.zeroize();
+        }
+        if let Some(name) = self.name.as_mut() {
+            name.zeroize();
+        }
+    }
 }
 
 impl fmt::Debug for ChatMessage {
@@ -1453,7 +1629,12 @@ impl fmt::Debug for ChatMessage {
         f.debug_struct("ChatMessage")
             .field("role", &self.role)
             .field("content", &"[REDACTED]")
-            .finish()
+            .field("has_tool_call_id", &self.tool_call_id.is_some())
+            .field(
+                "tool_call_count",
+                &self.tool_calls.as_ref().map_or(0, Vec::len),
+            )
+            .finish_non_exhaustive()
     }
 }
 
@@ -1529,6 +1710,12 @@ pub struct ChatCompletionRequestV1 {
     pub seed: Option<i64>,
     #[serde(default)]
     pub response_format: Option<ResponseFormatV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolDefinitionV1>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoiceV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]

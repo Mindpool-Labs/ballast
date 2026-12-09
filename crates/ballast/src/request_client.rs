@@ -1345,12 +1345,18 @@ fn serialize_prompt_request(
             if let Some(sys) = system_prompt {
                 messages.push(ChatMessage {
                     role: ChatMessageRole::System,
-                    content: sys.to_owned(),
+                    content: Some(sys.to_owned()),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    name: None,
                 });
             }
             messages.push(ChatMessage {
                 role: ChatMessageRole::User,
-                content: prompt.to_owned(),
+                content: Some(prompt.to_owned()),
+                tool_call_id: None,
+                tool_calls: None,
+                name: None,
             });
             let req = ChatCompletionRequestV1 {
                 model,
@@ -1361,6 +1367,9 @@ fn serialize_prompt_request(
                 top_p: None,
                 seed: None,
                 response_format: None,
+                tools: None,
+                tool_choice: None,
+                parallel_tool_calls: None,
                 stream: stream.then_some(true),
                 stream_options,
                 stop: None,

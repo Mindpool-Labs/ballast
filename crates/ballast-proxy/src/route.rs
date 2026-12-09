@@ -145,6 +145,9 @@ pub(crate) struct Plan {
     pub(crate) shape: Shape,
     /// Whether the client receives usage frames. The proxy always requests usage upstream.
     pub(crate) include_usage: bool,
+    /// Declared tool function names permitted in upstream `tool_calls` (empty when tools are
+    /// absent or `tool_choice` is `"none"`).
+    pub(crate) allowed_tools: Vec<String>,
 }
 
 /// Validates the request against the grant and builds its upstream plan.
@@ -169,10 +172,11 @@ pub(crate) fn plan_request(
 /// Returns [`SanitizeRejection`] when the body does not match the shape.
 pub(crate) fn sanitize_non_stream(
     shape: Shape,
+    allowed_tools: &[String],
     bytes: &[u8],
 ) -> Result<SanitizedBody, SanitizeRejection> {
     match shape {
-        Shape::Chat => sanitize_completion(bytes),
+        Shape::Chat => sanitize_completion(bytes, allowed_tools),
         Shape::Completion { prompts } => sanitize_text_completion(bytes, prompts),
         Shape::Embedding { inputs, dimensions } => sanitize_embeddings(bytes, inputs, dimensions),
     }

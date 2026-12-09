@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Swap-free ramfs mount for Ballast RAM-only weight unsealing (`BLSTW01`).
+# Linux `ramfs` is never backed by swap or disk, matching Ballast's
+# `confidential-cpu` and `confidential-gpu` weight-confidentiality invariants.
+#
+# Installation note:
+#   systemd requires `.mount` unit filenames in `/etc/systemd/system/` to match
+#   the escaped `Where=` path (`systemd-escape -p --suffix=mount /run/ballast/ram-weights`):
+#     cp deploy/systemd/ballast-ram-weights.mount \
+#       /etc/systemd/system/run-ballast-ram\\x2dweights.mount
+
+[Unit]
+Description=Ballast Swap-Free RAM Weights Mount (ramfs)
+DefaultDependencies=no
+Before=local-fs.target ballast.service
+
+[Mount]
+What=ramfs
+Where=/run/ballast/ram-weights
+Type=ramfs
+Options=mode=0700,nosuid,nodev,noexec
+DirectoryMode=0700
+
+[Install]
+WantedBy=local-fs.target
