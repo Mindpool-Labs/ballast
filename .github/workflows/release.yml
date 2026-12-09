@@ -129,12 +129,11 @@ jobs:
         run: |
           set -euo pipefail
           export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src"
-          features_flag=()
           if [ "${{ matrix.fips }}" = "true" ]; then
-            features_flag=(--features fips)
+            cargo build --release --locked --features fips --bin ballast
+          else
+            cargo build --release --locked --bin ballast
           fi
-
-          cargo build --release --locked "${features_flag[@]}" --bin ballast
           mkdir -p dist
           cp target/release/ballast dist/ballast
 
