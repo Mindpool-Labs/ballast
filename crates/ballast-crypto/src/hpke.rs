@@ -860,17 +860,17 @@ mod tests {
 
     #[test]
     fn rfc9180_a1_base_mode_vector_matches() -> std::result::Result<(), Box<dyn Error>> {
-        let ske: [u8; 32] = hex_array(SKE_M)?;
-        let skr: [u8; 32] = hex_array(SKR_M)?;
-        let pke: [u8; 32] = hex_array(PKE_M)?;
-        let pkr: [u8; 32] = hex_array(PKR_M)?;
+        let ephemeral_secret: [u8; 32] = hex_array(SKE_M)?;
+        let recipient_secret: [u8; 32] = hex_array(SKR_M)?;
+        let ephemeral_public: [u8; 32] = hex_array(PKE_M)?;
+        let recipient_public: [u8; 32] = hex_array(PKR_M)?;
         let info = hex_vec(INFO)?;
 
-        assert_eq!(public_key_of(&ske)?, pke);
-        assert_eq!(public_key_of(&skr)?, pkr);
+        assert_eq!(public_key_of(&ephemeral_secret)?, ephemeral_public);
+        assert_eq!(public_key_of(&recipient_secret)?, recipient_public);
 
-        let setup = sender_setup(&ske, &pkr, &info)?;
-        assert_eq!(setup.enc, pke);
+        let setup = sender_setup(&ephemeral_secret, &recipient_public, &info)?;
+        assert_eq!(setup.enc, ephemeral_public);
         assert_eq!(&setup.shared_secret[..], &hex_vec(SHARED_SECRET)?[..]);
         assert_eq!(setup.context.key.as_slice(), hex_vec(KEY)?.as_slice());
         assert_eq!(
@@ -883,7 +883,7 @@ mod tests {
         let plaintext = hex_vec(PLAINTEXT)?;
         assert_eq!(sender.seal(&aad, &plaintext)?, hex_vec(CIPHERTEXT)?);
 
-        let mut recipient = recipient_setup(&pke, &skr, &info)?;
+        let mut recipient = recipient_setup(&ephemeral_public, &recipient_secret, &info)?;
         assert_eq!(
             recipient.open(&aad, &hex_vec(CIPHERTEXT)?)?.as_slice(),
             plaintext.as_slice()

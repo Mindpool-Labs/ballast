@@ -5,6 +5,16 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1]
+
+### Changed
+- Pinned `Dockerfile` base images (`rust:1.88-bookworm` and `gcr.io/distroless/cc-debian12:nonroot`) to immutable multi-arch `@sha256` digests.
+- Pinned all third-party GitHub Actions across `ci.yml`, `release.yml`, and `verify-fips-build.yml` to verified 40-character commit SHAs.
+- Removed unused `hex` (`ballast-core`) and `tokio-stream` (`ballast-proxy`) dependencies.
+
+### Fixed
+- Resolved Rust 1.88 MSRV (`clippy::similar_names`) and Rust 1.100 (`clippy::assert_is_empty`) Clippy diagnostics across the workspace.
+
 ## [0.4.0]
 
 ### Added
