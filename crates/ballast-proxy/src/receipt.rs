@@ -180,14 +180,34 @@ impl ProxyState {
             response_envelope_sha256,
             issued_at_unix,
         };
-        let signature = sign_receipt(&self.instance_key, &payload)?;
+        let signature = match sign_receipt(&self.instance_key, &payload) {
+            Ok(sig) => sig,
+            Err(err) => {
+                self.metrics.inc_receipt_failed();
+                return Err(err.into());
+            }
+        };
         let receipt = payload.into_signed(signature);
-        let line = serde_json::to_vec(&receipt)?;
+        let line = match serde_json::to_vec(&receipt) {
+            Ok(line) => line,
+            Err(err) => {
+                self.metrics.inc_receipt_failed();
+                return Err(err.into());
+            }
+        };
         if let Some(log) = chain.log.as_mut() {
-            log.append(&line)?;
+            if let Err(err) = log.append(&line) {
+                self.metrics.inc_receipt_failed();
+                return Err(err);
+            }
         }
         chain.seq = seq;
         chain.prev = Some(sha256_hex(&line)?);
+        self.metrics.record_receipt(
+            outcome,
+            usage.map(|u| u.prompt_tokens),
+            usage.map(|u| u.completion_tokens),
+        );
         if self.receipt_log_enabled {
             self.exporters.try_send_receipt(receipt.clone());
         }

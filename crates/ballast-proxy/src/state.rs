@@ -7,6 +7,7 @@ use crate::config::{HpkeMode, WeightSource};
 use crate::export::ExportHandles;
 use crate::kms::{BootstrapBundleBuilder, HttpAttestedKeyProvider};
 use crate::ledger::{OagsLedger, LEDGER_MAX_ENTRIES};
+use crate::metrics::ProxyMetrics;
 use crate::receipt::{ReceiptChain, ReceiptLog};
 use crate::replay::HpkeReplayCache;
 use crate::upstream::UpstreamClient;
@@ -106,6 +107,8 @@ pub struct ProxyState {
     pub(crate) pending_receipts: AtomicUsize,
     pub(crate) receipts_drained: Notify,
     pub(crate) embeddings_enabled: bool,
+    pub(crate) metrics_bearer_token: Option<ballast_core::secrets::SecretBytes>,
+    pub(crate) metrics: ProxyMetrics,
     pub(crate) hpke_mode: HpkeMode,
     pub(crate) hpke: Option<RecipientKeypair>,
     pub(crate) hpke_replay: HpkeReplayCache,
@@ -313,6 +316,8 @@ impl ProxyState {
             pending_receipts: AtomicUsize::new(0),
             receipts_drained: Notify::new(),
             embeddings_enabled: config.embeddings_enabled,
+            metrics_bearer_token: config.metrics_bearer_token,
+            metrics: ProxyMetrics::default(),
             hpke_mode: config.hpke_mode,
             hpke,
             hpke_replay: HpkeReplayCache::new(),

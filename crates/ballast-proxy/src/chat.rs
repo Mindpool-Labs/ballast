@@ -8,8 +8,15 @@ use crate::route::{Plan, Route, Shape};
 use crate::ProxyError;
 use ballast_core::schema::{
     parse_json_no_duplicate_keys, ChatCompletionRequestV1, ChatMessageRole, OagsInferenceGrantV1,
-    StreamOptionsV1,
+    ResponseFormatV1, StreamOptionsV1,
 };
+
+/// Maximum serialized byte size of an inbound `response_format` object (32 KiB).
+const MAX_RESPONSE_FORMAT_BYTES: usize = 32 * 1024;
+/// Maximum JSON nesting depth allowed inside `response_format.json_schema.schema`.
+const MAX_RESPONSE_FORMAT_DEPTH: usize = 16;
+/// Maximum byte length of `response_format.json_schema.name`.
+const MAX_SCHEMA_NAME_BYTES: usize = 64;
 use ballast_core::{backend_isolation_mode, BackendIsolationMode, BackendKind};
 use ballast_crypto::keys::{derive_cache_salt, BootSecret};
 use serde_json::{json, Map, Value};
@@ -57,14 +64,20 @@ pub(crate) fn plan_chat(
     if req.messages.is_empty() {
         return Err(PlanRejection::Invalid("messages must not be empty"));
     }
-    let content_bytes: usize = req
-        .messages
-        .iter()
-        .fold(0usize, |acc, m| acc.saturating_add(m.content.len()));
+    let (response_format_value, response_format_bytes) = match req.response_format.as_ref() {
+        Some(rf) => {
+            let (val, len) = validate_response_format(rf)?;
+            (Some(val), len)
+        }
+        None => (None, 0),
+    };
+    let content_bytes: usize = req.messages.iter().fold(response_format_bytes, |acc, m| {
+        acc.saturating_add(m.content.len())
+    });
     if content_bytes > limits.max_prompt_bytes {
         return Err(PlanRejection::Invalid("prompt exceeds the byte limit"));
     }
-    let prompt_bound = prompt_upper_bound(&req, limits)
+    let prompt_bound = prompt_upper_bound(&req, response_format_bytes, limits)
         .filter(|bound| *bound <= grant.max_prompt_tokens)
         .ok_or(PlanRejection::Invalid("prompt exceeds grant prompt budget"))?;
     let reserved = prompt_bound
@@ -97,6 +110,12 @@ pub(crate) fn plan_chat(
     }
     if let Some(value) = req.top_p {
         fields.insert("top_p".to_string(), finite_number(value)?);
+    }
+    if let Some(seed) = req.seed {
+        fields.insert("seed".to_string(), Value::from(seed));
+    }
+    if let Some(response_format) = response_format_value {
+        fields.insert("response_format".to_string(), response_format);
     }
     if let Some(stop) = req.stop {
         fields.insert(
@@ -137,8 +156,93 @@ pub(crate) fn client_includes_usage(options: Option<StreamOptionsV1>) -> bool {
     options.and_then(|o| o.include_usage) != Some(false)
 }
 
-fn prompt_upper_bound(req: &ChatCompletionRequestV1, limits: PromptLimits) -> Option<u64> {
-    let mut content_bytes: u64 = 0;
+struct BoundedByteCounter {
+    count: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.count.saturating_add(buf.len());
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "limit exceeded",
+            ));
+        }
+        self.count = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn validate_response_format(rf: &ResponseFormatV1) -> Result<(Value, usize), PlanRejection> {
+    // Enforce the byte limit first without allocating a plaintext buffer.
+    let mut counter = BoundedByteCounter {
+        count: 0,
+        limit: MAX_RESPONSE_FORMAT_BYTES,
+    };
+    serde_json::to_writer(&mut counter, rf)
+        .map_err(|_| PlanRejection::Invalid("response_format exceeds byte limit"))?;
+    let serialized_len = counter.count;
+
+    if let ResponseFormatV1::JsonSchema { json_schema } = rf {
+        if json_schema.name.is_empty()
+            || json_schema.name.len() > MAX_SCHEMA_NAME_BYTES
+            || !json_schema
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(PlanRejection::Invalid("invalid json_schema name"));
+        }
+        if !json_schema.schema.is_object() {
+            return Err(PlanRejection::Invalid(
+                "json_schema.schema must be a JSON object",
+            ));
+        }
+        check_json_depth(&json_schema.schema, MAX_RESPONSE_FORMAT_DEPTH)?;
+    }
+    let value = serde_json::to_value(rf)
+        .map_err(|_| PlanRejection::Invalid("response_format serialization failed"))?;
+    Ok((value, serialized_len))
+}
+
+fn check_json_depth(root: &Value, max_depth: usize) -> Result<(), PlanRejection> {
+    let mut stack: Vec<(&Value, usize)> = vec![(root, 1)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(PlanRejection::Invalid(
+                "response_format json_schema exceeds nesting limit",
+            ));
+        }
+        let next_depth = depth.saturating_add(1);
+        match node {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, next_depth));
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values() {
+                    stack.push((val, next_depth));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn prompt_upper_bound(
+    req: &ChatCompletionRequestV1,
+    extra_bytes: usize,
+    limits: PromptLimits,
+) -> Option<u64> {
+    let mut content_bytes: u64 = u64::try_from(extra_bytes).ok()?;
     for message in &req.messages {
         let len = u64::try_from(message.content.len()).ok()?;
         content_bytes = content_bytes.checked_add(len)?;
@@ -311,6 +415,8 @@ mod tests {
             max_completion_tokens: None,
             temperature: None,
             top_p: None,
+            seed: None,
+            response_format: None,
             stream: None,
             stream_options: None,
             stop: None,
@@ -429,5 +535,86 @@ mod tests {
         assert!(sanitize_completion(br#"{"error":{"message":"x"}}"#).is_err());
         assert!(sanitize_completion(br#"{"choices":[],"choices":[]}"#).is_err());
         assert!(sanitize_completion(br#"{"id":"no-choices"}"#).is_err());
+    }
+
+    #[test]
+    fn response_format_and_seed_are_validated_and_forwarded() -> Result<(), PlanRejection> {
+        use ballast_core::schema::{JsonSchemaSpecV1, ResponseFormatV1};
+
+        let mut req = request("return sql");
+        req.seed = Some(42);
+        req.response_format = Some(ResponseFormatV1::JsonSchema {
+            json_schema: JsonSchemaSpecV1 {
+                name: "sql_result_v1".to_string(),
+                description: Some("SQL query output".to_string()),
+                schema: json!({
+                    "type": "object",
+                    "properties": { "sql": { "type": "string" } },
+                    "required": ["sql"]
+                }),
+                strict: Some(true),
+            },
+        });
+        let plan = plan_chat(req, &grant(), LIMITS)?;
+        assert_eq!(plan.fields.get("seed"), Some(&json!(42)));
+        assert_eq!(
+            plan.fields
+                .get("response_format")
+                .and_then(|v| v.get("type")),
+            Some(&json!("json_schema"))
+        );
+
+        let mut bad_name = request("hi");
+        bad_name.response_format = Some(ResponseFormatV1::JsonSchema {
+            json_schema: JsonSchemaSpecV1 {
+                name: "bad name!".to_string(),
+                description: None,
+                schema: json!({ "type": "object" }),
+                strict: None,
+            },
+        });
+        assert!(plan_chat(bad_name, &grant(), LIMITS).is_err());
+
+        let mut non_obj = request("hi");
+        non_obj.response_format = Some(ResponseFormatV1::JsonSchema {
+            json_schema: JsonSchemaSpecV1 {
+                name: "ok_name".to_string(),
+                description: None,
+                schema: json!(["not-an-object"]),
+                strict: None,
+            },
+        });
+        assert!(plan_chat(non_obj, &grant(), LIMITS).is_err());
+
+        let mut deep = json!({ "type": "string" });
+        for _ in 0..20 {
+            deep = json!({ "nested": deep });
+        }
+        let mut too_deep = request("hi");
+        too_deep.response_format = Some(ResponseFormatV1::JsonSchema {
+            json_schema: JsonSchemaSpecV1 {
+                name: "deep_schema".to_string(),
+                description: None,
+                schema: deep,
+                strict: None,
+            },
+        });
+        assert!(plan_chat(too_deep, &grant(), LIMITS).is_err());
+
+        // Text and json_object modes must reject unknown extra fields fail-closed.
+        assert!(
+            parse_json_no_duplicate_keys::<ResponseFormatV1>(br#"{"type":"text","extra":1}"#)
+                .is_err()
+        );
+        assert!(parse_json_no_duplicate_keys::<ResponseFormatV1>(
+            br#"{"type":"json_object","extra":1}"#
+        )
+        .is_err());
+        assert!(parse_json_no_duplicate_keys::<ResponseFormatV1>(br#"{"type":"text"}"#).is_ok());
+        assert!(
+            parse_json_no_duplicate_keys::<ResponseFormatV1>(br#"{"type":"json_object"}"#).is_ok()
+        );
+
+        Ok(())
     }
 }

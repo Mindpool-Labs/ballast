@@ -5,6 +5,19 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0]
+
+### Added
+- **Full JSONL Receipt Ledger Verification (`ballast verify-ledger` & `ballast_crypto::ledger`):**
+  - Streaming, bounded-memory verification of durable `receipts-*.jsonl` ledgers: validates line 1 signed `AttestationBundleV1` against `--pubkey`, strict `seq` monotonicity starting at `1`, exact `prev_receipt_sha256` hash chaining over raw receipt bytes, cross-line boot-invariant consistency, and every Ed25519 signature.
+  - Optional external checkpoint flags (`--expected-min-seq`, `--expected-head-sha256`) to defeat trailing-receipt truncation attacks.
+  - Unix `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` open with regular-file `fstat` validation and strict `\n`-termination / `\r`-rejection.
+- **Operator-Authenticated Content-Free Prometheus Metrics (`ballast serve --metrics-token-file`):**
+  - Opt-in `GET /metrics` endpoint rendering Prometheus 0.0.4 exposition text (`ballast_info`, `ballast_inflight_requests`, `ballast_max_concurrency`, `ballast_grants_rejected_total`, `ballast_requests_total`, `ballast_receipts_issued_total`, `ballast_receipts_failed_total`, `ballast_tokens_prompt_total`, `ballast_tokens_completion_total`) with zero tenant, grant, or prompt labels.
+  - Isolated from tenant OAGS grants via a dedicated `0o600` operator bearer token (`Authorization: Bearer <token>`, constant-time comparison, zeroized `SecretBytes`); returns `501 Not Implemented` with zero auth work when omitted.
+- **Structured Outputs & Deterministic Seed on `/v1/chat/completions`:**
+  - Strict allowlisted `response_format` (`text`, `json_object`, `json_schema` with `#[serde(deny_unknown_fields)]`, bounded <= 32 KiB zero-allocation byte check, max JSON nesting depth 16, counted against prompt byte and token budgets) and `seed: Option<i64>`.
+
 ## [0.4.2]
 
 ### Fixed

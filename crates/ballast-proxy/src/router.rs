@@ -12,6 +12,7 @@ use crate::envelope::{
 use crate::grant::{admit_grant, admit_model, AdmittedGrant, GrantRejection};
 use crate::hpke_stream::{HpkeStreamReply, HpkeStreamSealer};
 use crate::ledger::{LedgerError, LedgerKey};
+use crate::metrics::PROMETHEUS_CONTENT_TYPE;
 use crate::receipt::{settle_blocking, ReceiptBase, Settlement};
 use crate::replay::ReplayClaim;
 use crate::route::{parse_request, plan_request, sanitize_non_stream, Plan, Request, Route, Shape};
@@ -59,6 +60,7 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/models", get(list_models))
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
         .route("/v1/oips/signal", get(oips_signal))
         .with_state(state)
         .merge(attestation)
@@ -67,6 +69,52 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
 
 async fn healthz() -> Response {
     json_response(StatusCode::OK, &json!({ "status": "ok" }), None)
+}
+
+async fn metrics(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
+    let request_id = state.request_id(supplied_request_id(&headers));
+    let Some(expected_token) = state.metrics_bearer_token.as_ref() else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "endpoint_disabled",
+            &request_id,
+        );
+    };
+    let mut auth_values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(first), None) = (auth_values.next(), auth_values.next()) else {
+        return unauthorized(&request_id);
+    };
+    let Some(supplied) = first.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")) else {
+        return unauthorized(&request_id);
+    };
+    if !ballast_crypto::constant_time_eq(supplied.as_bytes(), expected_token.as_slice()) {
+        return unauthorized(&request_id);
+    }
+    let inflight = state
+        .max_concurrency
+        .saturating_sub(state.inflight.available_permits());
+    let body = state.metrics.render_prometheus(
+        state.assurance_tier,
+        state.backend,
+        state.tls.fips_active(),
+        inflight,
+        state.max_concurrency,
+    );
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(PROMETHEUS_CONTENT_TYPE),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(REQUEST_ID_HEADER), value);
+    }
+    response
 }
 
 async fn not_found() -> Response {
@@ -191,9 +239,11 @@ async fn serve_inference(
             &request_id,
         ),
         Some(BodyKind::Plaintext) => {
+            state.metrics.inc_request(route, false);
             plaintext_inference(state, route, admitted, &headers, body, permit, request_id).await
         }
         Some(BodyKind::Hpke) => {
+            state.metrics.inc_request(route, true);
             hpke_inference(state, route, admitted, &headers, body, permit, request_id).await
         }
     }
@@ -805,9 +855,11 @@ fn admit(
 ) -> Result<AdmittedGrant, Response> {
     let mut values = headers.get_all(GRANT_HEADER).iter();
     let (Some(first), None) = (values.next(), values.next()) else {
+        state.metrics.inc_grant_rejected();
         return Err(unauthorized(request_id));
     };
     let Ok(envelope) = first.to_str() else {
+        state.metrics.inc_grant_rejected();
         return Err(unauthorized(request_id));
     };
     let Ok(now) = now_unix() else {
@@ -818,6 +870,7 @@ fn admit(
         ));
     };
     admit_grant(state, envelope, now).map_err(|rejection: GrantRejection| {
+        state.metrics.inc_grant_rejected();
         if rejection.is_authentication_failure() {
             unauthorized(request_id)
         } else {
@@ -1447,6 +1500,69 @@ mod hpke_router_tests {
         assert!(fail_res.is_err());
         assert!(oags_rx.try_recv().is_err());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_requires_operator_token_and_stays_content_free() -> TestResult {
+        use axum::http::{header, StatusCode};
+        use ballast_core::secrets::SecretBytes;
+
+        // 1. Disabled by default: returns 501 immediately without auth work.
+        let (state_disabled, issuer, _dir1) = offline_state(BackendKind::Vllm, |_| {})?;
+        let app_disabled = build_router(Arc::clone(&state_disabled));
+
+        let disabled_resp = app_disabled
+            .oneshot(Request::builder().uri("/metrics").body(Body::empty())?)
+            .await?;
+        assert_eq!(disabled_resp.status(), StatusCode::NOT_IMPLEMENTED);
+
+        // 2. Enabled with dedicated operator bearer token: tenant OAGS grant is rejected (401).
+        let operator_token = "0123456789abcdef0123456789abcdef01234567";
+        let (state_enabled, issuer2, _dir2) = offline_state(BackendKind::Vllm, |cfg| {
+            cfg.metrics_bearer_token = Some(SecretBytes::new(operator_token.as_bytes().to_vec()));
+        })?;
+        let app_enabled = build_router(Arc::clone(&state_enabled));
+
+        let grant2 = grant_envelope(&state_enabled, &issuer2, "tenant-secret-2")?;
+        let tenant_attempt = app_enabled
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(super::GRANT_HEADER, &grant2)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(tenant_attempt.status(), StatusCode::UNAUTHORIZED);
+
+        // Trigger one rejected grant on /v1/models to verify counter increments.
+        let _ = app_enabled
+            .clone()
+            .oneshot(Request::builder().uri("/v1/models").body(Body::empty())?)
+            .await?;
+
+        let resp = app_enabled
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(ct, super::PROMETHEUS_CONTENT_TYPE);
+        let body = resp.into_body().collect().await?.to_bytes();
+        let text = String::from_utf8(body.to_vec())?;
+        assert!(text.contains("ballast_info{assurance_tier=\"sovereign-local\""));
+        assert!(text.contains("ballast_grants_rejected_total 1"));
+        assert!(!text.contains("tenant-secret"));
+        let _ = issuer;
         Ok(())
     }
 }

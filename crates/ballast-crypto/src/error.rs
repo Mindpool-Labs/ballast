@@ -82,6 +82,8 @@ pub enum CryptoError {
     RamDirNotRamfs,
     #[error("operation requires Linux ramfs and is unavailable on this platform")]
     UnsupportedPlatform,
+    #[error("receipt ledger verification failed: {0}")]
+    Ledger(&'static str),
 }
 
 impl From<rustix::io::Errno> for CryptoError {

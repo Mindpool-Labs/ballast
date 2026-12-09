@@ -19,6 +19,7 @@ use ballast_core::schema::{
 };
 use ballast_core::secrets::SecretBytes;
 use ballast_core::{AssuranceTier, BackendKind};
+use ballast_crypto::ledger::{verify_receipt_ledger_file_with_checkpoint, LedgerCheckpoint};
 use ballast_crypto::receipt::{parse_verifying_key_base64, verify_receipt, Ed25519Keypair};
 use ballast_crypto::weights::verify_weights_path;
 use ballast_crypto::CryptoError;
@@ -138,6 +139,23 @@ pub struct VerifyReceiptArgs {
     /// Standard base64-encoded 32-byte `Ed25519` verifying key.
     #[arg(long)]
     pub pubkey: String,
+}
+
+/// Arguments for `ballast verify-ledger`.
+#[derive(Debug, Args)]
+pub struct VerifyLedgerArgs {
+    /// Path to durable JSONL receipt ledger (`receipts-<boot>-<key>.jsonl`).
+    #[arg(long)]
+    pub ledger: PathBuf,
+    /// Standard base64-encoded 32-byte `Ed25519` verifying key.
+    #[arg(long)]
+    pub pubkey: String,
+    /// Optional minimum expected sequence number (defeats trailing-receipt deletion).
+    #[arg(long)]
+    pub expected_min_seq: Option<u64>,
+    /// Optional expected 64-character lowercase hex SHA-256 digest of the final receipt line.
+    #[arg(long)]
+    pub expected_head_sha256: Option<String>,
 }
 
 /// Shared attestation verification flags used by `ballast attest`, `ballast request`, and `ballast chat`.
@@ -406,6 +424,10 @@ pub struct ServeArgs {
     /// Enable `POST /v1/embeddings` (disabled by default; returns 501 unless explicitly enabled).
     #[arg(long, default_value_t = false)]
     pub enable_embeddings: bool,
+    /// Path to a `0o600` regular file containing the 32-256 byte operator bearer token for
+    /// content-free Prometheus `GET /metrics` (disabled when omitted).
+    #[arg(long)]
+    pub metrics_token_file: Option<PathBuf>,
     /// Absolute path to a local backend executable to supervise (`sovereign-local` only).
     #[arg(long)]
     pub spawn_bin: Option<PathBuf>,
@@ -582,6 +604,49 @@ pub fn run_verify_receipt(args: &VerifyReceiptArgs) -> Result<(), CliError> {
     };
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
+}
+
+/// Verifies a full durable JSONL receipt ledger (boot attestation bundle, `seq` monotonicity,
+/// `prev_receipt_sha256` hash chain, and every Ed25519 signature) strictly against `--pubkey`.
+///
+/// # Errors
+/// Returns [`CliError`] on file I/O, symlink/non-regular path, duplicate JSON keys,
+/// bad public key, broken hash chain, or invalid signature.
+pub fn run_verify_ledger(args: &VerifyLedgerArgs) -> Result<(), CliError> {
+    let checkpoint = LedgerCheckpoint {
+        expected_min_seq: args.expected_min_seq,
+        expected_head_sha256: args.expected_head_sha256.clone(),
+    };
+    let summary =
+        verify_receipt_ledger_file_with_checkpoint(&args.ledger, args.pubkey.trim(), &checkpoint)?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+fn read_metrics_token_file(path: &Path) -> Result<SecretBytes, CliError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CliError::InvalidArgument(
+            "--metrics-token-file must be a regular non-symlink file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(CliError::InvalidArgument(
+                "--metrics-token-file must have mode 0o600 or stricter",
+            ));
+        }
+    }
+    let mut raw = read_file_capped(path, 512)?;
+    if raw.ends_with(b"\n") {
+        let _ = raw.pop();
+    }
+    if raw.ends_with(b"\r") {
+        let _ = raw.pop();
+    }
+    Ok(SecretBytes::new(raw))
 }
 
 fn build_attest_verify_options(
@@ -904,6 +969,9 @@ pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliErr
     proxy_cfg.oips_export = oips_export;
     proxy_cfg.oags_receipt_export = oags_receipt_export;
     proxy_cfg.embeddings_enabled = args.enable_embeddings;
+    if let Some(token_path) = args.metrics_token_file.as_deref() {
+        proxy_cfg.metrics_bearer_token = Some(read_metrics_token_file(token_path)?);
+    }
     reject_non_gpu_pki_flags(args, tier)?;
     proxy_cfg
         .gpu_attest_socket
@@ -1178,6 +1246,7 @@ pub(crate) fn sovereign_local_test_args(
         accept_unevaluated_revocation: false,
         accept_unevaluated_tcb: false,
         enable_embeddings: false,
+        metrics_token_file: None,
         spawn_bin: None,
         spawn_arg: Vec::new(),
         spawn_env: Vec::new(),
@@ -1399,6 +1468,7 @@ mod tests {
             accept_unevaluated_revocation: false,
             accept_unevaluated_tcb: false,
             enable_embeddings: false,
+            metrics_token_file: None,
             spawn_bin: None,
             spawn_arg: Vec::new(),
             spawn_env: Vec::new(),
@@ -1532,6 +1602,7 @@ mod tests {
             accept_unevaluated_revocation: false,
             accept_unevaluated_tcb: false,
             enable_embeddings: false,
+            metrics_token_file: None,
             spawn_bin: None,
             spawn_arg: Vec::new(),
             spawn_env: Vec::new(),
@@ -1622,6 +1693,7 @@ mod tests {
             accept_unevaluated_revocation: false,
             accept_unevaluated_tcb: false,
             enable_embeddings: false,
+            metrics_token_file: None,
             spawn_bin: None,
             spawn_arg: Vec::new(),
             spawn_env: Vec::new(),

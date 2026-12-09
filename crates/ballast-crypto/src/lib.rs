@@ -6,6 +6,7 @@
 pub mod error;
 pub mod hpke;
 pub mod keys;
+pub mod ledger;
 pub mod receipt;
 #[cfg(unix)]
 pub mod sealed_weights;

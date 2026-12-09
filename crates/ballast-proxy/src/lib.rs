@@ -22,6 +22,7 @@ mod hpke_stream;
 mod json_guard;
 pub mod kms;
 mod ledger;
+mod metrics;
 mod receipt;
 mod replay;
 mod route;

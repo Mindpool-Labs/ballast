@@ -75,6 +75,7 @@ pub enum WeightSource {
 ///
 /// Build it with [`ProxyConfig::sovereign_local`], then adjust fields if needed.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ProxyConfig {
     /// Declared assurance tier. Phase 1 accepts `sovereign-local` only.
     pub assurance_tier: AssuranceTier,
@@ -133,6 +134,10 @@ pub struct ProxyConfig {
     pub oags_receipt_export: Option<SinkConfig>,
     /// Serve `POST /v1/embeddings`. When `false` the route returns `501 Not Implemented`.
     pub embeddings_enabled: bool,
+    /// Optional operator bearer token (32-256 bytes) enabling content-free Prometheus
+    /// `GET /metrics` via `Authorization: Bearer <token>` (isolated from tenant OAGS grants).
+    /// When `None`, `GET /metrics` returns `501 Not Implemented`.
+    pub metrics_bearer_token: Option<SecretBytes>,
 }
 
 impl ProxyConfig {
@@ -176,6 +181,7 @@ impl ProxyConfig {
             oips_export: None,
             oags_receipt_export: None,
             embeddings_enabled: false,
+            metrics_bearer_token: None,
         }
     }
 
@@ -197,6 +203,14 @@ impl ProxyConfig {
         }
         if self.max_grant_ttl_secs == 0 {
             return Err(ProxyError::Config("max_grant_ttl_secs must be non-zero"));
+        }
+        if let Some(token) = self.metrics_bearer_token.as_ref() {
+            let bytes = token.as_slice();
+            if bytes.len() < 32 || bytes.len() > 256 || !bytes.iter().all(u8::is_ascii_graphic) {
+                return Err(ProxyError::Config(
+                    "metrics_bearer_token must be 32-256 printable ASCII non-whitespace bytes",
+                ));
+            }
         }
         if self.upstream_timeout.is_zero() {
             return Err(ProxyError::Config("upstream_timeout must be non-zero"));

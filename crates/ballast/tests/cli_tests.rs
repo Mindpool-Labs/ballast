@@ -2250,3 +2250,130 @@ async fn cli_request_and_chat_e2e_hpke_single_shot_stream_and_fail_closed(
     server_handle.abort();
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn verify_ledger_cli_validates_real_chained_ledger_and_rejects_tampering(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ballast_core::schema::{
+        AttestationBundlePayloadV1, InferenceReceiptPayloadV1, ReceiptOutcome,
+        WeightVerificationMode, ATTESTATION_SCHEMA_VERSION, RECEIPT_SCHEMA_VERSION,
+    };
+    use ballast_crypto::receipt::{sign_attestation, sign_receipt, Ed25519Keypair};
+    use ballast_crypto::sha256_hex;
+
+    let tmp = tempfile::tempdir()?;
+    let kp = Ed25519Keypair::generate()?;
+    let pubkey = kp.verifying_key_base64();
+
+    let boot_payload = AttestationBundlePayloadV1 {
+        schema_version: ATTESTATION_SCHEMA_VERSION.to_string(),
+        assurance_tier: ballast_core::AssuranceTier::SovereignLocal,
+        hardware_tee: "none".to_string(),
+        fips_mode: false,
+        weight_verification: WeightVerificationMode::MeasuredLocalDir,
+        model_id: "test-model".to_string(),
+        image_digest: None,
+        model_manifest_sha256: "a".repeat(64),
+        tls_spki_sha256: "b".repeat(64),
+        hpke_public_key_base64: None,
+        receipt_verifying_key_base64: pubkey.clone(),
+        nonce: "0".repeat(32),
+        issued_at_unix: 1_700_000_000,
+        tee_quote_base64: None,
+        gpu_attestation: None,
+        additional_gpu_attestations: None,
+    };
+    let boot = boot_payload
+        .clone()
+        .into_signed(sign_attestation(&kp, &boot_payload)?);
+    let boot_line = serde_json::to_vec(&boot)?;
+
+    let r1_payload = InferenceReceiptPayloadV1 {
+        schema_version: RECEIPT_SCHEMA_VERSION.to_string(),
+        seq: 1,
+        prev_receipt_sha256: None,
+        receipt_id: "rcp_00000000000000010000000000000001".to_string(),
+        request_id: "req-1".to_string(),
+        grant_id: "grant-1".to_string(),
+        tenant_id_hmac: "c".repeat(64),
+        model_id: "test-model".to_string(),
+        weight_verification: WeightVerificationMode::MeasuredLocalDir,
+        model_manifest_sha256: "a".repeat(64),
+        assurance_tier: ballast_core::AssuranceTier::SovereignLocal,
+        fips_mode: false,
+        reserved_tokens: 64,
+        prompt_tokens: Some(8),
+        completion_tokens: Some(16),
+        outcome: ReceiptOutcome::Succeeded,
+        response_envelope_sha256: None,
+        issued_at_unix: 1_700_000_001,
+    };
+    let r1 = r1_payload
+        .clone()
+        .into_signed(sign_receipt(&kp, &r1_payload)?);
+    let r1_line = serde_json::to_vec(&r1)?;
+
+    let r2_payload = InferenceReceiptPayloadV1 {
+        seq: 2,
+        prev_receipt_sha256: Some(sha256_hex(&r1_line)),
+        receipt_id: "rcp_00000000000000010000000000000002".to_string(),
+        request_id: "req-2".to_string(),
+        issued_at_unix: 1_700_000_002,
+        ..r1_payload
+    };
+    let r2 = r2_payload
+        .clone()
+        .into_signed(sign_receipt(&kp, &r2_payload)?);
+    let r2_line = serde_json::to_vec(&r2)?;
+
+    let ledger_path = tmp.path().join("receipts.jsonl");
+    let mut raw = Vec::new();
+    for line in [&boot_line, &r1_line, &r2_line] {
+        raw.extend_from_slice(line);
+        raw.push(b'\n');
+    }
+    std::fs::write(&ledger_path, &raw)?;
+
+    let ok = std::process::Command::new(env!("CARGO_BIN_EXE_ballast"))
+        .args([
+            "verify-ledger",
+            "--ledger",
+            &ledger_path.display().to_string(),
+            "--pubkey",
+            &pubkey,
+        ])
+        .output()?;
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&ok.stdout)?;
+    assert_eq!(parsed.get("verified"), Some(&serde_json::json!(true)));
+    assert_eq!(parsed.get("receipt_count"), Some(&serde_json::json!(2)));
+    assert_eq!(parsed.get("last_seq"), Some(&serde_json::json!(2)));
+
+    // Tamper one byte in receipt 1 and ensure verify-ledger fails closed.
+    let tampered_path = tmp.path().join("tampered.jsonl");
+    let mut tampered = raw;
+    if let Some(pos) = tampered.windows(5).position(|w| w == b"req-1") {
+        if let Some(byte) = tampered.get_mut(pos.saturating_add(4)) {
+            *byte = b'9';
+        }
+    }
+    std::fs::write(&tampered_path, &tampered)?;
+
+    let bad = std::process::Command::new(env!("CARGO_BIN_EXE_ballast"))
+        .args([
+            "verify-ledger",
+            "--ledger",
+            &tampered_path.display().to_string(),
+            "--pubkey",
+            &pubkey,
+        ])
+        .output()?;
+    assert!(!bad.status.success());
+    assert_eq!(bad.stdout, b"");
+    Ok(())
+}

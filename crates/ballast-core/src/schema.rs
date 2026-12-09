@@ -1465,6 +1465,50 @@ pub struct StreamOptionsV1 {
     pub include_usage: Option<bool>,
 }
 
+/// Allowlisted `json_schema` specification inside `response_format`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonSchemaSpecV1 {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+impl fmt::Debug for JsonSchemaSpecV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonSchemaSpecV1")
+            .field("name", &"[REDACTED]")
+            .field("strict", &self.strict)
+            .field("schema", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Allowlisted `response_format` modes for `POST /v1/chat/completions`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResponseFormatV1 {
+    Text {},
+    JsonObject {},
+    JsonSchema { json_schema: JsonSchemaSpecV1 },
+}
+
+impl fmt::Debug for ResponseFormatV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text {} => f.write_str("ResponseFormatV1::Text"),
+            Self::JsonObject {} => f.write_str("ResponseFormatV1::JsonObject"),
+            Self::JsonSchema { json_schema } => f
+                .debug_struct("ResponseFormatV1::JsonSchema")
+                .field("json_schema", json_schema)
+                .finish(),
+        }
+    }
+}
+
 /// Strict allowlisted `POST /v1/chat/completions` inbound request body.
 ///
 /// Rejects unknown fields (`n`, `best_of`, `n_predict`, `slot_id`, `logprobs`, etc.) fail-closed.
@@ -1481,6 +1525,10 @@ pub struct ChatCompletionRequestV1 {
     pub temperature: Option<f64>,
     #[serde(default)]
     pub top_p: Option<f64>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub response_format: Option<ResponseFormatV1>,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]

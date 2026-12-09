@@ -1359,6 +1359,8 @@ fn serialize_prompt_request(
                 max_completion_tokens: None,
                 temperature: None,
                 top_p: None,
+                seed: None,
+                response_format: None,
                 stream: stream.then_some(true),
                 stream_options,
                 stop: None,
