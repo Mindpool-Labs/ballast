@@ -127,10 +127,22 @@ impl CommandBridgeTransport {
         Ok(transport)
     }
 
+    pub(crate) fn helper_bin(&self) -> &Path {
+        &self.helper_bin
+    }
+
+    pub(crate) fn helper_args(&self) -> &[String] {
+        &self.helper_args
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// Spawns the helper from the verified file descriptor, then guards it at once.
     ///
     /// The guard takes ownership of the child before any pipe setup can fail.
-    fn spawn_helper(&self, file: File) -> Result<HelperGroup, CollectorError> {
+    fn spawn_helper(&self, file: File, args: &[String]) -> Result<HelperGroup, CollectorError> {
         #[cfg(target_os = "linux")]
         let mut command = {
             use std::os::fd::AsRawFd;
@@ -140,16 +152,16 @@ impl CommandBridgeTransport {
         };
         #[cfg(not(target_os = "linux"))]
         let mut command = Command::new(&self.helper_bin);
-        self.configure(&mut command);
+        self.configure(&mut command, args);
         let spawned = command.spawn();
         drop(file);
         let child = spawned.map_err(|_| CollectorError::Helper("spawn_failed"))?;
         HelperGroup::new(child)
     }
 
-    fn configure(&self, command: &mut Command) {
+    fn configure(&self, command: &mut Command, args: &[String]) {
         command
-            .args(&self.helper_args)
+            .args(args)
             .env_clear()
             .env("PATH", FIXED_HELPER_PATH);
         for name in &self.helper_env {
@@ -169,9 +181,10 @@ impl CommandBridgeTransport {
         &self,
         file: File,
         request: &[u8],
+        args: &[String],
         exchange_deadline: Instant,
     ) -> Result<Vec<u8>, CollectorError> {
-        let mut group = self.spawn_helper(file)?;
+        let mut group = self.spawn_helper(file, args)?;
         let exchanged = group.exchange(request, exchange_deadline).await;
         let reaped = group.finish().await;
         let stdout = exchanged?;
@@ -183,12 +196,13 @@ impl CommandBridgeTransport {
         }
     }
 
-    async fn collect_inner(
+    /// Verifies the pinned helper, runs it with `args` and `request` on stdin, and returns stdout.
+    pub(crate) async fn run_raw_helper(
         &self,
-        gpu_nonce: &[u8; 32],
+        request: &[u8],
+        args: &[String],
         deadline: Instant,
-    ) -> Result<GpuAttestBatchResponseV1, CollectorError> {
-        let request = encode_request(gpu_nonce)?;
+    ) -> Result<Vec<u8>, CollectorError> {
         let exchange_deadline = Instant::now()
             .checked_add(self.timeout)
             .map_or(deadline, |limit| limit.min(deadline));
@@ -205,7 +219,19 @@ impl CommandBridgeTransport {
         if Instant::now() >= exchange_deadline {
             return Err(CollectorError::DeadlineExceeded);
         }
-        let stdout = self.run_helper(file, &request, exchange_deadline).await?;
+        self.run_helper(file, request, args, exchange_deadline)
+            .await
+    }
+
+    async fn collect_inner(
+        &self,
+        gpu_nonce: &[u8; 32],
+        deadline: Instant,
+    ) -> Result<GpuAttestBatchResponseV1, CollectorError> {
+        let request = encode_request(gpu_nonce)?;
+        let stdout = self
+            .run_raw_helper(&request, &self.helper_args, deadline)
+            .await?;
         parse_batch(&stdout)
     }
 }
@@ -387,7 +413,7 @@ async fn read_capped(stdout: ChildStdout) -> Result<Vec<u8>, CollectorError> {
     Ok(buf)
 }
 
-fn encode_request(gpu_nonce: &[u8; 32]) -> Result<Vec<u8>, CollectorError> {
+pub(crate) fn encode_request(gpu_nonce: &[u8; 32]) -> Result<Vec<u8>, CollectorError> {
     let request = GpuAttestRequestV1 {
         schema_version: GPU_ATTEST_REQ_SCHEMA_VERSION.to_string(),
         gpu_nonce_hex: hex::encode(gpu_nonce),

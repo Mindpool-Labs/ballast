@@ -868,7 +868,7 @@ mod tests {
         let mut none_choice = req.clone();
         none_choice.tool_choice = Some(ResponsesToolChoiceV1::Mode(ToolChoiceModeV1::None));
         let none_plan = plan_responses(none_choice, &grant(), LIMITS)?;
-        assert!(none_plan.allowed_tools.is_empty());
+        assert_eq!(none_plan.allowed_tools, Vec::<String>::new());
 
         let mut bad_choice = req;
         bad_choice.tool_choice = Some(ResponsesToolChoiceV1::Named(ResponsesToolChoiceNamedV1 {

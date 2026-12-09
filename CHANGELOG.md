@@ -5,6 +5,26 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0]
+
+### Added
+- **Turnkey NVIDIA Confidential Computing Hardware Adapter (`ballast-gpu-collector`):**
+  - Added `ballast_gpu_collector::nvidia_cc` (`NvidiaCcHostStatus`, `inspect_nvidia_cc_host`, `parse_nvidia_evidence_json`, and `NvidiaCcAdapterTransport`) with `#![forbid(unsafe_code)]`, `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` procfs/tsm/dev checks, `{GPU_NONCE_HEX}` argument substitution, constant-time nonce validation, `cc_mode: false` rejection, and Hopper H100 / Blackwell B200 multi-GPU SPDM batch normalization.
+  - Added `--check-host` and `--adapter <raw-bridge|nvidia-cc>` CLI flags to `ballast-gpu-collector` while preserving full backwards compatibility with `deploy/systemd/ballast-gpu-collector.service`.
+
+### Fixed
+- Resolved Rust 1.100 `clippy::assert_is_empty` in `crates/ballast-proxy/src/responses.rs` unit tests.
+
+## [0.7.0]
+
+### Added
+- **Enterprise Weight Manifest & Compliance Evidence Tooling (`ballast hash-weights`, `ballast export-evidence`, `ballast verify-evidence`):**
+  - Deterministic per-file SHA-256 weight manifest generator (`ballast.weight-manifest.v1`) matching `ballast verify-weights` byte-for-byte with early-stop byte bounds and zero local paths.
+  - Content-free compliance evidence bundle exporter (`ballast.evidence-bundle.v1`) with single-open `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` ledger verification, public `model_id` hygiene, atomic no-replace `0o600` publish, and full ledger + checkpoint cross-verification in `ballast verify-evidence`.
+- **OpenAI `/v1/responses` API Parity (`POST /v1/responses` & `ballast request --endpoint responses`):**
+  - Strict `ResponsesRequestV1` (`#[serde(deny_unknown_fields)]`, redacted `Debug`, `zeroize` on drop), fail-closed `store: true` rejection (`"store": false` forced upstream), `RequestAad::V2("/v1/responses")` HPKE route binding, and content-free `route="responses"` Prometheus counters.
+  - Full OAGS prompt/instructions/tools/schema budget accounting and strict response sanitization enforcing `allowed_tools`, `tool_choice: "required"` / named choice, `parallel_tool_calls: false`, duplicate-key-free JSON object validation on completed `function_call.arguments`, and strict `usage` checks.
+
 ## [0.6.0]
 
 ### Added

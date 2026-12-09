@@ -8,9 +8,14 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod nvidia_cc;
 pub mod server;
 pub mod transport;
 
 pub use error::CollectorError;
+pub use nvidia_cc::{
+    inspect_nvidia_cc_host, parse_nvidia_evidence_json, NvidiaCcAdapterTransport,
+    NvidiaCcHostStatus,
+};
 pub use server::{serve_uds, serve_uds_with_shutdown, COLLECT_CONNECTION_DEADLINE};
 pub use transport::{CommandBridgeTransport, GpuSpdmTransport};
