@@ -19,6 +19,9 @@ use ballast_core::schema::{
 };
 use ballast_core::secrets::SecretBytes;
 use ballast_core::{AssuranceTier, BackendKind};
+use ballast_crypto::evidence::{
+    compute_weight_manifest, export_evidence_bundle, verify_evidence_bundle_file,
+};
 use ballast_crypto::ledger::{verify_receipt_ledger_file_with_checkpoint, LedgerCheckpoint};
 use ballast_crypto::receipt::{parse_verifying_key_base64, verify_receipt, Ed25519Keypair};
 use ballast_crypto::weights::verify_weights_path;
@@ -116,6 +119,14 @@ pub struct VerifyWeightsArgs {
     pub expected_sha256: Option<String>,
 }
 
+/// Arguments for `ballast hash-weights`.
+#[derive(Debug, Args)]
+pub struct HashWeightsArgs {
+    /// Path to local model weights directory.
+    #[arg(long)]
+    pub path: PathBuf,
+}
+
 /// Arguments for `ballast seal-weights`.
 #[derive(Debug, Args)]
 pub struct SealWeightsArgs {
@@ -145,6 +156,46 @@ pub struct VerifyReceiptArgs {
 #[derive(Debug, Args)]
 pub struct VerifyLedgerArgs {
     /// Path to durable JSONL receipt ledger (`receipts-<boot>-<key>.jsonl`).
+    #[arg(long)]
+    pub ledger: PathBuf,
+    /// Standard base64-encoded 32-byte `Ed25519` verifying key.
+    #[arg(long)]
+    pub pubkey: String,
+    /// Optional minimum expected sequence number (defeats trailing-receipt deletion).
+    #[arg(long)]
+    pub expected_min_seq: Option<u64>,
+    /// Optional expected 64-character lowercase hex SHA-256 digest of the final receipt line.
+    #[arg(long)]
+    pub expected_head_sha256: Option<String>,
+}
+
+/// Arguments for `ballast export-evidence`.
+#[derive(Debug, Args)]
+pub struct ExportEvidenceArgs {
+    /// Path to durable JSONL receipt ledger (`receipts-<boot>-<key>.jsonl`).
+    #[arg(long)]
+    pub ledger: PathBuf,
+    /// Standard base64-encoded 32-byte `Ed25519` verifying key.
+    #[arg(long)]
+    pub pubkey: String,
+    /// Output path for the `0o600` compliance evidence bundle JSON (must not already exist).
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Optional minimum expected sequence number (defeats trailing-receipt deletion).
+    #[arg(long)]
+    pub expected_min_seq: Option<u64>,
+    /// Optional expected 64-character lowercase hex SHA-256 digest of the final receipt line.
+    #[arg(long)]
+    pub expected_head_sha256: Option<String>,
+}
+
+/// Arguments for `ballast verify-evidence`.
+#[derive(Debug, Args)]
+pub struct VerifyEvidenceArgs {
+    /// Path to compliance evidence bundle JSON (`ballast.evidence-bundle.v1`).
+    #[arg(long)]
+    pub bundle: PathBuf,
+    /// Path to the original durable JSONL receipt ledger (`receipts-<boot>-<key>.jsonl`) to re-verify.
     #[arg(long)]
     pub ledger: PathBuf,
     /// Standard base64-encoded 32-byte `Ed25519` verifying key.
@@ -554,6 +605,16 @@ pub fn run_verify_weights(args: &VerifyWeightsArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Generates a deterministic per-file SHA-256 weight manifest (`ballast.weight-manifest.v1`).
+///
+/// # Errors
+/// Returns [`CliError`] when weight scanning or JSON serialization fails.
+pub fn run_hash_weights(args: &HashWeightsArgs) -> Result<(), CliError> {
+    let manifest = compute_weight_manifest(&args.path)?;
+    println!("{}", serde_json::to_string_pretty(&manifest)?);
+    Ok(())
+}
+
 /// Seals local model weights into an authenticated AES-256-GCM archive (`BLSTW01`).
 ///
 /// # Errors
@@ -620,6 +681,37 @@ pub fn run_verify_ledger(args: &VerifyLedgerArgs) -> Result<(), CliError> {
     let summary =
         verify_receipt_ledger_file_with_checkpoint(&args.ledger, args.pubkey.trim(), &checkpoint)?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+/// Verifies a durable JSONL receipt ledger and writes a content-free `ballast.evidence-bundle.v1`
+/// compliance archive atomically with mode `0o600`.
+///
+/// # Errors
+/// Returns [`CliError`] on any ledger verification, checkpoint, or output file error.
+pub fn run_export_evidence(args: &ExportEvidenceArgs) -> Result<(), CliError> {
+    let checkpoint = LedgerCheckpoint {
+        expected_min_seq: args.expected_min_seq,
+        expected_head_sha256: args.expected_head_sha256.clone(),
+    };
+    let bundle = export_evidence_bundle(&args.ledger, args.pubkey.trim(), &checkpoint, &args.out)?;
+    println!("{}", serde_json::to_string_pretty(&bundle)?);
+    Ok(())
+}
+
+/// Verifies a `ballast.evidence-bundle.v1` compliance archive against `--ledger`, `--pubkey`,
+/// and optional external checkpoint assertions.
+///
+/// # Errors
+/// Returns [`CliError`] on any bundle integrity, schema, ledger mismatch, checkpoint, or signature failure.
+pub fn run_verify_evidence(args: &VerifyEvidenceArgs) -> Result<(), CliError> {
+    let checkpoint = LedgerCheckpoint {
+        expected_min_seq: args.expected_min_seq,
+        expected_head_sha256: args.expected_head_sha256.clone(),
+    };
+    let bundle =
+        verify_evidence_bundle_file(&args.bundle, &args.ledger, args.pubkey.trim(), &checkpoint)?;
+    println!("{}", serde_json::to_string_pretty(&bundle)?);
     Ok(())
 }
 

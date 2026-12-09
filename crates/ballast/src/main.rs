@@ -10,10 +10,11 @@ mod supervisor;
 
 use clap::{Parser, Subcommand};
 use commands::{
-    run_attest, run_chat, run_info, run_keygen, run_request, run_seal_weights, run_serve,
-    run_verify_ledger, run_verify_receipt, run_verify_weights, AttestArgs, ChatArgs, CliError,
-    KeygenArgs, RequestArgs, SealWeightsArgs, ServeArgs, VerifyLedgerArgs, VerifyReceiptArgs,
-    VerifyWeightsArgs,
+    run_attest, run_chat, run_export_evidence, run_hash_weights, run_info, run_keygen, run_request,
+    run_seal_weights, run_serve, run_verify_evidence, run_verify_ledger, run_verify_receipt,
+    run_verify_weights, AttestArgs, ChatArgs, CliError, ExportEvidenceArgs, HashWeightsArgs,
+    KeygenArgs, RequestArgs, SealWeightsArgs, ServeArgs, VerifyEvidenceArgs, VerifyLedgerArgs,
+    VerifyReceiptArgs, VerifyWeightsArgs,
 };
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
@@ -37,12 +38,18 @@ enum Commands {
     Keygen(KeygenArgs),
     /// Measure local model weights and optionally verify against a pinned SHA-256 digest.
     VerifyWeights(VerifyWeightsArgs),
+    /// Generate a deterministic per-file SHA-256 weight manifest (`ballast.weight-manifest.v1`).
+    HashWeights(HashWeightsArgs),
     /// Seal local model weights into an authenticated AES-256-GCM archive (`BLSTW01`).
     SealWeights(SealWeightsArgs),
     /// Verify a signed OAGS inference receipt strictly against --pubkey.
     VerifyReceipt(VerifyReceiptArgs),
     /// Verify a full durable JSONL receipt ledger (boot attestation, hash chain, and all Ed25519 signatures).
     VerifyLedger(VerifyLedgerArgs),
+    /// Verify a durable receipt ledger and export a content-free compliance evidence bundle (`ballast.evidence-bundle.v1`).
+    ExportEvidence(ExportEvidenceArgs),
+    /// Verify a compliance evidence bundle (`ballast.evidence-bundle.v1`) strictly against --pubkey.
+    VerifyEvidence(VerifyEvidenceArgs),
     /// Fetch and verify a remote attestation bundle over TLS 1.3-only HTTPS.
     Attest(Box<AttestArgs>),
     /// Send a verified, optionally HPKE-encrypted inference request over TLS 1.3.
@@ -79,9 +86,12 @@ async fn dispatch(command: Commands) -> Result<(), CliError> {
         }
         Commands::Keygen(args) => run_keygen(&args),
         Commands::VerifyWeights(args) => run_verify_weights(&args),
+        Commands::HashWeights(args) => run_hash_weights(&args),
         Commands::SealWeights(args) => run_seal_weights(&args),
         Commands::VerifyReceipt(args) => run_verify_receipt(&args),
         Commands::VerifyLedger(args) => run_verify_ledger(&args),
+        Commands::ExportEvidence(args) => run_export_evidence(&args),
+        Commands::VerifyEvidence(args) => run_verify_evidence(&args),
         Commands::Attest(args) => run_attest(&args).await,
         Commands::Request(args) => run_request(&args).await,
         Commands::Chat(args) => run_chat(&args).await,

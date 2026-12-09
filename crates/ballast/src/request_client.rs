@@ -18,8 +18,8 @@ use ballast_core::schema::{
     build_hpke_stream_aad_prefix, parse_json_no_duplicate_keys, AttestationBundleV1,
     ChatCompletionRequestV1, ChatMessage, ChatMessageRole, CompletionPrompt, CompletionRequestV1,
     EmbeddingInput, EmbeddingRequestV1, HpkeRequestEnvelopeV1, HpkeResponseEnvelopeV1,
-    HpkeStreamChunkV1, InferenceReceiptV1, OagsInferenceGrantV1, ReceiptOutcome, SchemaError,
-    StreamOptionsV1, HPKE_MEDIA_TYPE, HPKE_SCHEMA_VERSION,
+    HpkeStreamChunkV1, InferenceReceiptV1, OagsInferenceGrantV1, ReceiptOutcome, ResponsesInputV1,
+    ResponsesRequestV1, SchemaError, StreamOptionsV1, HPKE_MEDIA_TYPE, HPKE_SCHEMA_VERSION,
 };
 use ballast_core::AssuranceTier;
 use ballast_crypto::hpke::{
@@ -70,6 +70,8 @@ pub enum CliEndpoint {
     Completions,
     /// `POST /v1/embeddings`
     Embeddings,
+    /// `POST /v1/responses`
+    Responses,
 }
 
 impl CliEndpoint {
@@ -80,6 +82,7 @@ impl CliEndpoint {
             Self::Chat => "/v1/chat/completions",
             Self::Completions => "/v1/completions",
             Self::Embeddings => "/v1/embeddings",
+            Self::Responses => "/v1/responses",
         }
     }
 }
@@ -381,14 +384,16 @@ fn prepare_request_body(
             expires_at_unix,
             &response_pubkey,
         )?,
-        CliEndpoint::Completions | CliEndpoint::Embeddings => build_hpke_request_aad_v2(
-            endpoint.path(),
-            request_id,
-            grant_id,
-            assurance_tier,
-            expires_at_unix,
-            &response_pubkey,
-        )?,
+        CliEndpoint::Completions | CliEndpoint::Embeddings | CliEndpoint::Responses => {
+            build_hpke_request_aad_v2(
+                endpoint.path(),
+                request_id,
+                grant_id,
+                assurance_tier,
+                expires_at_unix,
+                &response_pubkey,
+            )?
+        }
     };
     let (req_enc_vec, ciphertext) = seal_once(server_pk, HPKE_INFO_V1, &aad, &request_plaintext)?;
     let request_enc: [u8; 32] = req_enc_vec
@@ -1258,7 +1263,12 @@ fn validate_endpoint_flags(cfg: &RequestConfig<'_>) -> Result<(), RequestClientE
     }
     if cfg.endpoint == CliEndpoint::Completions && cfg.system_file.is_some() {
         return Err(RequestClientError::InvalidArgument(
-            "--system-file is only supported for --endpoint chat",
+            "--system-file is only supported for --endpoint chat or responses",
+        ));
+    }
+    if cfg.endpoint == CliEndpoint::Responses && cfg.stream {
+        return Err(RequestClientError::InvalidArgument(
+            "--stream is not supported for --endpoint responses",
         ));
     }
     Ok(())
@@ -1399,6 +1409,23 @@ fn serialize_prompt_request(
             };
             serde_json::to_vec(&req).map_err(|err| RequestClientError::Http(err.to_string()))?
         }
+        CliEndpoint::Responses => {
+            let req = ResponsesRequestV1 {
+                model,
+                input: ResponsesInputV1::Text(prompt.to_owned()),
+                instructions: system_prompt.map(ToOwned::to_owned),
+                max_output_tokens: max_tokens.and_then(|v| u32::try_from(v).ok()),
+                temperature: None,
+                top_p: None,
+                tools: None,
+                tool_choice: None,
+                parallel_tool_calls: None,
+                text: None,
+                store: Some(false),
+                stream: Some(false),
+            };
+            serde_json::to_vec(&req).map_err(|err| RequestClientError::Http(err.to_string()))?
+        }
     };
 
     Ok((Zeroizing::new(serialized), stream))
@@ -1485,7 +1512,42 @@ fn build_body_file_payload(
                 .map_err(|err| RequestClientError::Http(err.to_string()))?;
             Ok((Zeroizing::new(out), false))
         }
+        CliEndpoint::Responses => build_responses_body_file_payload(cfg, &raw),
     }
+}
+
+fn build_responses_body_file_payload(
+    cfg: &RequestConfig<'_>,
+    raw: &[u8],
+) -> Result<(Zeroizing<Vec<u8>>, bool), RequestClientError> {
+    let mut req: ResponsesRequestV1 = parse_json_no_duplicate_keys(raw)?;
+    if let Some(model) = cfg.model {
+        if req.model != model {
+            return Err(RequestClientError::InvalidArgument(
+                "--model does not match model in --body-file",
+            ));
+        }
+    }
+    if req.store == Some(true) {
+        return Err(RequestClientError::InvalidArgument(
+            "store: true is disallowed on --endpoint responses",
+        ));
+    }
+    if req.stream == Some(true) {
+        return Err(RequestClientError::InvalidArgument(
+            "stream: true is not supported on --endpoint responses",
+        ));
+    }
+    if let Some(mt) = cfg.max_tokens {
+        if req.max_output_tokens.is_some_and(|existing| existing != mt) {
+            return Err(RequestClientError::InvalidArgument(
+                "--max-tokens conflicts with max_output_tokens in --body-file",
+            ));
+        }
+        req.max_output_tokens = Some(mt);
+    }
+    let out = serde_json::to_vec(&req).map_err(|err| RequestClientError::Http(err.to_string()))?;
+    Ok((Zeroizing::new(out), false))
 }
 
 fn decode_bundle_hpke_key_bytes(

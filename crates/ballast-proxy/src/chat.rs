@@ -11,22 +11,22 @@ use ballast_core::schema::{
     OagsInferenceGrantV1, ResponseFormatV1, StreamOptionsV1, ToolChoiceV1, ToolDefinitionV1,
 };
 
-/// Maximum serialized byte size of an inbound `response_format` object (32 KiB).
-const MAX_RESPONSE_FORMAT_BYTES: usize = 32 * 1024;
-/// Maximum JSON nesting depth allowed inside `response_format.json_schema.schema` and tool parameters.
-const MAX_RESPONSE_FORMAT_DEPTH: usize = 16;
-/// Maximum byte length of `response_format.json_schema.name` and tool function names.
+/// Maximum serialized byte size of an inbound `response_format` or `text.format` object (32 KiB).
+pub(crate) const MAX_RESPONSE_FORMAT_BYTES: usize = 32 * 1024;
+/// Maximum JSON nesting depth allowed inside schemas and tool parameters.
+pub(crate) const MAX_RESPONSE_FORMAT_DEPTH: usize = 16;
+/// Maximum byte length of schema names and tool function names.
 const MAX_SCHEMA_NAME_BYTES: usize = 64;
-/// Maximum number of tool definitions accepted per chat request.
-const MAX_TOOLS_COUNT: usize = 64;
+/// Maximum number of tool definitions accepted per request.
+pub(crate) const MAX_TOOLS_COUNT: usize = 64;
 /// Maximum serialized byte size of the `tools` array (128 KiB).
-const MAX_TOOLS_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_TOOLS_BYTES: usize = 128 * 1024;
 /// Maximum number of `tool_calls` allowed on one inbound assistant message.
 const MAX_TOOL_CALLS_PER_MESSAGE: usize = 32;
-/// Maximum byte length of a `tool_call_id` or `tool_calls[].id`.
-const MAX_TOOL_CALL_ID_BYTES: usize = 128;
-/// Maximum number of `tool_calls` retained when sanitizing an upstream assistant message.
-const MAX_SANITIZED_TOOL_CALLS: usize = 64;
+/// Maximum byte length of a `tool_call_id`, `call_id`, or `tool_calls[].id`.
+pub(crate) const MAX_TOOL_CALL_ID_BYTES: usize = 128;
+/// Maximum number of tool calls retained when sanitizing an upstream response.
+pub(crate) const MAX_SANITIZED_TOOL_CALLS: usize = 64;
 use ballast_core::{backend_isolation_mode, BackendIsolationMode, BackendKind};
 use ballast_crypto::keys::{derive_cache_salt, BootSecret};
 use serde_json::{json, Map, Value};
@@ -209,9 +209,9 @@ pub(crate) fn client_includes_usage(options: Option<StreamOptionsV1>) -> bool {
     options.and_then(|o| o.include_usage) != Some(false)
 }
 
-struct BoundedByteCounter {
-    count: usize,
-    limit: usize,
+pub(crate) struct BoundedByteCounter {
+    pub(crate) count: usize,
+    pub(crate) limit: usize,
 }
 
 impl std::io::Write for BoundedByteCounter {
@@ -264,7 +264,7 @@ fn validate_response_format(rf: &ResponseFormatV1) -> Result<(Value, usize), Pla
     Ok((value, serialized_len))
 }
 
-fn check_json_depth(root: &Value, max_depth: usize) -> Result<(), PlanRejection> {
+pub(crate) fn check_json_depth(root: &Value, max_depth: usize) -> Result<(), PlanRejection> {
     let mut stack: Vec<(&Value, usize)> = vec![(root, 1)];
     while let Some((node, depth)) = stack.pop() {
         if depth > max_depth {
@@ -290,7 +290,7 @@ fn check_json_depth(root: &Value, max_depth: usize) -> Result<(), PlanRejection>
     Ok(())
 }
 
-fn is_valid_tool_name(name: &str) -> bool {
+pub(crate) fn is_valid_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_SCHEMA_NAME_BYTES
         && name
@@ -298,7 +298,7 @@ fn is_valid_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn is_valid_tool_call_id(id: &str) -> bool {
+pub(crate) fn is_valid_tool_call_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_TOOL_CALL_ID_BYTES
         && id
@@ -470,7 +470,7 @@ fn validate_and_serialize_message(
     Ok((Value::Object(obj), bytes, call_count))
 }
 
-fn prompt_upper_bound(
+pub(crate) fn prompt_upper_bound(
     message_count: usize,
     total_content_bytes: usize,
     limits: PromptLimits,

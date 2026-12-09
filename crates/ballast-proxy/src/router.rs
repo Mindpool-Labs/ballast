@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Allowlisted Axum routes, request admission, and the plaintext and HPKE dispatch paths for
-//! chat, text completions, and embeddings.
+//! chat, text completions, embeddings, and responses.
 
 use crate::chat::{apply_backend_isolation, PlanRejection};
 use crate::config::HpkeMode;
@@ -58,6 +58,7 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/responses", post(responses))
         .route("/v1/models", get(list_models))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
@@ -208,6 +209,14 @@ async fn embeddings(
     body: Body,
 ) -> Response {
     serve_inference(state, Route::Embeddings, headers, body).await
+}
+
+async fn responses(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    serve_inference(state, Route::Responses, headers, body).await
 }
 
 /// Admission order for every inference route: grant, feature gate, concurrency, body mode.
@@ -681,7 +690,7 @@ async fn complete_response(
     )
     .await;
     let sanitized = match collected {
-        Ok(Ok(bytes)) => match sanitize_non_stream(shape, allowed_tools, &bytes) {
+        Ok(Ok(bytes)) => match sanitize_non_stream(shape, &state.model_id, allowed_tools, &bytes) {
             Ok(sanitized) => sanitized,
             Err(_) => {
                 return upstream_failure(settlement, StatusCode::BAD_GATEWAY, request_id).await
@@ -1577,6 +1586,448 @@ mod hpke_router_tests {
         assert!(text.contains("ballast_grants_rejected_total 1"));
         assert!(!text.contains("tenant-secret"));
         let _ = issuer;
+        Ok(())
+    }
+
+    async fn spawn_mock_responses_backend(
+        recorded: Arc<std::sync::Mutex<Vec<Value>>>,
+        reply_body: Value,
+    ) -> Result<std::net::SocketAddr, Box<dyn Error>> {
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1 as server_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let recorded = Arc::clone(&recorded);
+                let reply_body = reply_body.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: hyper::Request<Incoming>| {
+                        let recorded = Arc::clone(&recorded);
+                        let reply_body = reply_body.clone();
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            if path == "/v1/responses" {
+                                if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                                    if let Ok(mut log) = recorded.lock() {
+                                        log.push(parsed);
+                                    }
+                                }
+                                let out = serde_json::to_vec(&reply_body).unwrap_or_default();
+                                return Ok::<_, Infallible>(
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/json")
+                                        .body(http_body_util::Full::new(bytes::Bytes::from(out)))
+                                        .unwrap_or_else(|_| {
+                                            hyper::Response::new(http_body_util::Full::new(
+                                                bytes::Bytes::new(),
+                                            ))
+                                        }),
+                                );
+                            }
+                            Ok::<_, Infallible>(
+                                hyper::Response::builder()
+                                    .status(404)
+                                    .body(http_body_util::Full::new(bytes::Bytes::new()))
+                                    .unwrap_or_else(|_| {
+                                        hyper::Response::new(http_body_util::Full::new(
+                                            bytes::Bytes::new(),
+                                        ))
+                                    }),
+                            )
+                        }
+                    });
+                    let _ = server_http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), service)
+                        .await;
+                });
+            }
+        });
+        Ok(addr)
+    }
+
+    fn state_with_loopback_upstream(
+        addr: std::net::SocketAddr,
+        tweak: impl FnOnce(&mut crate::ProxyConfig),
+    ) -> Result<(Arc<ProxyState>, Ed25519Keypair, tempfile::TempDir), Box<dyn Error>> {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ballast-crypto/tests/fixtures");
+        let cert = std::fs::read(fixtures.join("test-leaf-cert.pem"))?;
+        let key = std::fs::read(fixtures.join("test-leaf-key.pem"))?;
+        let weights = tempfile::tempdir()?;
+        std::fs::write(weights.path().join("w.bin"), b"weights")?;
+        let issuer = Ed25519Keypair::generate()?;
+        let mut trusted = std::collections::HashMap::new();
+        trusted.insert("issuer-1".to_string(), issuer.verifying_key_bytes());
+        let endpoint = ballast_core::endpoint::BackendEndpoint::LoopbackTcp(addr);
+        let mut config = crate::ProxyConfig::sovereign_local(
+            BackendKind::Vllm,
+            endpoint,
+            "test-model".to_string(),
+            trusted,
+            weights.path().to_path_buf(),
+            cert,
+            ballast_core::secrets::SecretBytes::new(key),
+        );
+        config.allow_loopback_upstream = true;
+        tweak(&mut config);
+        Ok((Arc::new(ProxyState::new(config)?), issuer, weights))
+    }
+
+    fn sample_responses_upstream_reply() -> Value {
+        json!({
+            "id": "resp_e2e_1",
+            "object": "response",
+            "created_at": 1_765_200_000u64,
+            "status": "completed",
+            "error": null,
+            "model": "test-model",
+            "system_fingerprint": "drop-me",
+            "output": [
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "hello from responses",
+                        "annotations": [{"drop": true}]
+                    }]
+                },
+                {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": "call_1",
+                    "name": "lookup_weather",
+                    "arguments": "{\"city\":\"NYC\"}",
+                    "secret": "drop-me"
+                }
+            ],
+            "usage": {
+                "input_tokens": 20,
+                "output_tokens": 10,
+                "total_tokens": 30,
+                "output_tokens_details": {"reasoning_tokens": 4}
+            }
+        })
+    }
+
+    fn sample_responses_request() -> Value {
+        json!({
+            "model": "test-model",
+            "input": "check weather",
+            "instructions": "be concise",
+            "max_output_tokens": 64,
+            "tools": [{
+                "type": "function",
+                "name": "lookup_weather",
+                "description": "Get weather",
+                "parameters": { "type": "object", "properties": { "city": { "type": "string" } } },
+                "strict": true
+            }],
+            "tool_choice": "auto"
+        })
+    }
+
+    fn seal_v2_envelope(
+        proxy_pub: &[u8; 32],
+        path: &str,
+        req_id: &str,
+        grant_id: &str,
+        expires: u64,
+        response_pub: &[u8; 32],
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, [u8; 32]), Box<dyn Error>> {
+        let aad = build_hpke_request_aad_v2(
+            path,
+            req_id,
+            grant_id,
+            AssuranceTier::SovereignLocal,
+            expires,
+            response_pub,
+        )?;
+        let (enc, ciphertext) = seal_once(proxy_pub, HPKE_INFO_V1, &aad, plaintext)?;
+        let req_enc = <[u8; 32]>::try_from(enc.as_slice())?;
+        let envelope = HpkeRequestEnvelopeV1 {
+            schema_version: HPKE_SCHEMA_VERSION.to_string(),
+            request_id: req_id.to_string(),
+            expires_at_unix: expires,
+            enc_base64: STANDARD.encode(&enc),
+            ciphertext_base64: STANDARD.encode(ciphertext),
+            response_enc_pubkey_base64: STANDARD.encode(response_pub),
+        };
+        Ok((serde_json::to_vec(&envelope)?, req_enc))
+    }
+
+    #[tokio::test]
+    async fn responses_route_fail_closed_rejections() -> TestResult {
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr =
+            spawn_mock_responses_backend(Arc::clone(&recorded), sample_responses_upstream_reply())
+                .await?;
+        let (state, issuer, _weights) = state_with_loopback_upstream(addr, |_| {})?;
+        let grant_plain = grant_envelope(&state, &issuer, "tenant-resp-reject")?;
+
+        for bad in [
+            json!({ "model": "test-model", "input": "hi", "store": true }),
+            json!({ "model": "test-model", "input": "hi", "stream": true }),
+            json!({ "model": "test-model", "input": "hi", "previous_response_id": "resp_0" }),
+        ] {
+            let (status, val) = post_to(
+                &state,
+                "/v1/responses",
+                "application/json",
+                &grant_plain,
+                serde_json::to_vec(&bad)?,
+            )
+            .await?;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(error_type(&val), Some("invalid_request"));
+        }
+        assert_eq!(
+            state.ledger.spent(&ledger_key("grt_tenant-resp-reject")),
+            None
+        );
+
+        let no_tools_req = json!({ "model": "test-model", "input": "do not call tools" });
+        let (bad_gw_status, bad_gw_val) = post_to(
+            &state,
+            "/v1/responses",
+            "application/json",
+            &grant_plain,
+            serde_json::to_vec(&no_tools_req)?,
+        )
+        .await?;
+        assert_eq!(bad_gw_status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(error_type(&bad_gw_val), Some("upstream_error"));
+        Ok(())
+    }
+
+    async fn fetch_metrics_text(app: axum::Router, token: &str) -> Result<String, Box<dyn Error>> {
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        Ok(String::from_utf8(
+            resp.into_body().collect().await?.to_bytes().to_vec(),
+        )?)
+    }
+
+    #[tokio::test]
+    async fn responses_route_plaintext_receipt_and_metrics() -> TestResult {
+        use ballast_core::schema::InferenceReceiptV1;
+        use ballast_crypto::receipt::verify_receipt;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr =
+            spawn_mock_responses_backend(Arc::clone(&recorded), sample_responses_upstream_reply())
+                .await?;
+        let log_dir = tempfile::tempdir()?;
+        let log_path = log_dir.path().to_path_buf();
+        let operator_token = "0123456789abcdef0123456789abcdef01234567";
+        let (state, issuer, _weights) = state_with_loopback_upstream(addr, |cfg| {
+            cfg.receipt_log_dir = Some(log_path);
+            cfg.metrics_bearer_token = Some(ballast_core::secrets::SecretBytes::new(
+                operator_token.as_bytes().to_vec(),
+            ));
+        })?;
+        let app = build_router(Arc::clone(&state));
+        let grant_plain = grant_envelope(&state, &issuer, "tenant-resp-plain")?;
+
+        let plain_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", "application/json")
+                    .header("x-oags-grant", &grant_plain)
+                    .body(Body::from(serde_json::to_vec(&sample_responses_request())?))?,
+            )
+            .await?;
+        assert_eq!(plain_resp.status(), axum::http::StatusCode::OK);
+        let receipt_hdr = plain_resp
+            .headers()
+            .get(super::RECEIPT_HEADER)
+            .ok_or("missing receipt header")?
+            .to_str()?
+            .to_string();
+        let plain_bytes = plain_resp.into_body().collect().await?.to_bytes();
+        let plain_text = String::from_utf8_lossy(&plain_bytes);
+        assert!(plain_text.contains("\"hello from responses\""));
+        assert!(plain_text.contains("\"lookup_weather\""));
+        assert!(!plain_text.contains("system_fingerprint"));
+        assert!(!plain_text.contains("annotations"));
+        assert!(!plain_text.contains("reasoning_tokens"));
+
+        let receipt: InferenceReceiptV1 =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&receipt_hdr)?)?;
+        verify_receipt(&state.receipt_verifying_key(), &receipt)?;
+        assert_eq!(receipt.outcome, ReceiptOutcome::Succeeded);
+        assert_eq!(receipt.prompt_tokens, Some(20));
+        assert_eq!(receipt.completion_tokens, Some(10));
+        assert_eq!(
+            state.ledger.spent(&ledger_key("grt_tenant-resp-plain")),
+            Some(30)
+        );
+        {
+            let log = recorded.lock().map_err(|_| "lock poisoned")?;
+            let forwarded = log.first().ok_or("no upstream request")?;
+            assert_eq!(forwarded["store"], json!(false));
+            assert_eq!(forwarded["max_output_tokens"], json!(64));
+            assert!(forwarded["cache_salt"].as_str().is_some());
+        }
+
+        let log_file = std::fs::read_dir(log_dir.path())?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+            .ok_or("missing receipt log file")?;
+        assert_eq!(std::fs::read_to_string(log_file)?.lines().count(), 2);
+
+        let metrics_text = fetch_metrics_text(app, operator_token).await?;
+        assert!(metrics_text
+            .contains("ballast_requests_total{route=\"responses\",mode=\"plaintext\"} 1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_route_hpke_round_trip_and_receipt() -> TestResult {
+        use ballast_core::schema::{
+            build_hpke_response_aad, parse_json_no_duplicate_keys, HpkeResponseEnvelopeV1,
+            InferenceReceiptV1,
+        };
+        use ballast_crypto::hpke::{open_once, RecipientKeypair};
+        use ballast_crypto::receipt::verify_receipt;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr =
+            spawn_mock_responses_backend(Arc::clone(&recorded), sample_responses_upstream_reply())
+                .await?;
+        let operator_token = "0123456789abcdef0123456789abcdef01234567";
+        let (state, issuer, _weights) = state_with_loopback_upstream(addr, |cfg| {
+            cfg.hpke_mode = HpkeMode::Required;
+            cfg.metrics_bearer_token = Some(ballast_core::secrets::SecretBytes::new(
+                operator_token.as_bytes().to_vec(),
+            ));
+        })?;
+        let app = build_router(Arc::clone(&state));
+        let grant_hpke = grant_envelope(&state, &issuer, "tenant-resp-hpke")?;
+        let proxy_pub = state.hpke_public_key().ok_or("no HPKE key")?;
+        let client = RecipientKeypair::generate()?;
+        let response_pub = client.public_key().public_key_bytes();
+        let expires = now()?.saturating_add(60);
+        let req_id = "req.resp-hpke-1";
+        let req_bytes = serde_json::to_vec(&sample_responses_request())?;
+        let (env_bytes, req_enc) = seal_v2_envelope(
+            &proxy_pub,
+            "/v1/responses",
+            req_id,
+            "grt_tenant-resp-hpke",
+            expires,
+            &response_pub,
+            &req_bytes,
+        )?;
+        let hpke_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", HPKE_MEDIA_TYPE)
+                    .header("x-oags-grant", &grant_hpke)
+                    .body(Body::from(env_bytes))?,
+            )
+            .await?;
+        assert_eq!(hpke_resp.status(), axum::http::StatusCode::OK);
+        let hpke_receipt_hdr = hpke_resp
+            .headers()
+            .get(super::RECEIPT_HEADER)
+            .ok_or("missing hpke receipt header")?
+            .to_str()?
+            .to_string();
+        let hpke_body = hpke_resp.into_body().collect().await?.to_bytes();
+        let resp_env: HpkeResponseEnvelopeV1 = parse_json_no_duplicate_keys(&hpke_body)?;
+        let resp_aad = build_hpke_response_aad(
+            req_id,
+            "grt_tenant-resp-hpke",
+            AssuranceTier::SovereignLocal,
+            &req_enc,
+        )?;
+        let opened = open_once(
+            client.secret(),
+            &STANDARD.decode(&resp_env.enc_base64)?,
+            HPKE_INFO_V1,
+            &resp_aad,
+            &STANDARD.decode(&resp_env.ciphertext_base64)?,
+        )?;
+        let opened_json: Value = serde_json::from_slice(&opened)?;
+        assert_eq!(opened_json["object"], "response");
+        assert_eq!(
+            opened_json["output"][0]["content"][0]["text"],
+            "hello from responses"
+        );
+        let hpke_receipt: InferenceReceiptV1 =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&hpke_receipt_hdr)?)?;
+        verify_receipt(&state.receipt_verifying_key(), &hpke_receipt)?;
+        assert!(hpke_receipt.response_envelope_sha256.is_some());
+
+        let metrics_text = fetch_metrics_text(app, operator_token).await?;
+        assert!(
+            metrics_text.contains("ballast_requests_total{route=\"responses\",mode=\"hpke\"} 1")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_route_hpke_rejects_cross_route_aad() -> TestResult {
+        let (state, issuer, _weights) =
+            offline_state(BackendKind::Vllm, |cfg| cfg.hpke_mode = HpkeMode::Required)?;
+        let grant_hpke = grant_envelope(&state, &issuer, "tenant-resp-aad")?;
+        let proxy_pub = state.hpke_public_key().ok_or("no HPKE key")?;
+        let response_pub = generate_recipient_key()?.1;
+        let expires = now()?.saturating_add(60);
+        let req_bytes = serde_json::to_vec(&sample_responses_request())?;
+        let (wrong_env, _) = seal_v2_envelope(
+            &proxy_pub,
+            "/v1/completions",
+            "req.resp-wrong-route",
+            "grt_tenant-resp-aad",
+            expires,
+            &response_pub,
+            &req_bytes,
+        )?;
+        let (wrong_status, wrong_val) = post_to(
+            &state,
+            "/v1/responses",
+            HPKE_MEDIA_TYPE,
+            &grant_hpke,
+            wrong_env,
+        )
+        .await?;
+        assert_eq!(wrong_status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error_type(&wrong_val), Some("decrypt_failed"));
         Ok(())
     }
 }

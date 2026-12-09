@@ -4,6 +4,7 @@
 //! Ed25519 receipts, and RFC 9180 HPKE primitives for Ballast.
 
 pub mod error;
+pub mod evidence;
 pub mod hpke;
 pub mod keys;
 pub mod ledger;

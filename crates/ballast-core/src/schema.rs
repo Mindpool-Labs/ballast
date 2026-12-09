@@ -1903,6 +1903,398 @@ impl fmt::Debug for CompletionRequestV1 {
     }
 }
 
+fn zeroize_json_value(value: &mut serde_json::Value) {
+    use zeroize::Zeroize;
+    match value {
+        serde_json::Value::String(text) => text.zeroize(),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (mut key, mut val) in std::mem::take(map) {
+                key.zeroize();
+                zeroize_json_value(&mut val);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+/// Allowlisted `OpenAI` Responses API message roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResponsesMessageRole {
+    System,
+    Developer,
+    User,
+    Assistant,
+}
+
+/// Fixed `"message"` type tag for [`ResponsesMessageItemV1`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponsesMessageItemType {
+    Message,
+}
+
+/// Fixed `"function_call_output"` type tag for [`ResponsesFunctionCallOutputItemV1`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponsesFunctionCallOutputType {
+    FunctionCallOutput,
+}
+
+/// Allowlisted content part inside a Responses API message item (`type: "input_text"` only).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResponsesContentPartV1 {
+    InputText { text: String },
+}
+
+impl Drop for ResponsesContentPartV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        match self {
+            Self::InputText { text } => text.zeroize(),
+        }
+    }
+}
+
+impl fmt::Debug for ResponsesContentPartV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InputText { .. } => f
+                .debug_struct("ResponsesContentPartV1::InputText")
+                .field("text", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+/// Message content in a Responses API input item (plain string or `input_text` parts).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResponsesMessageContentV1 {
+    Text(String),
+    Parts(Vec<ResponsesContentPartV1>),
+}
+
+impl Drop for ResponsesMessageContentV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Self::Text(text) = self {
+            text.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for ResponsesMessageContentV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(_) => f
+                .debug_tuple("ResponsesMessageContentV1::Text")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::Parts(parts) => f
+                .debug_struct("ResponsesMessageContentV1::Parts")
+                .field("count", &parts.len())
+                .finish(),
+        }
+    }
+}
+
+/// Message item inside `ResponsesInputV1::Items`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesMessageItemV1 {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ResponsesMessageItemType>,
+    pub role: ResponsesMessageRole,
+    pub content: ResponsesMessageContentV1,
+}
+
+impl fmt::Debug for ResponsesMessageItemV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponsesMessageItemV1")
+            .field("kind", &self.kind)
+            .field("role", &self.role)
+            .field("content", &self.content)
+            .finish()
+    }
+}
+
+/// Function tool output item inside `ResponsesInputV1::Items`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesFunctionCallOutputItemV1 {
+    #[serde(rename = "type")]
+    pub kind: ResponsesFunctionCallOutputType,
+    pub call_id: String,
+    pub output: String,
+}
+
+impl Drop for ResponsesFunctionCallOutputItemV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.call_id.zeroize();
+        self.output.zeroize();
+    }
+}
+
+impl fmt::Debug for ResponsesFunctionCallOutputItemV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponsesFunctionCallOutputItemV1")
+            .field("kind", &self.kind)
+            .field("call_id", &"[REDACTED]")
+            .field("output", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// One allowlisted item in `ResponsesInputV1::Items`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResponsesInputItemV1 {
+    Message(ResponsesMessageItemV1),
+    FunctionCallOutput(ResponsesFunctionCallOutputItemV1),
+}
+
+impl fmt::Debug for ResponsesInputItemV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(msg) => f
+                .debug_tuple("ResponsesInputItemV1::Message")
+                .field(msg)
+                .finish(),
+            Self::FunctionCallOutput(output) => f
+                .debug_tuple("ResponsesInputItemV1::FunctionCallOutput")
+                .field(output)
+                .finish(),
+        }
+    }
+}
+
+/// Input payload for `POST /v1/responses` (single text string or typed input items).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResponsesInputV1 {
+    Text(String),
+    Items(Vec<ResponsesInputItemV1>),
+}
+
+impl Drop for ResponsesInputV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Self::Text(text) = self {
+            text.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for ResponsesInputV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(_) => f
+                .debug_tuple("ResponsesInputV1::Text")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::Items(items) => f
+                .debug_struct("ResponsesInputV1::Items")
+                .field("count", &items.len())
+                .finish(),
+        }
+    }
+}
+
+/// Flat function tool definition in `ResponsesRequestV1::tools`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesToolV1 {
+    #[serde(rename = "type")]
+    pub kind: ToolTypeV1,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+impl Drop for ResponsesToolV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.name.zeroize();
+        if let Some(desc) = self.description.as_mut() {
+            desc.zeroize();
+        }
+        if let Some(params) = self.parameters.as_mut() {
+            zeroize_json_value(params);
+        }
+    }
+}
+
+impl fmt::Debug for ResponsesToolV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponsesToolV1")
+            .field("kind", &self.kind)
+            .field("name", &"[REDACTED]")
+            .field("description", &"[REDACTED]")
+            .field("parameters", &"[REDACTED]")
+            .field("strict", &self.strict)
+            .finish()
+    }
+}
+
+/// Flat object form of `tool_choice` forcing one named function in `/v1/responses`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesToolChoiceNamedV1 {
+    #[serde(rename = "type")]
+    pub kind: ToolTypeV1,
+    pub name: String,
+}
+
+impl Drop for ResponsesToolChoiceNamedV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.name.zeroize();
+    }
+}
+
+impl fmt::Debug for ResponsesToolChoiceNamedV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponsesToolChoiceNamedV1")
+            .field("kind", &self.kind)
+            .field("name", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Allowlisted `tool_choice` parameter for `POST /v1/responses`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResponsesToolChoiceV1 {
+    Mode(ToolChoiceModeV1),
+    Named(ResponsesToolChoiceNamedV1),
+}
+
+/// Allowlisted `text.format` modes for `POST /v1/responses`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResponsesTextFormatV1 {
+    Text {},
+    JsonObject {},
+    JsonSchema {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        schema: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strict: Option<bool>,
+    },
+}
+
+impl Drop for ResponsesTextFormatV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Self::JsonSchema {
+            name,
+            description,
+            schema,
+            ..
+        } = self
+        {
+            name.zeroize();
+            if let Some(desc) = description.as_mut() {
+                desc.zeroize();
+            }
+            zeroize_json_value(schema);
+        }
+    }
+}
+
+impl fmt::Debug for ResponsesTextFormatV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text {} => f.write_str("ResponsesTextFormatV1::Text"),
+            Self::JsonObject {} => f.write_str("ResponsesTextFormatV1::JsonObject"),
+            Self::JsonSchema { strict, .. } => f
+                .debug_struct("ResponsesTextFormatV1::JsonSchema")
+                .field("name", &"[REDACTED]")
+                .field("description", &"[REDACTED]")
+                .field("schema", &"[REDACTED]")
+                .field("strict", strict)
+                .finish(),
+        }
+    }
+}
+
+/// Allowlisted `text` configuration object for `POST /v1/responses`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesTextConfigV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<ResponsesTextFormatV1>,
+}
+
+/// Strict allowlisted `POST /v1/responses` inbound request body.
+///
+/// Rejects unknown fields (`previous_response_id`, `metadata`, `user`, `reasoning`, etc.)
+/// fail-closed. Sensitive prompt, instruction, tool, and schema buffers are zeroized on drop.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesRequestV1 {
+    pub model: String,
+    pub input: ResponsesInputV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ResponsesToolV1>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ResponsesToolChoiceV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<ResponsesTextConfigV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+}
+
+impl Drop for ResponsesRequestV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.model.zeroize();
+        if let Some(instructions) = self.instructions.as_mut() {
+            instructions.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for ResponsesRequestV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponsesRequestV1")
+            .field("model", &"[REDACTED]")
+            .field("input", &self.input)
+            .field("has_instructions", &self.instructions.is_some())
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("tool_count", &self.tools.as_ref().map_or(0, Vec::len))
+            .field("store", &self.store)
+            .field("stream", &self.stream)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2322,5 +2714,123 @@ mod tests {
         let comp_unknown = br#"{"model":"llama-3","prompt":"hi","cache_salt":"forged"}"#;
         assert!(parse_json_no_duplicate_keys::<CompletionRequestV1>(comp_unknown).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn responses_request_schema_redacts_debug_and_zeroizes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let text_raw = br#"{
+            "model": "llama-3",
+            "input": "secret user prompt",
+            "instructions": "secret system prompt",
+            "max_output_tokens": 128,
+            "temperature": 0.5,
+            "top_p": 0.9,
+            "store": false,
+            "stream": false
+        }"#;
+        let text_req: ResponsesRequestV1 = parse_json_no_duplicate_keys(text_raw)?;
+        assert_eq!(text_req.model, "llama-3");
+        assert_eq!(text_req.max_output_tokens, Some(128));
+        assert_eq!(text_req.store, Some(false));
+        let dbg = format!("{text_req:?}");
+        assert!(!dbg.contains("llama-3"));
+        assert!(!dbg.contains("secret user prompt"));
+        assert!(!dbg.contains("secret system prompt"));
+
+        let items_raw = br#"{
+            "model": "llama-3",
+            "input": [
+                {"role": "developer", "content": "secret dev"},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "secret part"}]},
+                {"role": "assistant", "content": "secret assistant"},
+                {"type": "function_call_output", "call_id": "call_secret_1", "output": "secret tool result"}
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "secret_fn_tool",
+                    "description": "secret tool description",
+                    "parameters": {"type": "object", "properties": {"secret_arg": {"type": "string"}}},
+                    "strict": true
+                }
+            ],
+            "tool_choice": {"type": "function", "name": "secret_fn_tool"},
+            "parallel_tool_calls": false,
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "secret_schema",
+                    "description": "secret schema desc",
+                    "schema": {"type": "object", "properties": {"secret_field": {"type": "string"}}},
+                    "strict": true
+                }
+            }
+        }"#;
+        let items_req: ResponsesRequestV1 = parse_json_no_duplicate_keys(items_raw)?;
+        let items_dbg = format!("{items_req:?}");
+        for secret in [
+            "secret dev",
+            "secret part",
+            "secret assistant",
+            "call_secret_1",
+            "secret tool result",
+            "secret_fn_tool",
+            "secret tool description",
+            "secret_arg",
+            "secret_schema",
+            "secret schema desc",
+            "secret_field",
+        ] {
+            assert!(!items_dbg.contains(secret), "debug leaked {secret}");
+        }
+        if let Some(tools) = items_req.tools.as_ref() {
+            assert!(!format!("{tools:?}").contains("secret_fn_tool"));
+        }
+        if let Some(choice) = items_req.tool_choice.as_ref() {
+            assert!(!format!("{choice:?}").contains("secret_fn_tool"));
+        }
+        if let Some(text) = items_req.text.as_ref() {
+            assert!(!format!("{text:?}").contains("secret_schema"));
+        }
+        if let ResponsesInputV1::Items(items) = &items_req.input {
+            assert!(!format!("{items:?}").contains("secret"));
+        }
+
+        let mut val = serde_json::json!({"a": "secret", "b": ["secret2"]});
+        zeroize_json_value(&mut val);
+        assert_eq!(val, serde_json::json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn responses_request_schema_rejects_unknown_and_duplicate_fields() {
+        for bad in [
+            br#"{"model":"m","input":"hi","previous_response_id":"resp_1"}"#.as_slice(),
+            br#"{"model":"m","input":"hi","metadata":{"a":"b"}}"#.as_slice(),
+            br#"{"model":"m","input":[{"type":"message","role":"user","content":"hi","extra":1}]}"#
+                .as_slice(),
+            br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://x"}]}]}"#
+                .as_slice(),
+            br#"{"model":"m","input":[{"type":"function_call_output","call_id":"c1","output":"ok","extra":1}]}"#
+                .as_slice(),
+            br#"{"model":"m","input":"hi","tools":[{"type":"web_search"}]}"#.as_slice(),
+            br#"{"model":"m","input":"hi","tools":[{"type":"function","name":"f","extra":1}]}"#
+                .as_slice(),
+            br#"{"model":"m","input":"hi","tool_choice":{"type":"function","name":"f","extra":1}}"#
+                .as_slice(),
+            br#"{"model":"m","input":"hi","text":{"format":{"type":"text","extra":1}}}"#
+                .as_slice(),
+            br#"{"model":"m","input":"hi","text":{"format":{"type":"json_object","extra":1}}}"#
+                .as_slice(),
+            br#"{"model":"m","input":"hi","text":{"extra":1}}"#.as_slice(),
+            br#"{"model":"m","model":"m2","input":"hi"}"#.as_slice(),
+        ] {
+            assert!(
+                parse_json_no_duplicate_keys::<ResponsesRequestV1>(bad).is_err(),
+                "expected rejection for {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 }

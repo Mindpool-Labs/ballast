@@ -33,6 +33,8 @@ pub(crate) struct ProxyMetrics {
     requests_completions_plaintext: AtomicU64,
     requests_embeddings_hpke: AtomicU64,
     requests_embeddings_plaintext: AtomicU64,
+    requests_responses_hpke: AtomicU64,
+    requests_responses_plaintext: AtomicU64,
     receipts_succeeded: AtomicU64,
     receipts_upstream_error: AtomicU64,
     receipts_client_aborted: AtomicU64,
@@ -56,6 +58,8 @@ impl ProxyMetrics {
             (Route::Completions, false) => &self.requests_completions_plaintext,
             (Route::Embeddings, true) => &self.requests_embeddings_hpke,
             (Route::Embeddings, false) => &self.requests_embeddings_plaintext,
+            (Route::Responses, true) => &self.requests_responses_hpke,
+            (Route::Responses, false) => &self.requests_responses_plaintext,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -171,6 +175,8 @@ impl ProxyMetrics {
                 "plaintext",
                 &self.requests_embeddings_plaintext,
             ),
+            ("responses", "hpke", &self.requests_responses_hpke),
+            ("responses", "plaintext", &self.requests_responses_plaintext),
         ] {
             let _ = writeln!(
                 out,

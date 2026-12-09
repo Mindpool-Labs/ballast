@@ -9,10 +9,11 @@ use crate::chat::{
 use crate::completions::{plan_completion, sanitize_text_completion};
 use crate::embeddings::{plan_embedding, sanitize_embeddings};
 use crate::envelope::RequestAad;
+use crate::responses::{plan_responses, sanitize_response};
 use crate::sse::SseKind;
 use ballast_core::schema::{
     parse_json_no_duplicate_keys, ChatCompletionRequestV1, CompletionRequestV1, EmbeddingRequestV1,
-    OagsInferenceGrantV1,
+    OagsInferenceGrantV1, ResponsesRequestV1,
 };
 use serde_json::{Map, Value};
 
@@ -27,6 +28,7 @@ pub(crate) enum Route {
     Chat,
     Completions,
     Embeddings,
+    Responses,
 }
 
 impl Route {
@@ -36,6 +38,7 @@ impl Route {
             Self::Chat => "/v1/chat/completions",
             Self::Completions => "/v1/completions",
             Self::Embeddings => "/v1/embeddings",
+            Self::Responses => "/v1/responses",
         }
     }
 
@@ -43,7 +46,7 @@ impl Route {
     pub(crate) const fn request_aad(self) -> RequestAad {
         match self {
             Self::Chat => RequestAad::V1,
-            Self::Completions | Self::Embeddings => RequestAad::V2(self.path()),
+            Self::Completions | Self::Embeddings | Self::Responses => RequestAad::V2(self.path()),
         }
     }
 }
@@ -54,6 +57,7 @@ pub(crate) enum Request {
     Chat(ChatCompletionRequestV1),
     Completion(CompletionRequestV1),
     Embedding(EmbeddingRequestV1),
+    Responses(ResponsesRequestV1),
 }
 
 impl Request {
@@ -63,6 +67,7 @@ impl Request {
             Self::Chat(req) => &req.model,
             Self::Completion(req) => &req.model,
             Self::Embedding(req) => &req.model,
+            Self::Responses(req) => &req.model,
         }
     }
 }
@@ -100,6 +105,14 @@ pub(crate) fn parse_request(route: Route, bytes: &[u8]) -> Option<Parsed> {
                 stream: false,
             })
         }
+        Route::Responses => {
+            let req: ResponsesRequestV1 = parse_json_no_duplicate_keys(bytes).ok()?;
+            let stream = req.stream.unwrap_or(false);
+            Some(Parsed {
+                request: Request::Responses(req),
+                stream,
+            })
+        }
     }
 }
 
@@ -114,6 +127,10 @@ pub(crate) enum Shape {
         inputs: usize,
         dimensions: Option<u32>,
     },
+    Responses {
+        require_tool_call: bool,
+        allow_parallel_tool_calls: bool,
+    },
 }
 
 impl Shape {
@@ -121,7 +138,9 @@ impl Shape {
     pub(crate) const fn max_response_bytes(self) -> usize {
         match self {
             Self::Embedding { .. } => MAX_EMBEDDING_RESPONSE_BYTES,
-            Self::Chat | Self::Completion { .. } => MAX_UPSTREAM_RESPONSE_BYTES,
+            Self::Chat | Self::Completion { .. } | Self::Responses { .. } => {
+                MAX_UPSTREAM_RESPONSE_BYTES
+            }
         }
     }
 
@@ -130,7 +149,7 @@ impl Shape {
         match self {
             Self::Chat => Some(SseKind::Chat),
             Self::Completion { .. } => Some(SseKind::Completion),
-            Self::Embedding { .. } => None,
+            Self::Embedding { .. } | Self::Responses { .. } => None,
         }
     }
 }
@@ -163,6 +182,7 @@ pub(crate) fn plan_request(
         Request::Chat(req) => plan_chat(req, grant, limits),
         Request::Completion(req) => plan_completion(req, grant, limits),
         Request::Embedding(req) => plan_embedding(req, grant, limits),
+        Request::Responses(req) => plan_responses(req, grant, limits),
     }
 }
 
@@ -172,6 +192,7 @@ pub(crate) fn plan_request(
 /// Returns [`SanitizeRejection`] when the body does not match the shape.
 pub(crate) fn sanitize_non_stream(
     shape: Shape,
+    expected_model: &str,
     allowed_tools: &[String],
     bytes: &[u8],
 ) -> Result<SanitizedBody, SanitizeRejection> {
@@ -179,5 +200,15 @@ pub(crate) fn sanitize_non_stream(
         Shape::Chat => sanitize_completion(bytes, allowed_tools),
         Shape::Completion { prompts } => sanitize_text_completion(bytes, prompts),
         Shape::Embedding { inputs, dimensions } => sanitize_embeddings(bytes, inputs, dimensions),
+        Shape::Responses {
+            require_tool_call,
+            allow_parallel_tool_calls,
+        } => sanitize_response(
+            bytes,
+            expected_model,
+            allowed_tools,
+            require_tool_call,
+            allow_parallel_tool_calls,
+        ),
     }
 }
