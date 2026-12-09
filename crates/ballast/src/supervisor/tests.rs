@@ -324,6 +324,7 @@ async fn upstream_lock_is_exclusive_and_never_inherited() -> TestResult {
 
 #[tokio::test]
 async fn stale_socket_is_removed_and_live_socket_is_refused() -> TestResult {
+    let _fork_guard = FORK_GUARD.lock().await;
     let fx = fixture()?;
     drop(StdUnixListener::bind(&fx.sock)?);
     clear_stale_socket(&fx.sock).await?;
@@ -814,6 +815,7 @@ async fn shutdown_cuts_an_open_client_stream() -> TestResult {
 /// A shutdown request queued before startup must stop the run before any backend is spawned.
 #[tokio::test]
 async fn shutdown_queued_before_spawn_never_starts_the_backend() -> TestResult {
+    let _fork_guard = FORK_GUARD.lock().await;
     let fx = fixture()?;
     let listen = free_addr()?;
     let args = sovereign_local_test_args(

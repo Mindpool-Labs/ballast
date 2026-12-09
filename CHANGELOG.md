@@ -5,6 +5,11 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1]
+
+### Fixed
+- Serialized `shutdown_queued_before_spawn_never_starts_the_backend` and `stale_socket_is_removed_and_live_socket_is_refused` under `FORK_GUARD` in `crates/ballast/src/supervisor/tests.rs` so concurrent `UmaskGuard` mutations cannot race with supervised Unix socket creation in CI.
+
 ## [0.8.0]
 
 ### Added
