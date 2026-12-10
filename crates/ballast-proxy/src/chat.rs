@@ -30,6 +30,7 @@ pub(crate) const MAX_SANITIZED_TOOL_CALLS: usize = 64;
 use ballast_core::{backend_isolation_mode, BackendIsolationMode, BackendKind};
 use ballast_crypto::keys::{derive_cache_salt, BootSecret};
 use serde_json::{json, Map, Value};
+use zeroize::Zeroizing;
 
 /// Conservative token overhead terms for the prompt upper bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +178,8 @@ pub(crate) fn plan_chat(
     }
     Ok(Plan {
         route: Route::Chat,
+        model: req.model,
+        adapter_manifest_sha256: None,
         stream,
         reserved,
         fields,
@@ -500,7 +503,7 @@ const fn role_name(role: ChatMessageRole) -> &'static str {
 
 /// Applies the backend's cache isolation to the upstream field map.
 ///
-/// * `vllm` receives a server-derived HMAC `cache_salt` for the tenant.
+/// * `vllm` receives a server-derived HMAC `cache_salt` over `tenant_id || "\0" || resolved_model_id`.
 /// * `llama-cpp` receives `cache_prompt: false`.
 /// * `sglang` and `mlx` rely on the single-tenant process lock, which the caller enforces.
 ///
@@ -511,10 +514,20 @@ pub(crate) fn apply_backend_isolation(
     backend: BackendKind,
     boot: &BootSecret,
     tenant_id: &str,
+    resolved_model_id: &str,
 ) -> Result<(), ProxyError> {
     match backend_isolation_mode(backend) {
         BackendIsolationMode::HmacCacheSalt => {
-            let salt = derive_cache_salt(boot, tenant_id)?;
+            let mut salt_input = Zeroizing::new(String::with_capacity(
+                tenant_id
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(resolved_model_id.len()),
+            ));
+            salt_input.push_str(tenant_id);
+            salt_input.push('\0');
+            salt_input.push_str(resolved_model_id);
+            let salt = derive_cache_salt(boot, &salt_input)?;
             fields.insert("cache_salt".to_string(), Value::String(salt));
         }
         BackendIsolationMode::DisablePromptCache => {
@@ -796,22 +809,50 @@ mod tests {
     fn backend_isolation_matches_the_matrix() -> Result<(), ProxyError> {
         let boot = BootSecret::generate()?;
         let mut vllm = Map::new();
-        apply_backend_isolation(&mut vllm, BackendKind::Vllm, &boot, "tenant-a")?;
+        apply_backend_isolation(
+            &mut vllm,
+            BackendKind::Vllm,
+            &boot,
+            "tenant-a",
+            "model-base",
+        )?;
         let salt = vllm
             .get("cache_salt")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_string();
         assert_eq!(salt.len(), 64);
 
+        let mut vllm_adapter = Map::new();
+        apply_backend_isolation(
+            &mut vllm_adapter,
+            BackendKind::Vllm,
+            &boot,
+            "tenant-a",
+            "lora-1",
+        )?;
+        let adapter_salt = vllm_adapter
+            .get("cache_salt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert_eq!(adapter_salt.len(), 64);
+        assert_ne!(salt, adapter_salt);
+
         let mut llama = Map::new();
-        apply_backend_isolation(&mut llama, BackendKind::LlamaCpp, &boot, "tenant-a")?;
+        apply_backend_isolation(
+            &mut llama,
+            BackendKind::LlamaCpp,
+            &boot,
+            "tenant-a",
+            "model-base",
+        )?;
         assert_eq!(llama.get("cache_prompt"), Some(&Value::Bool(false)));
         assert!(llama.get("cache_salt").is_none());
 
         for backend in [BackendKind::Sglang, BackendKind::Mlx] {
             let mut map = Map::new();
-            apply_backend_isolation(&mut map, backend, &boot, "tenant-a")?;
-            assert!(map.is_empty());
+            apply_backend_isolation(&mut map, backend, &boot, "tenant-a", "model-base")?;
+            assert_eq!(map.len(), 0);
         }
         Ok(())
     }

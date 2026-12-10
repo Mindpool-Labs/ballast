@@ -12,7 +12,10 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest::{Context, SHA256};
-use ballast_core::schema::{parse_json_no_duplicate_keys, AttestationBundleV1, MAX_SAFE_JSON_INT};
+use ballast_core::schema::{
+    parse_json_no_duplicate_keys, validate_measured_adapters, AttestationBundleV1,
+    MAX_SAFE_JSON_INT,
+};
 use ballast_core::{is_valid_sha256_hex, AssuranceTier};
 use serde::{Deserialize, Serialize};
 
@@ -258,6 +261,8 @@ pub fn export_evidence_bundle_segments(
         verify_and_hash_ledger_segments(ledger_paths, pubkey_base64, checkpoint)?;
 
     validate_public_model_id(&boot_attestation.model_id)?;
+    validate_measured_adapters(&boot_attestation.model_id, &boot_attestation.lora_adapters)
+        .map_err(|err| CryptoError::Schema(err.to_string()))?;
 
     let audience_sha256 = sha256_hex(&verifying_key);
     let exported_at_unix = current_unix_timestamp()?;
@@ -371,6 +376,11 @@ pub fn verify_evidence_bundle_segments(
     }
 
     validate_public_model_id(&bundle.boot_attestation.model_id)?;
+    validate_measured_adapters(
+        &bundle.boot_attestation.model_id,
+        &bundle.boot_attestation.lora_adapters,
+    )
+    .map_err(|err| CryptoError::Schema(err.to_string()))?;
     validate_summary_consistency(&bundle.ledger_summary, &bundle.boot_attestation)?;
 
     let canonical_payload = EvidenceBundleCanonicalPayload {
@@ -1085,6 +1095,7 @@ mod tests {
             tee_quote_base64: None,
             gpu_attestation: None,
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         let sig = sign_attestation(keypair, &payload)?;
         Ok(payload.into_signed(sig))
@@ -1114,6 +1125,7 @@ mod tests {
             outcome: ReceiptOutcome::Succeeded,
             response_envelope_sha256: None,
             issued_at_unix: 1_700_000_000_u64.saturating_add(seq),
+            adapter_manifest_sha256: None,
         };
         let sig = sign_receipt(keypair, &payload)?;
         Ok(payload.into_signed(sig))
@@ -1236,6 +1248,7 @@ mod tests {
             tee_quote_base64: Some(STANDARD.encode([0xAAu8; 1184])),
             gpu_attestation: Some(gpu.clone()),
             additional_gpu_attestations: Some(vec![gpu]),
+            lora_adapters: Vec::new(),
         };
         let sig = sign_attestation(&kp, &payload)?;
         let att = payload.into_signed(sig);
@@ -1837,6 +1850,68 @@ mod tests {
                 "refusing reserved rollover temporary file as ledger segment"
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_exports_and_verifies_mixed_base_and_adapter_receipts_across_segments(
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        use ballast_core::schema::MeasuredAdapterV1;
+
+        let tmp = tempfile::tempdir()?;
+        let kp = Ed25519Keypair::generate()?;
+        let pubkey = kp.verifying_key_base64();
+        let adapter_sha = "d".repeat(64);
+
+        let mut boot_payload = sample_boot_bundle(&kp)?.payload();
+        boot_payload.lora_adapters = vec![MeasuredAdapterV1 {
+            adapter_id: "lora-alpha".to_string(),
+            manifest_sha256: adapter_sha.clone(),
+        }];
+        let boot = boot_payload
+            .clone()
+            .into_signed(sign_attestation(&kp, &boot_payload)?);
+        let boot_line = serde_json::to_vec(&boot)?;
+
+        let mut r1_p = sample_receipt(&kp, 1, None)?.payload();
+        r1_p.model_id = boot.model_id.clone();
+        let r1 = r1_p.clone().into_signed(sign_receipt(&kp, &r1_p)?);
+        let r1_line = serde_json::to_vec(&r1)?;
+        let h1 = sha256_hex(&r1_line);
+
+        let mut r2_p = sample_receipt(&kp, 2, Some(h1))?.payload();
+        r2_p.model_id = "lora-alpha".to_string();
+        r2_p.adapter_manifest_sha256 = Some(adapter_sha);
+        let r2 = r2_p.clone().into_signed(sign_receipt(&kp, &r2_p)?);
+        let r2_line = serde_json::to_vec(&r2)?;
+        let h2 = sha256_hex(&r2_line);
+
+        let seg0 = tmp.path().join("seg0.jsonl");
+        let seg1 = tmp.path().join("seg1.jsonl");
+        let write_seg = |p: &Path, lines: &[&Vec<u8>]| -> std::io::Result<()> {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&boot_line);
+            raw.push(b'\n');
+            for line in lines {
+                raw.extend_from_slice(line);
+                raw.push(b'\n');
+            }
+            fs::write(p, raw)
+        };
+        write_seg(&seg0, &[&r1_line])?;
+        write_seg(&seg1, &[&r2_line])?;
+
+        let cp = LedgerCheckpoint {
+            expected_min_seq: Some(2),
+            expected_head_sha256: Some(h2),
+        };
+        let out_bundle = tmp.path().join("evidence.json");
+        let exported = export_evidence_bundle_segments(&[&seg0, &seg1], &pubkey, &cp, &out_bundle)?;
+        assert_eq!(exported.boot_attestation.lora_adapters.len(), 1);
+        assert_eq!(exported.ledger_summary.receipt_count, 2);
+
+        let verified = verify_evidence_bundle_segments(&out_bundle, &[&seg0, &seg1], &pubkey, &cp)?;
+        assert_eq!(verified, exported);
         Ok(())
     }
 }

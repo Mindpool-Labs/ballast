@@ -2,6 +2,8 @@
 
 //! Attestation provider traits and bounded-concurrency `/.well-known/attestation` service.
 
+#[cfg(test)]
+mod adversarial_tests;
 pub mod http;
 pub mod pcs;
 pub mod provider;

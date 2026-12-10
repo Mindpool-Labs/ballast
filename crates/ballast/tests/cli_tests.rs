@@ -156,6 +156,7 @@ fn cli_verify_receipt_valid_tampered_and_wrong_pubkey() -> Result<(), Box<dyn Er
         outcome: ReceiptOutcome::Succeeded,
         response_envelope_sha256: None,
         issued_at_unix: 1_765_200_000,
+        adapter_manifest_sha256: None,
     };
     let sig = sign_receipt(&kp, &payload)?;
     let receipt = payload.into_signed(sig);
@@ -698,6 +699,7 @@ fn build_cli_test_snp_quote(report_data: &[u8; 64]) -> Result<Vec<u8>, Box<dyn E
     Ok(buf)
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_cli_test_gpu_bundle(
     nonce: &str,
     spki: &str,
@@ -812,6 +814,7 @@ fn build_cli_test_gpu_bundle(
         tee_quote_base64: Some(STANDARD.encode(snp_quote)),
         gpu_attestation: Some(gpu_evidence),
         additional_gpu_attestations: None,
+        lora_adapters: Vec::new(),
     };
     let sig = sign_attestation(signer, &payload)?;
     Ok(payload.into_signed(sig))
@@ -1373,6 +1376,7 @@ fn build_cli_pcs_tdx_bundle(
         tee_quote_base64: Some(STANDARD.encode(quote)),
         gpu_attestation: None,
         additional_gpu_attestations: None,
+        lora_adapters: Vec::new(),
     };
     let sig = sign_attestation(signer, &payload)?;
     Ok(payload.into_signed(sig))
@@ -1851,6 +1855,7 @@ fn build_e2e_bundle(
         tee_quote_base64: None,
         gpu_attestation: None,
         additional_gpu_attestations: None,
+        lora_adapters: Vec::new(),
     };
     let sig = sign_attestation(signer, &bundle_payload).unwrap_or_default();
     bundle_payload.into_signed(sig)
@@ -2009,6 +2014,7 @@ fn build_e2e_embeddings_response(
         outcome: ReceiptOutcome::Succeeded,
         response_envelope_sha256: Some(sha256_hex(&d_in)),
         issued_at_unix: now,
+        adapter_manifest_sha256: None,
     };
     let r_sig = sign_receipt(signer, &r_payload).unwrap_or_default();
     let receipt = r_payload.into_signed(r_sig);
@@ -2101,6 +2107,7 @@ fn build_e2e_chat_stream_response(
         outcome: ReceiptOutcome::Succeeded,
         response_envelope_sha256: digest.finalize_hex().ok(),
         issued_at_unix: now,
+        adapter_manifest_sha256: None,
     };
     let r_sig = sign_receipt(signer, &r_payload).unwrap_or_default();
     let receipt = r_payload.into_signed(r_sig);
@@ -2283,6 +2290,7 @@ fn verify_ledger_cli_validates_real_chained_ledger_and_rejects_tampering(
         tee_quote_base64: None,
         gpu_attestation: None,
         additional_gpu_attestations: None,
+        lora_adapters: Vec::new(),
     };
     let boot = boot_payload
         .clone()
@@ -2308,6 +2316,7 @@ fn verify_ledger_cli_validates_real_chained_ledger_and_rejects_tampering(
         outcome: ReceiptOutcome::Succeeded,
         response_envelope_sha256: None,
         issued_at_unix: 1_700_000_001,
+        adapter_manifest_sha256: None,
     };
     let r1 = r1_payload
         .clone()

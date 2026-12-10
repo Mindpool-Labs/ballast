@@ -295,6 +295,49 @@ fn open_ledger_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Verifies that `receipt` satisfies the Unified Receipt Verification Rule against `boot`:
+/// 1. `receipt.assurance_tier`, `fips_mode`, `weight_verification`, and `model_manifest_sha256` match `boot`.
+/// 2. Base model receipt: `receipt.model_id == boot.model_id && receipt.adapter_manifest_sha256.is_none()`.
+/// 3. Adapter receipt: `receipt.adapter_manifest_sha256 == Some(digest)` AND `boot.lora_adapters` contains `(receipt.model_id, digest)`.
+/// 4. Any other combination fails closed.
+///
+/// # Errors
+/// Returns [`CryptoError::Ledger`] when any boot invariant or model/adapter binding fails.
+pub fn verify_receipt_against_boot_bundle(
+    receipt: &InferenceReceiptV1,
+    boot: &AttestationBundleV1,
+) -> Result<()> {
+    if receipt.assurance_tier != boot.assurance_tier
+        || receipt.fips_mode != boot.fips_mode
+        || receipt.weight_verification != boot.weight_verification
+        || receipt.model_manifest_sha256 != boot.model_manifest_sha256
+    {
+        return Err(CryptoError::Ledger(
+            "receipt boot invariants do not match line 1 attestation bundle",
+        ));
+    }
+    match receipt.adapter_manifest_sha256.as_deref() {
+        None => {
+            if receipt.model_id != boot.model_id {
+                return Err(CryptoError::Ledger(
+                    "receipt boot invariants do not match line 1 attestation bundle",
+                ));
+            }
+        }
+        Some(adapter_digest) => {
+            let matched = boot.lora_adapters.iter().any(|adapter| {
+                adapter.adapter_id == receipt.model_id && adapter.manifest_sha256 == adapter_digest
+            });
+            if !matched {
+                return Err(CryptoError::Ledger(
+                    "adapter receipt model_id or adapter_manifest_sha256 not attested in bundle",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Streams and verifies a JSONL receipt ledger from `reader` against `pubkey_base64`.
 ///
 /// # Errors
@@ -426,16 +469,7 @@ impl LedgerChainVerifier {
                 }
             }
 
-            if receipt.assurance_tier != boot_bundle.assurance_tier
-                || receipt.fips_mode != boot_bundle.fips_mode
-                || receipt.model_id != boot_bundle.model_id
-                || receipt.model_manifest_sha256 != boot_bundle.model_manifest_sha256
-                || receipt.weight_verification != boot_bundle.weight_verification
-            {
-                return Err(CryptoError::Ledger(
-                    "receipt boot invariants do not match line 1 attestation bundle",
-                ));
-            }
+            verify_receipt_against_boot_bundle(&receipt, boot_bundle)?;
 
             verify_receipt(&self.verifying_key, &receipt)?;
 
@@ -592,6 +626,7 @@ mod tests {
             tee_quote_base64: None,
             gpu_attestation: None,
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         let sig = sign_attestation(keypair, &payload)?;
         Ok(payload.into_signed(sig))
@@ -622,6 +657,7 @@ mod tests {
             outcome: ReceiptOutcome::Succeeded,
             response_envelope_sha256: None,
             issued_at_unix: 1_700_000_000_u64.saturating_add(seq),
+            adapter_manifest_sha256: None,
         };
         let sig = sign_receipt(keypair, &payload)?;
         Ok(payload.into_signed(sig))
@@ -971,6 +1007,108 @@ mod tests {
                 "refusing reserved rollover temporary file as ledger segment"
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_base_and_adapter_receipts_verify_across_rotated_segments_and_reject_tamper(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use ballast_core::schema::MeasuredAdapterV1;
+
+        let tmp = tempfile::tempdir()?;
+        let kp = Ed25519Keypair::generate()?;
+        let pubkey = kp.verifying_key_base64();
+        let alpha_sha = "d".repeat(64);
+        let beta_sha = "e".repeat(64);
+
+        let mut boot_payload = sample_boot_bundle(&kp)?.payload();
+        boot_payload.lora_adapters = vec![
+            MeasuredAdapterV1 {
+                adapter_id: "lora-alpha".to_string(),
+                manifest_sha256: alpha_sha.clone(),
+            },
+            MeasuredAdapterV1 {
+                adapter_id: "lora-beta".to_string(),
+                manifest_sha256: beta_sha.clone(),
+            },
+        ];
+        let boot = boot_payload
+            .clone()
+            .into_signed(sign_attestation(&kp, &boot_payload)?);
+        let boot_line = serde_json::to_vec(&boot)?;
+
+        let sign_with = |seq: u64,
+                         prev: Option<String>,
+                         model_id: &str,
+                         adapter_sha: Option<String>|
+         -> Result<(Vec<u8>, String)> {
+            let mut p = sample_receipt(&kp, seq, prev, model_id)?.payload();
+            p.adapter_manifest_sha256 = adapter_sha;
+            let r = p.clone().into_signed(sign_receipt(&kp, &p)?);
+            let line =
+                serde_json::to_vec(&r).map_err(|_| CryptoError::Ledger("serialize receipt"))?;
+            let digest = sha256_hex(&line);
+            Ok((line, digest))
+        };
+
+        // Segment 0: seq 1 (base), seq 2 (lora-alpha)
+        let (r1_line, h1) = sign_with(1, None, &boot.model_id, None)?;
+        let (r2_line, h2) = sign_with(2, Some(h1), "lora-alpha", Some(alpha_sha.clone()))?;
+        // Segment 1: seq 3 (lora-beta), seq 4 (base)
+        let (r3_line, h3) = sign_with(3, Some(h2.clone()), "lora-beta", Some(beta_sha))?;
+        let (r4_line, h4) = sign_with(4, Some(h3), &boot.model_id, None)?;
+
+        let seg0 = tmp.path().join("seg0.jsonl");
+        let seg1 = tmp.path().join("seg1.jsonl");
+        let write_seg = |p: &Path, lines: &[&Vec<u8>]| -> std::io::Result<()> {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&boot_line);
+            raw.push(b'\n');
+            for l in lines {
+                raw.extend_from_slice(l);
+                raw.push(b'\n');
+            }
+            std::fs::write(p, raw)
+        };
+        write_seg(&seg0, &[&r1_line, &r2_line])?;
+        write_seg(&seg1, &[&r3_line, &r4_line])?;
+
+        let summary = verify_receipt_ledger_segments_with_checkpoint(
+            &[&seg0, &seg1],
+            &pubkey,
+            &LedgerCheckpoint {
+                expected_min_seq: Some(4),
+                expected_head_sha256: Some(h4),
+            },
+        )?;
+        assert_eq!(summary.receipt_count, 4);
+        assert_eq!(summary.model_id, boot.model_id);
+
+        // Tampered adapter digest on seq 3 fails closed.
+        let bad_digest_seg1 = tmp.path().join("bad-digest.jsonl");
+        let (bad_r3, _) = sign_with(3, Some(h2.clone()), "lora-beta", Some("f".repeat(64)))?;
+        write_seg(&bad_digest_seg1, &[&bad_r3])?;
+        assert!(verify_receipt_ledger_segments(&[&seg0, &bad_digest_seg1], &pubkey).is_err());
+
+        // Stripped adapter_manifest_sha256 on adapter receipt fails closed.
+        let stripped_seg1 = tmp.path().join("stripped.jsonl");
+        let (stripped_r3, _) = sign_with(3, Some(h2.clone()), "lora-beta", None)?;
+        write_seg(&stripped_seg1, &[&stripped_r3])?;
+        assert!(verify_receipt_ledger_segments(&[&seg0, &stripped_seg1], &pubkey).is_err());
+
+        // Base model receipt carrying an adapter digest fails closed.
+        let base_with_adapter_seg1 = tmp.path().join("base-with-adapter.jsonl");
+        let (bad_base_r3, _) = sign_with(3, Some(h2.clone()), &boot.model_id, Some(alpha_sha))?;
+        write_seg(&base_with_adapter_seg1, &[&bad_base_r3])?;
+        assert!(
+            verify_receipt_ledger_segments(&[&seg0, &base_with_adapter_seg1], &pubkey).is_err()
+        );
+
+        // Unattested adapter_id fails closed.
+        let unattested_seg1 = tmp.path().join("unattested.jsonl");
+        let (unattested_r3, _) = sign_with(3, Some(h2), "lora-unknown", Some("f".repeat(64)))?;
+        write_seg(&unattested_seg1, &[&unattested_r3])?;
+        assert!(verify_receipt_ledger_segments(&[&seg0, &unattested_seg1], &pubkey).is_err());
         Ok(())
     }
 }

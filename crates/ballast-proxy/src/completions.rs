@@ -63,7 +63,7 @@ pub(crate) fn plan_completion(
     let reserved = reservation(&prompt, effective, grant, limits)?;
 
     let mut fields = Map::new();
-    fields.insert("model".to_string(), Value::String(model));
+    fields.insert("model".to_string(), Value::String(model.clone()));
     fields.insert(
         "prompt".to_string(),
         match prompt {
@@ -99,6 +99,8 @@ pub(crate) fn plan_completion(
     fields.insert("cache_prompt".to_string(), Value::Bool(false));
     Ok(Plan {
         route: Route::Completions,
+        model,
+        adapter_manifest_sha256: None,
         stream,
         reserved,
         fields,

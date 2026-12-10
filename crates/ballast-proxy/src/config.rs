@@ -7,9 +7,10 @@ use crate::kms::KmsConfig;
 use crate::ProxyError;
 use ballast_attest::{AttestError, OfflinePkiConfig};
 use ballast_core::endpoint::BackendEndpoint;
+use ballast_core::schema::{validate_adapter_id, MAX_LORA_ADAPTERS};
 use ballast_core::secrets::SecretBytes;
 use ballast_core::{is_valid_sha256_hex, AssuranceTier, BackendKind, KvOffloadMode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -75,6 +76,17 @@ pub enum WeightSource {
         expected_sha256: String,
         kms: KmsConfig,
     },
+}
+
+/// Statically bound `LoRA` adapter configured on [`ProxyConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoraAdapterConfig {
+    /// Opaque, non-sensitive adapter identifier (`1..=128` ASCII `[a-zA-Z0-9._-]`, no `..`).
+    pub adapter_id: String,
+    /// Local directory holding adapter weights (must be on `ramfs` in confidential tiers).
+    pub weights_dir: PathBuf,
+    /// Mandatory pinned 64-character lowercase hex SHA-256 manifest digest.
+    pub expected_sha256: String,
 }
 
 /// Full startup configuration for one proxy instance.
@@ -156,6 +168,8 @@ pub struct ProxyConfig {
     /// `GET /metrics` via `Authorization: Bearer <token>` (isolated from tenant OAGS grants).
     /// When `None`, `GET /metrics` returns `501 Not Implemented`.
     pub metrics_bearer_token: Option<SecretBytes>,
+    /// Statically bound `LoRA` adapters verified at startup (`<= 32` entries).
+    pub lora_adapters: Vec<LoraAdapterConfig>,
 }
 
 impl ProxyConfig {
@@ -213,7 +227,22 @@ impl ProxyConfig {
             oags_receipt_export: None,
             embeddings_enabled: false,
             metrics_bearer_token: None,
+            lora_adapters: Vec::new(),
         }
+    }
+
+    /// Appends one statically bound `LoRA` adapter to this configuration.
+    pub fn add_lora_adapter(
+        &mut self,
+        adapter_id: String,
+        weights_dir: PathBuf,
+        expected_sha256: String,
+    ) {
+        self.lora_adapters.push(LoraAdapterConfig {
+            adapter_id,
+            weights_dir,
+            expected_sha256,
+        });
     }
 
     /// Checks the bounds of every numeric and textual field.
@@ -271,9 +300,45 @@ impl ProxyConfig {
         if self.tls_cert_pem.is_empty() || self.tls_key_pem.is_empty() {
             return Err(ProxyError::Config("TLS certificate and key are required"));
         }
+        self.validate_lora_adapters()?;
         self.validate_weight_source()?;
         self.validate_exports()?;
         self.validate_tier_posture()
+    }
+
+    fn validate_lora_adapters(&self) -> Result<(), ProxyError> {
+        if self.lora_adapters.len() > MAX_LORA_ADAPTERS {
+            return Err(ProxyError::Config("at most 32 LoRA adapters are permitted"));
+        }
+        let mut seen = HashSet::with_capacity(self.lora_adapters.len());
+        for adapter in &self.lora_adapters {
+            validate_adapter_id(&adapter.adapter_id)?;
+            if adapter.adapter_id == self.model_id {
+                return Err(ProxyError::Config(
+                    "LoRA adapter_id must not equal base model_id",
+                ));
+            }
+            if !is_valid_sha256_hex(&adapter.expected_sha256) {
+                return Err(ProxyError::Config(
+                    "LoRA adapter expected_sha256 must be 64 lowercase hex",
+                ));
+            }
+            if !seen.insert(adapter.adapter_id.as_str()) {
+                return Err(ProxyError::Config("duplicate LoRA adapter_id"));
+            }
+        }
+        if !self.lora_adapters.is_empty()
+            && matches!(
+                self.assurance_tier,
+                AssuranceTier::ConfidentialCpu | AssuranceTier::ConfidentialGpu
+            )
+            && matches!(self.backend, BackendKind::LlamaCpp | BackendKind::Mlx)
+        {
+            return Err(ProxyError::Config(
+                "confidential multi-LoRA requires a backend with per-request adapter selection and KV isolation",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_weight_source(&self) -> Result<(), ProxyError> {
@@ -625,5 +690,73 @@ mod tests {
 
         cfg.receipt_segment_max_bytes = MAX_RECEIPT_SEGMENT_MAX_BYTES.saturating_add(1);
         assert!(matches!(cfg.validate(), Err(ProxyError::Config(_))));
+    }
+
+    #[test]
+    fn multi_lora_config_validates_bounds_and_rejects_confidential_non_isolating_backends() {
+        let mut ok_cfg = config(AssuranceTier::SovereignLocal, loopback());
+        ok_cfg.add_lora_adapter(
+            "lora_01".to_string(),
+            PathBuf::from("/adapters/lora_01"),
+            "a".repeat(64),
+        );
+        assert!(ok_cfg.validate().is_ok());
+
+        // Duplicate adapter_id rejected.
+        let mut dup = config(AssuranceTier::SovereignLocal, loopback());
+        dup.add_lora_adapter(
+            "lora_01".to_string(),
+            PathBuf::from("/adapters/lora_01"),
+            "a".repeat(64),
+        );
+        dup.add_lora_adapter(
+            "lora_01".to_string(),
+            PathBuf::from("/adapters/lora_01b"),
+            "b".repeat(64),
+        );
+        assert!(matches!(dup.validate(), Err(ProxyError::Config(_))));
+
+        // Base model collision rejected.
+        let mut collision = config(AssuranceTier::SovereignLocal, loopback());
+        collision.add_lora_adapter(
+            "model".to_string(),
+            PathBuf::from("/adapters/base"),
+            "a".repeat(64),
+        );
+        assert!(matches!(collision.validate(), Err(ProxyError::Config(_))));
+
+        // > 32 adapters rejected.
+        let mut too_many = config(AssuranceTier::SovereignLocal, loopback());
+        for idx in 0..=32 {
+            too_many.add_lora_adapter(
+                format!("lora_{idx:02}"),
+                PathBuf::from(format!("/adapters/lora_{idx:02}")),
+                "a".repeat(64),
+            );
+        }
+        assert!(matches!(too_many.validate(), Err(ProxyError::Config(_))));
+
+        // Confidential tiers with multi-LoRA reject llama-cpp and mlx, allow vllm.
+        for bad_backend in [BackendKind::LlamaCpp, BackendKind::Mlx] {
+            let mut conf = config(AssuranceTier::ConfidentialCpu, uds());
+            conf.backend = bad_backend;
+            conf.hpke_mode = HpkeMode::Required;
+            conf.add_lora_adapter(
+                "lora_01".to_string(),
+                PathBuf::from("/ram/lora_01"),
+                "a".repeat(64),
+            );
+            assert!(matches!(conf.validate(), Err(ProxyError::Config(_))));
+        }
+
+        let mut conf_vllm = config(AssuranceTier::ConfidentialCpu, uds());
+        conf_vllm.backend = BackendKind::Vllm;
+        conf_vllm.hpke_mode = HpkeMode::Required;
+        conf_vllm.add_lora_adapter(
+            "lora_01".to_string(),
+            PathBuf::from("/ram/lora_01"),
+            "a".repeat(64),
+        );
+        assert!(conf_vllm.validate().is_ok());
     }
 }

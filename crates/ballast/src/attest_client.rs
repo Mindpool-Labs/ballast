@@ -1130,6 +1130,7 @@ mod tests {
             tee_quote_base64: quote_bytes.map(|q| STANDARD.encode(q)),
             gpu_attestation: None,
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         let sig = sign_attestation(signer, &payload)?;
         Ok(payload.into_signed(sig))
@@ -1683,6 +1684,7 @@ mod tests {
             tee_quote_base64: Some(STANDARD.encode(cpu_quote)),
             gpu_attestation: Some(gpu),
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         let sig = sign_attestation(signer, &payload)?;
         Ok(payload.into_signed(sig))
@@ -2518,6 +2520,7 @@ mod tests {
             tee_quote_base64: Some(STANDARD.encode(snp_quote)),
             gpu_attestation: Some(gpu_a.evidence),
             additional_gpu_attestations: Some(vec![gpu_b.evidence]),
+            lora_adapters: Vec::new(),
         };
         let multi_sig = sign_attestation(&signer, &multi_payload)?;
         let multi_bundle = multi_payload.into_signed(multi_sig);

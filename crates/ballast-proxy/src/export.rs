@@ -410,6 +410,7 @@ mod tests {
             outcome: ReceiptOutcome::Succeeded,
             response_envelope_sha256: None,
             issued_at_unix: 1_765_200_001,
+            adapter_manifest_sha256: None,
         };
         let sig = sign_receipt(&keypair, &payload)?;
         Ok(payload.into_signed(sig))

@@ -7,6 +7,9 @@ pub mod endpoint;
 pub mod schema;
 pub mod secrets;
 
+#[cfg(test)]
+mod adversarial_tests;
+
 use crate::schema::WeightVerificationMode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

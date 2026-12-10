@@ -42,13 +42,21 @@ pub const MAX_READY_TIMEOUT_SECS: u64 = 600;
 const UDS_PLACEHOLDER: &str = "{BALLAST_UPSTREAM_UDS}";
 const LOOPBACK_PLACEHOLDER: &str = "{BALLAST_UPSTREAM_LOOPBACK}";
 const WEIGHTS_PLACEHOLDER: &str = "{BALLAST_WEIGHTS_DIR}";
+const LORA_MODULES_PLACEHOLDER: &str = "{BALLAST_LORA_MODULES}";
 const LOCK_FILE_NAME: &str = ".ballast-upstream.lock";
 const READY_RETRY: Duration = Duration::from_millis(200);
 const PROCESS_POLL: Duration = Duration::from_millis(50);
 const BACKEND_GRACE: Duration = Duration::from_secs(5);
 const RECEIPT_DRAIN: Duration = Duration::from_secs(2);
 const SAFE_INHERITED_ENV: [&str; 3] = ["HOME", "TMPDIR", "LANG"];
-const DENIED_ENV_EXACT: [&str; 5] = ["PATH", "GCONV_PATH", "IFS", "ENV", "BASH_ENV"];
+const DENIED_ENV_EXACT: [&str; 6] = [
+    "PATH",
+    "GCONV_PATH",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
+];
 const DENIED_ENV_PREFIX: [&str; 5] = ["LD_", "DYLD_", "PYTHON", "BALLAST_", "OAGS_"];
 
 /// Errors raised by backend supervision. Messages are fixed and carry no untrusted input.
@@ -179,17 +187,59 @@ pub fn validate_env_name(name: &str) -> Result<(), SupervisorError> {
 ///
 /// # Errors
 /// Returns [`SupervisorError::PlaceholderUnavailable`] when a UDS or loopback placeholder is used
-/// without the matching `--upstream-*` value.
+/// without the matching `--upstream-*` value, or `{BALLAST_LORA_MODULES}` without `LoRA` adapters.
+#[cfg(test)]
 pub fn validate_placeholder_availability(
     templates: &[String],
     has_uds: bool,
     has_loopback: bool,
 ) -> Result<(), SupervisorError> {
+    validate_placeholder_availability_with_lora(templates, has_uds, has_loopback, false)
+}
+
+/// Checks placeholder availability including `{BALLAST_LORA_MODULES}` when `LoRA` adapters are configured.
+///
+/// When `has_lora_adapters` is `true`, `{BALLAST_LORA_MODULES}` MUST appear as a standalone argument
+/// and competing manual `--lora-modules` / `--lora-modules=...` flags are rejected so Ballast binds
+/// the exact measured adapter directories to the supervised child process.
+///
+/// # Errors
+/// Returns [`SupervisorError::PlaceholderUnavailable`] when any referenced placeholder is unavailable,
+/// when `{BALLAST_LORA_MODULES}` is embedded in a larger argument or omitted while adapters are
+/// configured, or when a competing manual `--lora-modules` flag is supplied.
+pub fn validate_placeholder_availability_with_lora(
+    templates: &[String],
+    has_uds: bool,
+    has_loopback: bool,
+    has_lora_adapters: bool,
+) -> Result<(), SupervisorError> {
     let uses_uds = templates.iter().any(|arg| arg.contains(UDS_PLACEHOLDER));
     let uses_loopback = templates
         .iter()
         .any(|arg| arg.contains(LOOPBACK_PLACEHOLDER));
-    if (uses_uds && !has_uds) || (uses_loopback && !has_loopback) {
+    let mut standalone_lora_count = 0usize;
+    for (idx, arg) in templates.iter().enumerate() {
+        if arg == LORA_MODULES_PLACEHOLDER {
+            standalone_lora_count = standalone_lora_count.saturating_add(1);
+            continue;
+        }
+        if arg.contains(LORA_MODULES_PLACEHOLDER) {
+            return Err(SupervisorError::PlaceholderUnavailable);
+        }
+        if has_lora_adapters
+            && (arg.starts_with("--lora-modules=")
+                || (arg == "--lora-modules"
+                    && templates.get(idx.saturating_add(1)).map(String::as_str)
+                        != Some(LORA_MODULES_PLACEHOLDER)))
+        {
+            return Err(SupervisorError::PlaceholderUnavailable);
+        }
+    }
+    if (uses_uds && !has_uds)
+        || (uses_loopback && !has_loopback)
+        || (standalone_lora_count > 0 && !has_lora_adapters)
+        || (has_lora_adapters && standalone_lora_count == 0)
+    {
         return Err(SupervisorError::PlaceholderUnavailable);
     }
     Ok(())
@@ -200,17 +250,50 @@ pub fn validate_placeholder_availability(
 /// Substitution runs in a fixed order over each template. Unknown braces pass through unchanged.
 ///
 /// # Errors
-/// Returns [`SupervisorError::PlaceholderUnavailable`] when a referenced endpoint is absent, or
-/// [`SupervisorError::NonUtf8Path`] when a substituted path is not UTF-8.
+/// Returns [`SupervisorError::PlaceholderUnavailable`] when a referenced endpoint or `LoRA` module list
+/// is absent, or [`SupervisorError::NonUtf8Path`] when a substituted path is not UTF-8.
+#[cfg(test)]
 pub fn expand_args(
     templates: &[String],
     uds: Option<&Path>,
     loopback: Option<SocketAddr>,
     weights_dir: &Path,
 ) -> Result<Vec<String>, SupervisorError> {
+    expand_args_with_lora(templates, uds, loopback, weights_dir, &[])
+}
+
+/// Substitutes `{BALLAST_UPSTREAM_UDS}`, `{BALLAST_UPSTREAM_LOOPBACK}`, `{BALLAST_WEIGHTS_DIR}`,
+/// and standalone `{BALLAST_LORA_MODULES}` (expanded into one `<id>=<dir>` argument per adapter).
+///
+/// # Errors
+/// Returns [`SupervisorError::PlaceholderUnavailable`] when a referenced endpoint or adapter list is
+/// absent or `{BALLAST_LORA_MODULES}` is not standalone, or [`SupervisorError::NonUtf8Path`] when a
+/// substituted path is not UTF-8.
+pub fn expand_args_with_lora(
+    templates: &[String],
+    uds: Option<&Path>,
+    loopback: Option<SocketAddr>,
+    weights_dir: &Path,
+    lora_modules: &[(String, PathBuf)],
+) -> Result<Vec<String>, SupervisorError> {
     let weights = weights_dir.to_str().ok_or(SupervisorError::NonUtf8Path)?;
-    let mut expanded = Vec::with_capacity(templates.len());
+    let mut lora_args = Vec::with_capacity(lora_modules.len());
+    for (id, dir) in lora_modules {
+        let dir_str = dir.to_str().ok_or(SupervisorError::NonUtf8Path)?;
+        lora_args.push(format!("{id}={dir_str}"));
+    }
+    let mut expanded = Vec::with_capacity(templates.len().saturating_add(lora_args.len()));
     for template in templates {
+        if template == LORA_MODULES_PLACEHOLDER {
+            if lora_args.is_empty() {
+                return Err(SupervisorError::PlaceholderUnavailable);
+            }
+            expanded.extend(lora_args.iter().cloned());
+            continue;
+        }
+        if template.contains(LORA_MODULES_PLACEHOLDER) {
+            return Err(SupervisorError::PlaceholderUnavailable);
+        }
         let mut value = template.clone();
         if value.contains(UDS_PLACEHOLDER) {
             let path = uds.ok_or(SupervisorError::PlaceholderUnavailable)?;
@@ -965,11 +1048,12 @@ pub async fn run_supervised_serve(
     let _umask = UmaskGuard::restrict();
 
     let pending = ProxyState::new_pending_upstream(cfg)?;
-    let argv = expand_args(
+    let argv = expand_args_with_lora(
         &plan.args,
         socket_path.as_deref(),
         loopback,
         pending.weights_dir(),
+        pending.lora_modules(),
     )?;
     let env = build_child_env(&plan.env_names, env_lookup);
     if shutdown_requested(signals).await {
@@ -1006,8 +1090,84 @@ pub async fn run_supervised_serve(
             return finish_before_serve(session, Abort::Failed(err.into())).await;
         }
     };
-    serve_phase(session, signals, listener, sighup).await
+    Box::pin(serve_phase(session, signals, listener, sighup)).await
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod multi_lora_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn runtime_lora_updating_env_is_denied_and_lora_modules_placeholder_expands() {
+        assert!(matches!(
+            validate_env_name("VLLM_ALLOW_RUNTIME_LORA_UPDATING"),
+            Err(SupervisorError::DeniedEnvName)
+        ));
+        assert!(matches!(
+            validate_env_name("vllm_allow_runtime_lora_updating"),
+            Err(SupervisorError::DeniedEnvName)
+        ));
+
+        let templates = vec![
+            "--enable-lora".to_string(),
+            "--lora-modules".to_string(),
+            "{BALLAST_LORA_MODULES}".to_string(),
+            "--model".to_string(),
+            "{BALLAST_WEIGHTS_DIR}".to_string(),
+        ];
+        assert!(matches!(
+            validate_placeholder_availability_with_lora(&templates, true, false, false),
+            Err(SupervisorError::PlaceholderUnavailable)
+        ));
+        assert!(validate_placeholder_availability_with_lora(&templates, true, false, true).is_ok());
+
+        let missing_placeholder = vec!["--model".to_string(), "{BALLAST_WEIGHTS_DIR}".to_string()];
+        assert!(matches!(
+            validate_placeholder_availability_with_lora(&missing_placeholder, true, false, true),
+            Err(SupervisorError::PlaceholderUnavailable)
+        ));
+        let competing_flag = vec![
+            "--lora-modules".to_string(),
+            "lora-a=/other/dir".to_string(),
+            "{BALLAST_LORA_MODULES}".to_string(),
+        ];
+        assert!(matches!(
+            validate_placeholder_availability_with_lora(&competing_flag, true, false, true),
+            Err(SupervisorError::PlaceholderUnavailable)
+        ));
+
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8000);
+        assert!(matches!(
+            expand_args_with_lora(&templates, None, Some(loopback), Path::new("/weights"), &[]),
+            Err(SupervisorError::PlaceholderUnavailable)
+        ));
+        let expanded = expand_args_with_lora(
+            &templates,
+            None,
+            Some(loopback),
+            Path::new("/weights"),
+            &[
+                ("lora-a".to_string(), PathBuf::from("/ram/lora a")),
+                ("lora-b".to_string(), PathBuf::from("/ram/lora-b")),
+            ],
+        );
+        assert!(expanded.is_ok());
+        if let Ok(args) = expanded {
+            assert_eq!(
+                args,
+                vec![
+                    "--enable-lora",
+                    "--lora-modules",
+                    "lora-a=/ram/lora a",
+                    "lora-b=/ram/lora-b",
+                    "--model",
+                    "/weights",
+                ]
+            );
+        }
+    }
+}

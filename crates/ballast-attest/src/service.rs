@@ -5,8 +5,8 @@
 use crate::provider::{random_startup_challenge, AttestationProvider};
 use crate::AttestError;
 use ballast_core::schema::{
-    build_report_data_v2_transcript, AttestationBundlePayloadV1, AttestationBundleV1,
-    WeightVerificationMode, ATTESTATION_SCHEMA_VERSION,
+    build_report_data_v2_transcript, validate_measured_adapters, AttestationBundlePayloadV1,
+    AttestationBundleV1, MeasuredAdapterV1, WeightVerificationMode, ATTESTATION_SCHEMA_VERSION,
 };
 use ballast_core::{
     is_valid_nonce_hex, is_valid_sha256_hex, validate_startup, AssuranceTier, BackendKind,
@@ -78,6 +78,7 @@ pub struct AttestationConfig {
     model_manifest_sha256: String,
     tls_spki_sha256: String,
     hpke_public_key: Option<[u8; 32]>,
+    lora_adapters: Vec<MeasuredAdapterV1>,
     max_concurrency: usize,
     request_timeout: Duration,
 }
@@ -105,6 +106,7 @@ impl AttestationConfig {
             model_manifest_sha256: weights.manifest_sha256().to_string(),
             tls_spki_sha256: tls.spki_sha256().to_string(),
             hpke_public_key: None,
+            lora_adapters: Vec::new(),
             max_concurrency,
             request_timeout,
         };
@@ -138,6 +140,7 @@ impl AttestationConfig {
             model_manifest_sha256: expected_weight_sha256,
             tls_spki_sha256: tls.spki_sha256().to_string(),
             hpke_public_key: Some(kms_hpke_public_key),
+            lora_adapters: Vec::new(),
             max_concurrency,
             request_timeout,
         };
@@ -162,6 +165,26 @@ impl AttestationConfig {
     pub const fn with_hpke_public_key(mut self, key: &VerifiedHpkeKey) -> Self {
         self.hpke_public_key = Some(key.public_key_bytes());
         self
+    }
+
+    /// Binds startup-measured `LoRA` adapters into every signed [`AttestationBundleV1`].
+    ///
+    /// # Errors
+    /// Returns [`AttestError::InvalidConfig`] if `adapters` violates ordering, bounds, or format rules.
+    pub fn with_lora_adapters(
+        mut self,
+        adapters: Vec<MeasuredAdapterV1>,
+    ) -> Result<Self, AttestError> {
+        validate_measured_adapters(&self.model_id, &adapters)
+            .map_err(|err| AttestError::InvalidConfig(err.to_string()))?;
+        self.lora_adapters = adapters;
+        Ok(self)
+    }
+
+    /// Returns the startup-measured `LoRA` adapters bound into this configuration.
+    #[must_use]
+    pub fn lora_adapters(&self) -> &[MeasuredAdapterV1] {
+        &self.lora_adapters
     }
 
     /// Validates startup configuration invariants fail-closed.
@@ -194,6 +217,8 @@ impl AttestationConfig {
                 "request_timeout must be non-zero".to_string(),
             ));
         }
+        validate_measured_adapters(&self.model_id, &self.lora_adapters)
+            .map_err(|err| AttestError::InvalidConfig(err.to_string()))?;
         Ok(())
     }
 
@@ -441,6 +466,7 @@ fn build_signed_bundle(
         additional_gpu_attestations: verified_tee
             .additional_gpu_attestations()
             .map(<[_]>::to_vec),
+        lora_adapters: config.lora_adapters.clone(),
     };
 
     let signature_base64 = signer.sign_attestation(&payload)?;

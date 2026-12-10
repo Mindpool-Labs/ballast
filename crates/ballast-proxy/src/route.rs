@@ -165,6 +165,8 @@ impl Shape {
 #[derive(Debug)]
 pub(crate) struct Plan {
     pub(crate) route: Route,
+    pub(crate) model: String,
+    pub(crate) adapter_manifest_sha256: Option<String>,
     pub(crate) stream: bool,
     pub(crate) reserved: u64,
     pub(crate) fields: Map<String, Value>,
@@ -184,13 +186,16 @@ pub(crate) fn plan_request(
     request: Request,
     grant: &OagsInferenceGrantV1,
     limits: PromptLimits,
+    adapter_manifest_sha256: Option<String>,
 ) -> Result<Plan, PlanRejection> {
-    match request {
-        Request::Chat(req) => plan_chat(req, grant, limits),
-        Request::Completion(req) => plan_completion(req, grant, limits),
-        Request::Embedding(req) => plan_embedding(req, grant, limits),
-        Request::Responses(req) => plan_responses(req, grant, limits),
-    }
+    let mut plan = match request {
+        Request::Chat(req) => plan_chat(req, grant, limits)?,
+        Request::Completion(req) => plan_completion(req, grant, limits)?,
+        Request::Embedding(req) => plan_embedding(req, grant, limits)?,
+        Request::Responses(req) => plan_responses(req, grant, limits)?,
+    };
+    plan.adapter_manifest_sha256 = adapter_manifest_sha256;
+    Ok(plan)
 }
 
 /// Sanitizes a non-streaming upstream body against the route's shape.

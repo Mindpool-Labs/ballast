@@ -185,19 +185,120 @@ pub async fn verify_upstream_model(state: &ProxyState) -> Result<(), ProxyError>
     .map_err(|_| ProxyError::UpstreamModel("model list could not be read"))?;
     let listing: serde_json::Value = parse_json_no_duplicate_keys(&bytes)
         .map_err(|_| ProxyError::UpstreamModel("model list is not valid JSON"))?;
-    let served = listing
+    let entries = listing
         .get("data")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry.get("id").and_then(serde_json::Value::as_str) == Some(state.model_id.as_str())
-            })
-        });
-    if served {
-        Ok(())
-    } else {
-        Err(ProxyError::UpstreamModel(
+        .ok_or(ProxyError::UpstreamModel(
             "configured model is not served by the upstream",
-        ))
+        ))?;
+    let mut advertised = std::collections::HashSet::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
+            advertised.insert(id);
+        }
+    }
+    if !advertised.contains(state.model_id.as_str()) {
+        return Err(ProxyError::UpstreamModel(
+            "configured model is not served by the upstream",
+        ));
+    }
+    for adapter in &state.lora_adapters {
+        if !advertised.contains(adapter.adapter_id.as_str()) {
+            return Err(ProxyError::UpstreamModel(
+                "configured LoRA adapter is not served by the upstream",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_upstream_model;
+    use crate::state::test_support::offline_state;
+    use crate::ProxyError;
+    use ballast_core::BackendKind;
+    use ballast_crypto::weights::verify_weights_path;
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use serde_json::json;
+    use std::error::Error;
+    use std::net::SocketAddr;
+    use tokio::net::TcpListener;
+
+    async fn spawn_models_mock(ids: Vec<&'static str>) -> Result<SocketAddr, Box<dyn Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let body = serde_json::to_vec(&json!({
+            "object": "list",
+            "data": ids.into_iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+        }))?;
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let bytes = body.clone();
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<hyper::body::Incoming>| {
+                                let bytes = bytes.clone();
+                                async move {
+                                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                        Bytes::from(bytes),
+                                    )))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    async fn verify_upstream_model_checks_base_and_all_configured_adapters(
+    ) -> Result<(), Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let a_dir = tmp.path().join("a");
+        let b_dir = tmp.path().join("b");
+        std::fs::create_dir(&a_dir)?;
+        std::fs::create_dir(&b_dir)?;
+        std::fs::write(a_dir.join("w.bin"), b"a")?;
+        std::fs::write(b_dir.join("w.bin"), b"b")?;
+        let a_sha = verify_weights_path(&a_dir, None)?
+            .manifest_sha256()
+            .to_string();
+        let b_sha = verify_weights_path(&b_dir, None)?
+            .manifest_sha256()
+            .to_string();
+
+        // Missing one adapter fails closed.
+        let incomplete_addr = spawn_models_mock(vec!["test-model", "lora-a"]).await?;
+        let (incomplete_state, _i1, _w1) = offline_state(BackendKind::Vllm, |cfg| {
+            cfg.upstream = ballast_core::endpoint::BackendEndpoint::LoopbackTcp(incomplete_addr);
+            cfg.add_lora_adapter("lora-a".to_string(), a_dir.clone(), a_sha.clone());
+            cfg.add_lora_adapter("lora-b".to_string(), b_dir.clone(), b_sha.clone());
+        })?;
+        assert!(matches!(
+            verify_upstream_model(&incomplete_state).await,
+            Err(ProxyError::UpstreamModel(
+                "configured LoRA adapter is not served by the upstream"
+            ))
+        ));
+
+        // Advertising base + all adapters succeeds.
+        let ok_addr = spawn_models_mock(vec!["test-model", "lora-a", "lora-b"]).await?;
+        let (ok_state, _i2, _w2) = offline_state(BackendKind::Vllm, |cfg| {
+            cfg.upstream = ballast_core::endpoint::BackendEndpoint::LoopbackTcp(ok_addr);
+            cfg.add_lora_adapter("lora-a".to_string(), a_dir, a_sha);
+            cfg.add_lora_adapter("lora-b".to_string(), b_dir, b_sha);
+        })?;
+        assert!(verify_upstream_model(&ok_state).await.is_ok());
+        Ok(())
     }
 }

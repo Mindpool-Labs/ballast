@@ -57,6 +57,8 @@ pub const GPU_BIND_V1_DOMAIN: &[u8] = b"ballast:gpu-bind:v1\0";
 pub const GPU_BIND_MULTI_V1_DOMAIN: &[u8] = b"ballast:gpu-bind-multi:v1\0";
 /// Maximum number of GPUs supported in a multi-GPU `confidential-gpu` bundle.
 pub const MAX_GPU_DEVICES: u8 = 16;
+/// Maximum number of statically bound `LoRA` adapters supported per Ballast instance.
+pub const MAX_LORA_ADAPTERS: usize = 32;
 /// Schema version constant for [`GpuAttestationEvidenceV1`].
 pub const GPU_ATTESTATION_SCHEMA_VERSION: &str = "ballast.gpu-attestation.v1";
 /// Schema version constant for [`GpuAttestRequestV1`].
@@ -508,6 +510,114 @@ fn check_safe_int(field: &'static str, value: u64) -> Result<(), SchemaError> {
     Ok(())
 }
 
+/// Startup-measured `LoRA` adapter binding carried in [`AttestationBundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredAdapterV1 {
+    pub adapter_id: String,
+    pub manifest_sha256: String,
+}
+
+impl MeasuredAdapterV1 {
+    /// Validates the opaque `adapter_id` and 64-char lowercase hex `manifest_sha256`.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] when `adapter_id` or `manifest_sha256` violates bounds.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        validate_adapter_id(&self.adapter_id)?;
+        if !is_valid_sha256_hex(&self.manifest_sha256) {
+            return Err(SchemaError::InvalidField {
+                field: "manifest_sha256",
+                reason: "must be 64 lowercase hex characters",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Validates an opaque `LoRA` `adapter_id`: `1..=128` ASCII `[a-zA-Z0-9._-]`, without `..`.
+///
+/// # Errors
+/// Returns [`SchemaError::InvalidField`] if `adapter_id` is empty, oversized, contains `..`,
+/// or contains characters outside `[a-zA-Z0-9._-]`.
+pub fn validate_adapter_id(adapter_id: &str) -> Result<(), SchemaError> {
+    if !is_valid_tenant_id(adapter_id) || adapter_id.contains("..") {
+        return Err(SchemaError::InvalidField {
+            field: "adapter_id",
+            reason: "must be 1-128 ASCII [a-zA-Z0-9._-] without '..'",
+        });
+    }
+    Ok(())
+}
+
+/// Validates `lora_adapters`: `<= 32` entries, valid fields, `adapter_id != model_id`,
+/// and strictly ascending order by `adapter_id` (no duplicates).
+///
+/// # Errors
+/// Returns [`SchemaError::InvalidField`] on any bound, ordering, collision, or format violation.
+pub fn validate_measured_adapters(
+    model_id: &str,
+    adapters: &[MeasuredAdapterV1],
+) -> Result<(), SchemaError> {
+    if adapters.len() > MAX_LORA_ADAPTERS {
+        return Err(SchemaError::InvalidField {
+            field: "lora_adapters",
+            reason: "must contain at most 32 entries",
+        });
+    }
+    let mut prev_id: Option<&str> = None;
+    for adapter in adapters {
+        adapter.validate()?;
+        if adapter.adapter_id == model_id {
+            return Err(SchemaError::InvalidField {
+                field: "lora_adapters",
+                reason: "adapter_id must not equal base model_id",
+            });
+        }
+        if let Some(prev) = prev_id {
+            if adapter.adapter_id.as_str() <= prev {
+                return Err(SchemaError::InvalidField {
+                    field: "lora_adapters",
+                    reason: "must be strictly ascending by adapter_id without duplicates",
+                });
+            }
+        }
+        prev_id = Some(adapter.adapter_id.as_str());
+    }
+    Ok(())
+}
+
+/// Verifies that a confidential-tier adapter weights directory resides on Linux `ramfs`
+/// without following symlinks.
+///
+/// # Errors
+/// Returns a static diagnostic string on non-Linux hosts or when the directory is not `ramfs`.
+#[cfg(target_os = "linux")]
+pub fn verify_confidential_ramfs_dir(path: &std::path::Path) -> Result<(), &'static str> {
+    use rustix::fs::{fstatfs, open, Mode, OFlags, RAMFS_MAGIC};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| "confidential adapter directory could not be opened safely")?;
+    let stat = fstatfs(&fd).map_err(|_| "confidential adapter directory fstatfs failed")?;
+    if i128::from(stat.f_type) == RAMFS_MAGIC {
+        Ok(())
+    } else {
+        Err("confidential adapter weights directory must reside on ramfs")
+    }
+}
+
+/// Verifies that a confidential-tier adapter weights directory resides on Linux `ramfs`.
+///
+/// # Errors
+/// Always returns an error on non-Linux platforms.
+#[cfg(not(target_os = "linux"))]
+pub fn verify_confidential_ramfs_dir(_path: &std::path::Path) -> Result<(), &'static str> {
+    Err("confidential adapter ramfs verification requires Linux")
+}
+
 /// Unsigned canonical payload for [`AttestationBundleV1`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -530,6 +640,8 @@ pub struct AttestationBundlePayloadV1 {
     pub gpu_attestation: Option<GpuAttestationEvidenceV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_gpu_attestations: Option<Vec<GpuAttestationEvidenceV1>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lora_adapters: Vec<MeasuredAdapterV1>,
 }
 
 impl AttestationBundlePayloadV1 {
@@ -576,6 +688,7 @@ impl AttestationBundlePayloadV1 {
             });
         }
         check_safe_int("issued_at_unix", self.issued_at_unix)?;
+        validate_measured_adapters(&self.model_id, &self.lora_adapters)?;
         match self.assurance_tier {
             AssuranceTier::ConfidentialGpu => self.validate_confidential_gpu_fields()?,
             AssuranceTier::SovereignLocal | AssuranceTier::ConfidentialCpu => {
@@ -706,6 +819,7 @@ impl AttestationBundlePayloadV1 {
             signature_base64,
             gpu_attestation: self.gpu_attestation,
             additional_gpu_attestations: self.additional_gpu_attestations,
+            lora_adapters: self.lora_adapters,
         }
     }
 }
@@ -733,6 +847,8 @@ pub struct AttestationBundleV1 {
     pub gpu_attestation: Option<GpuAttestationEvidenceV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_gpu_attestations: Option<Vec<GpuAttestationEvidenceV1>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lora_adapters: Vec<MeasuredAdapterV1>,
 }
 
 impl AttestationBundleV1 {
@@ -756,6 +872,7 @@ impl AttestationBundleV1 {
             tee_quote_base64: self.tee_quote_base64.clone(),
             gpu_attestation: self.gpu_attestation.clone(),
             additional_gpu_attestations: self.additional_gpu_attestations.clone(),
+            lora_adapters: self.lora_adapters.clone(),
         }
     }
 }
@@ -887,6 +1004,8 @@ pub struct InferenceReceiptPayloadV1 {
     #[serde(default)]
     pub response_envelope_sha256: Option<String>,
     pub issued_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_manifest_sha256: Option<String>,
 }
 
 impl InferenceReceiptPayloadV1 {
@@ -967,6 +1086,14 @@ impl InferenceReceiptPayloadV1 {
             }
         }
         check_safe_int("issued_at_unix", self.issued_at_unix)?;
+        if let Some(ref digest) = self.adapter_manifest_sha256 {
+            if !is_valid_sha256_hex(digest) {
+                return Err(SchemaError::InvalidField {
+                    field: "adapter_manifest_sha256",
+                    reason: "must be 64 lowercase hex characters when present",
+                });
+            }
+        }
         Ok(())
     }
 
@@ -993,6 +1120,7 @@ impl InferenceReceiptPayloadV1 {
             response_envelope_sha256: self.response_envelope_sha256,
             issued_at_unix: self.issued_at_unix,
             signature_base64,
+            adapter_manifest_sha256: self.adapter_manifest_sha256,
         }
     }
 }
@@ -1021,6 +1149,8 @@ pub struct InferenceReceiptV1 {
     pub response_envelope_sha256: Option<String>,
     pub issued_at_unix: u64,
     pub signature_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_manifest_sha256: Option<String>,
 }
 
 impl InferenceReceiptV1 {
@@ -1046,6 +1176,7 @@ impl InferenceReceiptV1 {
             outcome: self.outcome,
             response_envelope_sha256: self.response_envelope_sha256.clone(),
             issued_at_unix: self.issued_at_unix,
+            adapter_manifest_sha256: self.adapter_manifest_sha256.clone(),
         }
     }
 }
@@ -2384,6 +2515,7 @@ mod tests {
             outcome: ReceiptOutcome::Succeeded,
             response_envelope_sha256: None,
             issued_at_unix: 1_765_200_000,
+            adapter_manifest_sha256: None,
         };
 
         let b1 = payload.signing_bytes()?;
@@ -2500,6 +2632,7 @@ mod tests {
             tee_quote_base64: None,
             gpu_attestation: None,
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         let c1_bytes = c1_payload.signing_bytes()?;
         assert!(!String::from_utf8_lossy(&c1_bytes).contains("gpu_attestation"));
@@ -2523,6 +2656,7 @@ mod tests {
             tee_quote_base64: Some(STANDARD.encode([0xAAu8; 1184])),
             gpu_attestation: Some(valid_gpu.clone()),
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         let c3_bytes = c3_payload.signing_bytes()?;
         let c3_json = String::from_utf8_lossy(&c3_bytes);
@@ -2590,6 +2724,7 @@ mod tests {
             tee_quote_base64: Some(STANDARD.encode([0xAAu8; 1184])),
             gpu_attestation: Some(gpu2.clone()),
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         assert!(multi_payload.validate().is_err());
         multi_payload.additional_gpu_attestations = Some(vec![gpu2.clone()]);
@@ -2832,5 +2967,154 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn phase9_multilora_schemas_preserve_single_model_wire_compat_and_validate_bounds(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Single-model bundle and receipt omit lora_adapters and adapter_manifest_sha256 on wire.
+        let single_bundle = AttestationBundlePayloadV1 {
+            schema_version: ATTESTATION_SCHEMA_VERSION.to_string(),
+            assurance_tier: AssuranceTier::SovereignLocal,
+            hardware_tee: "none".to_string(),
+            fips_mode: false,
+            weight_verification: WeightVerificationMode::PinnedLocalDir,
+            model_id: "meta-llama/Llama-3.1-8B-Instruct".to_string(),
+            image_digest: None,
+            model_manifest_sha256: hex64('a'),
+            tls_spki_sha256: hex64('b'),
+            hpke_public_key_base64: None,
+            receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
+            nonce: "0123456789abcdef".repeat(2),
+            issued_at_unix: 1_765_200_000,
+            tee_quote_base64: None,
+            gpu_attestation: None,
+            additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
+        };
+        let single_bytes = single_bundle.signing_bytes()?;
+        assert!(!String::from_utf8_lossy(&single_bytes).contains("lora_adapters"));
+        let single_signed = single_bundle.clone().into_signed("SIG".to_string());
+        let single_wire = serde_json::to_string(&single_signed)?;
+        assert!(!single_wire.contains("lora_adapters"));
+        let decoded_bundle: AttestationBundleV1 =
+            parse_json_no_duplicate_keys(single_wire.as_bytes())?;
+        assert_eq!(decoded_bundle.payload(), single_bundle);
+
+        let single_receipt = InferenceReceiptPayloadV1 {
+            schema_version: RECEIPT_SCHEMA_VERSION.to_string(),
+            seq: 1,
+            prev_receipt_sha256: None,
+            receipt_id: "rcp_1".to_string(),
+            request_id: "req_1".to_string(),
+            grant_id: "grt_1".to_string(),
+            tenant_id_hmac: hex64('c'),
+            model_id: "meta-llama/Llama-3.1-8B-Instruct".to_string(),
+            weight_verification: WeightVerificationMode::PinnedLocalDir,
+            model_manifest_sha256: hex64('a'),
+            assurance_tier: AssuranceTier::SovereignLocal,
+            fips_mode: false,
+            reserved_tokens: 1024,
+            prompt_tokens: Some(12),
+            completion_tokens: Some(24),
+            outcome: ReceiptOutcome::Succeeded,
+            response_envelope_sha256: None,
+            issued_at_unix: 1_765_200_001,
+            adapter_manifest_sha256: None,
+        };
+        let single_receipt_bytes = single_receipt.signing_bytes()?;
+        assert!(!String::from_utf8_lossy(&single_receipt_bytes).contains("adapter_manifest_sha256"));
+        let single_receipt_signed = single_receipt.clone().into_signed("SIG".to_string());
+        let single_receipt_wire = serde_json::to_string(&single_receipt_signed)?;
+        assert!(!single_receipt_wire.contains("adapter_manifest_sha256"));
+
+        // 2. Multi-LoRA bundle and receipt include fields and round-trip identically.
+        let mut multi_bundle = single_bundle;
+        multi_bundle.lora_adapters = vec![
+            MeasuredAdapterV1 {
+                adapter_id: "lora_01".to_string(),
+                manifest_sha256: hex64('d'),
+            },
+            MeasuredAdapterV1 {
+                adapter_id: "lora_02".to_string(),
+                manifest_sha256: hex64('e'),
+            },
+        ];
+        let multi_bytes = multi_bundle.signing_bytes()?;
+        assert!(String::from_utf8_lossy(&multi_bytes).contains("\"lora_adapters\""));
+        let multi_signed = multi_bundle.clone().into_signed("SIG".to_string());
+        assert_eq!(multi_signed.payload(), multi_bundle);
+
+        let mut adapter_receipt = single_receipt;
+        adapter_receipt.model_id = "lora_01".to_string();
+        adapter_receipt.adapter_manifest_sha256 = Some(hex64('d'));
+        let adapter_receipt_bytes = adapter_receipt.signing_bytes()?;
+        assert!(
+            String::from_utf8_lossy(&adapter_receipt_bytes).contains("\"adapter_manifest_sha256\"")
+        );
+        let adapter_receipt_signed = adapter_receipt.clone().into_signed("SIG".to_string());
+        assert_eq!(adapter_receipt_signed.payload(), adapter_receipt);
+
+        // 3. Reject invalid adapter IDs, unsorted/duplicate lists, base collision, > 32, and bad digests.
+        for bad_id in [
+            "",
+            "../escape",
+            "a..b",
+            "bad/slash",
+            "bad\\slash",
+            "bad:colon",
+            "bad=eq",
+            "bad space",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_adapter_id(bad_id).is_err(),
+                "expected {bad_id:?} rejected"
+            );
+        }
+
+        // Unsorted
+        let mut unsorted = multi_bundle.clone();
+        unsorted.lora_adapters.reverse();
+        assert!(unsorted.validate().is_err());
+
+        // Duplicate
+        let mut dup = multi_bundle.clone();
+        dup.lora_adapters = vec![
+            MeasuredAdapterV1 {
+                adapter_id: "lora_01".to_string(),
+                manifest_sha256: hex64('d'),
+            },
+            MeasuredAdapterV1 {
+                adapter_id: "lora_01".to_string(),
+                manifest_sha256: hex64('e'),
+            },
+        ];
+        assert!(dup.validate().is_err());
+
+        // Base collision
+        let mut collision = multi_bundle.clone();
+        collision.lora_adapters = vec![MeasuredAdapterV1 {
+            adapter_id: collision.model_id.clone(),
+            manifest_sha256: hex64('d'),
+        }];
+        assert!(collision.validate().is_err());
+
+        // > 32 entries
+        let mut too_many = multi_bundle;
+        too_many.lora_adapters = (0..=MAX_LORA_ADAPTERS)
+            .map(|i| MeasuredAdapterV1 {
+                adapter_id: format!("lora_{i:02}"),
+                manifest_sha256: hex64('d'),
+            })
+            .collect();
+        assert!(too_many.validate().is_err());
+
+        // Bad adapter_manifest_sha256 in receipt
+        let mut bad_receipt = adapter_receipt;
+        bad_receipt.adapter_manifest_sha256 = Some("Z".repeat(64));
+        assert!(bad_receipt.validate().is_err());
+        Ok(())
     }
 }

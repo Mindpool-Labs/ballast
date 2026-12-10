@@ -3,7 +3,7 @@
 //! Startup validation and shared per-boot state for the proxy perimeter.
 
 use crate::chat::PromptLimits;
-use crate::config::{HpkeMode, WeightSource};
+use crate::config::{HpkeMode, LoraAdapterConfig, WeightSource};
 use crate::export::ExportHandles;
 use crate::kms::{BootstrapBundleBuilder, HttpAttestedKeyProvider};
 use crate::ledger::{OagsLedger, LEDGER_MAX_ENTRIES};
@@ -23,7 +23,9 @@ use ballast_attest::{
     OfflinePkiQuoteVerifier, SovereignLocalProvider,
 };
 use ballast_core::endpoint::{validate_endpoint, validate_endpoint_pre_spawn, BackendEndpoint};
-use ballast_core::schema::{assurance_tier_str, WeightVerificationMode};
+use ballast_core::schema::{
+    assurance_tier_str, validate_measured_adapters, MeasuredAdapterV1, WeightVerificationMode,
+};
 use ballast_core::{
     backend_isolation_mode, disable_core_dumps, validate_startup, AssuranceTier,
     BackendIsolationMode, BackendKind, GuardrailConfig,
@@ -78,12 +80,29 @@ impl Drop for PendingReceiptGuard {
     }
 }
 
+/// Result of resolving a requested model name against the instance's base model and `LoRA` adapters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedModel {
+    Base,
+    Adapter(String),
+}
+
+impl ResolvedModel {
+    pub(crate) fn into_adapter_sha256(self) -> Option<String> {
+        match self {
+            Self::Base => None,
+            Self::Adapter(digest) => Some(digest),
+        }
+    }
+}
+
 /// Shared, immutable-after-boot state plus the per-boot mutable ledgers.
 #[derive(Debug)]
 pub struct ProxyState {
     pub(crate) assurance_tier: AssuranceTier,
     pub(crate) backend: BackendKind,
     pub(crate) model_id: String,
+    pub(crate) lora_adapters: Vec<MeasuredAdapterV1>,
     pub(crate) upstream: UpstreamClient,
     pub(crate) reload_sources: ReloadSources,
     pub(crate) reload_lock: Mutex<()>,
@@ -133,6 +152,7 @@ pub struct PendingProxyState {
     tier: AssuranceTier,
     allow_loopback_upstream: bool,
     effective_weights_dir: PathBuf,
+    lora_modules: Vec<(String, PathBuf)>,
 }
 
 impl PendingProxyState {
@@ -141,6 +161,12 @@ impl PendingProxyState {
     #[must_use]
     pub fn weights_dir(&self) -> &Path {
         &self.effective_weights_dir
+    }
+
+    /// Returns the sorted `(adapter_id, weights_dir)` pairs for `{BALLAST_LORA_MODULES}` substitution.
+    #[must_use]
+    pub fn lora_modules(&self) -> &[(String, PathBuf)] {
+        &self.lora_modules
     }
 
     /// Deterministically wipes any unsealed RAM weights held by this pending state.
@@ -197,6 +223,12 @@ impl ProxyState {
             Some(WeightSource::LocalDir { path, .. }) => path.clone(),
             _ => config.weights_dir.clone(),
         };
+        let mut lora_modules: Vec<(String, PathBuf)> = config
+            .lora_adapters
+            .iter()
+            .map(|adapter| (adapter.adapter_id.clone(), adapter.weights_dir.clone()))
+            .collect();
+        lora_modules.sort_by(|a, b| a.0.cmp(&b.0));
         let state = Self::new_inner(config, true)?;
         #[cfg(unix)]
         let effective_weights_dir = state
@@ -210,6 +242,7 @@ impl ProxyState {
             tier,
             allow_loopback_upstream,
             effective_weights_dir,
+            lora_modules,
         })
     }
 
@@ -241,6 +274,7 @@ impl ProxyState {
         let audience = instance_key.verifying_key_sha256_hex();
 
         let (weights, ram_weights) = load_weights(&config, &tls, &provider, &instance_key)?;
+        let lora_adapters = measure_lora_adapters(tier, &config.model_id, &config.lora_adapters)?;
         validate_startup(&GuardrailConfig {
             assurance_tier: tier,
             backend: config.backend,
@@ -264,7 +298,8 @@ impl ProxyState {
             config.attestation_max_concurrency,
             config.attestation_timeout,
         )?
-        .with_runtime_posture(config.backend, config.kv_offload);
+        .with_runtime_posture(config.backend, config.kv_offload)
+        .with_lora_adapters(lora_adapters.clone())?;
         if let Some(keypair) = &hpke {
             attest_cfg = attest_cfg.with_hpke_public_key(keypair.public_key());
         }
@@ -319,6 +354,7 @@ impl ProxyState {
             assurance_tier: tier,
             backend: config.backend,
             model_id: config.model_id,
+            lora_adapters,
             upstream: UpstreamClient::new(config.upstream, config.upstream_timeout),
             reload_sources,
             reload_lock: Mutex::new(()),
@@ -550,11 +586,50 @@ impl ProxyState {
         }
     }
 
+    /// Resolves a requested model against the base model and verified startup `LoRA` adapters.
+    ///
+    /// Returns [`ResolvedModel::Base`] for the base model, [`ResolvedModel::Adapter`] for a
+    /// configured `LoRA` adapter, or `None` when `requested_model` is not served by this instance.
+    pub(crate) fn resolve_served_model(&self, requested_model: &str) -> Option<ResolvedModel> {
+        if requested_model == self.model_id {
+            return Some(ResolvedModel::Base);
+        }
+        self.lora_adapters
+            .iter()
+            .find(|adapter| adapter.adapter_id == requested_model)
+            .map(|adapter| ResolvedModel::Adapter(adapter.manifest_sha256.clone()))
+    }
+
     /// Returns the number of in-flight inference requests.
     pub(crate) fn in_flight(&self) -> usize {
         self.max_concurrency
             .saturating_sub(self.inflight.available_permits())
     }
+}
+
+fn measure_lora_adapters(
+    tier: AssuranceTier,
+    model_id: &str,
+    adapters: &[LoraAdapterConfig],
+) -> Result<Vec<MeasuredAdapterV1>, ProxyError> {
+    let mut measured = Vec::with_capacity(adapters.len());
+    for adapter in adapters {
+        let verified = if tier == AssuranceTier::SovereignLocal {
+            verify_weights_path(&adapter.weights_dir, Some(&adapter.expected_sha256))?
+        } else {
+            ballast_crypto::weights::verify_weights_path_ramfs(
+                &adapter.weights_dir,
+                &adapter.expected_sha256,
+            )?
+        };
+        measured.push(MeasuredAdapterV1 {
+            adapter_id: adapter.adapter_id.clone(),
+            manifest_sha256: verified.manifest_sha256().to_string(),
+        });
+    }
+    measured.sort_by(|a, b| a.adapter_id.cmp(&b.adapter_id));
+    validate_measured_adapters(model_id, &measured)?;
+    Ok(measured)
 }
 
 /// Loads the weights named by the configuration and returns the RAM guard when unsealed.
@@ -917,6 +992,66 @@ mod tests {
             Some(kms_hpke.public_key().public_key_base64().as_str())
         );
         verify_attestation(&instance_key.verifying_key_bytes(), &bundle)?;
+        Ok(())
+    }
+
+    #[test]
+    fn startup_measures_sorts_adapters_and_enforces_ramfs_on_confidential_tiers(
+    ) -> Result<(), Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let beta_dir = tmp.path().join("adapter-b");
+        let alpha_dir = tmp.path().join("adapter-a");
+        std::fs::create_dir(&beta_dir)?;
+        std::fs::create_dir(&alpha_dir)?;
+        std::fs::write(beta_dir.join("adapter_model.safetensors"), b"beta")?;
+        std::fs::write(alpha_dir.join("adapter_model.safetensors"), b"alpha")?;
+
+        let sha_beta = verify_weights_path(&beta_dir, None)?
+            .manifest_sha256()
+            .to_string();
+        let sha_alpha = verify_weights_path(&alpha_dir, None)?
+            .manifest_sha256()
+            .to_string();
+
+        // Sovereign-local measures, verifies pin, sorts ascending, and binds into attestation.
+        let (state, _issuer, _base_w) =
+            crate::state::test_support::offline_state(BackendKind::Vllm, |cfg| {
+                cfg.add_lora_adapter("lora-z".to_string(), beta_dir.clone(), sha_beta.clone());
+                cfg.add_lora_adapter("lora-a".to_string(), alpha_dir.clone(), sha_alpha.clone());
+            })?;
+        assert_eq!(state.lora_adapters.len(), 2);
+        let first = state.lora_adapters.first().ok_or("first adapter")?;
+        let second = state.lora_adapters.get(1).ok_or("second adapter")?;
+        assert_eq!(first.adapter_id, "lora-a");
+        assert_eq!(first.manifest_sha256, sha_alpha);
+        assert_eq!(second.adapter_id, "lora-z");
+        assert_eq!(second.manifest_sha256, sha_beta);
+
+        let bundle = state
+            .attestation()
+            .build_bundle(&"0".repeat(32), 1_765_200_000)?;
+        assert_eq!(bundle.lora_adapters, state.lora_adapters);
+
+        // Wrong expected digest fails closed.
+        let bad_res = crate::state::test_support::offline_state(BackendKind::Vllm, |cfg| {
+            cfg.add_lora_adapter("lora-a".to_string(), alpha_dir.clone(), "0".repeat(64));
+        });
+        assert!(bad_res.is_err());
+
+        // Confidential tiers enforce ramfs on adapter weights directories.
+        let ramfs_res = measure_lora_adapters(
+            AssuranceTier::ConfidentialCpu,
+            "test-model",
+            &[LoraAdapterConfig {
+                adapter_id: "lora-a".to_string(),
+                weights_dir: alpha_dir,
+                expected_sha256: sha_alpha,
+            }],
+        );
+        assert!(matches!(
+            ramfs_res,
+            Err(ProxyError::Crypto(_) | ProxyError::Config(_))
+        ));
         Ok(())
     }
 }

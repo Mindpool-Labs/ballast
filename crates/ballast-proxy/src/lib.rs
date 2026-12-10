@@ -35,6 +35,9 @@ mod state;
 mod stream;
 mod upstream;
 
+#[cfg(test)]
+mod adversarial_tests;
+
 pub use config::{HpkeMode, ProxyConfig, WeightSource};
 pub use error::ProxyError;
 pub use export::{spawn_exporters, ExportHandles, SinkConfig};

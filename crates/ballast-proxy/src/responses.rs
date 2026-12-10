@@ -132,10 +132,13 @@ pub(crate) fn plan_responses(
     let allow_parallel_tool_calls = req.parallel_tool_calls != Some(false);
     let allowed_tools = compute_allowed_tools(req.tools.as_deref(), req.tool_choice.as_ref());
     let fields = build_upstream_fields(&req, effective, stream)?;
+    let model = req.model.clone();
     drop(req);
 
     Ok(Plan {
         route: Route::Responses,
+        model,
+        adapter_manifest_sha256: None,
         stream,
         reserved,
         fields,

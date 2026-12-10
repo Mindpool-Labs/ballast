@@ -32,6 +32,7 @@ use ballast_crypto::hpke::{
     open_once, seal_once, setup_base_sender, setup_base_stream_recipient, HpkeStreamDigest,
     RecipientKeypair, HPKE_INFO_V1,
 };
+use ballast_crypto::ledger::verify_receipt_against_boot_bundle;
 use ballast_crypto::receipt::{
     parse_verifying_key_base64, sha512_chunks, verify_attestation, verify_receipt,
     MAX_GRANT_ENVELOPE_BYTES,
@@ -1991,26 +1992,10 @@ pub(crate) fn verify_receipt_checks(
             "receipt model_id does not match requested model",
         ));
     }
-    if receipt.model_id != bundle.model_id {
-        return Err(RequestClientError::ReceiptVerificationFailed(
-            "receipt model_id does not match attestation bundle model_id",
-        ));
-    }
-    if receipt.assurance_tier != bundle.assurance_tier {
-        return Err(RequestClientError::ReceiptVerificationFailed(
-            "receipt assurance_tier does not match attestation bundle",
-        ));
-    }
-    if receipt.model_manifest_sha256 != bundle.model_manifest_sha256 {
-        return Err(RequestClientError::ReceiptVerificationFailed(
-            "receipt model_manifest_sha256 does not match attestation bundle",
-        ));
-    }
-    if receipt.weight_verification != bundle.weight_verification {
-        return Err(RequestClientError::ReceiptVerificationFailed(
-            "receipt weight_verification does not match attestation bundle",
-        ));
-    }
+    verify_receipt_against_boot_bundle(receipt, bundle).map_err(|err| match err {
+        CryptoError::Ledger(reason) => RequestClientError::ReceiptVerificationFailed(reason),
+        other => RequestClientError::Crypto(other),
+    })?;
     if !matches!(
         receipt.outcome,
         ReceiptOutcome::Succeeded | ReceiptOutcome::UsageUnknown
@@ -2828,6 +2813,7 @@ mod tests {
             outcome,
             response_envelope_sha256,
             issued_at_unix: now,
+            adapter_manifest_sha256: None,
         };
         let sig = sign_receipt(signer, &payload)?;
         Ok(payload.into_signed(sig))
@@ -2960,6 +2946,7 @@ mod tests {
             tee_quote_base64: None,
             gpu_attestation: None,
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         let b_sig = sign_attestation(kp, &bundle_payload)?;
         Ok(bundle_payload.into_signed(b_sig))
@@ -3288,6 +3275,7 @@ mod tests {
             tee_quote_base64,
             gpu_attestation: None,
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         let sig = sign_attestation(signer, &bundle_payload).unwrap_or_default();
         bundle_payload.into_signed(sig)
@@ -4304,6 +4292,116 @@ mod tests {
             ));
             srv_failed.handle.abort();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_receipt_checks_enforces_unified_multi_lora_rule() -> Result<(), Box<dyn Error>> {
+        use ballast_core::schema::MeasuredAdapterV1;
+
+        let kp = Ed25519Keypair::generate()?;
+        let now = wall_clock_unix()?;
+        let mut bundle_payload = make_test_bundle(&kp, "meta-llama-3-8b", now)?.payload();
+        let adapter_sha = "e".repeat(64);
+        bundle_payload.lora_adapters = vec![MeasuredAdapterV1 {
+            adapter_id: "lora-alpha".to_string(),
+            manifest_sha256: adapter_sha.clone(),
+        }];
+        let bundle = bundle_payload
+            .clone()
+            .into_signed(sign_attestation(&kp, &bundle_payload)?);
+        let vk = kp.verifying_key_bytes();
+        let env_sha = "d".repeat(64);
+
+        let sign_adapter_receipt = |model_id: &str, adapter_digest: Option<String>| {
+            let mut p = make_receipt(
+                &kp,
+                "req_1",
+                "grt_1",
+                &bundle,
+                ReceiptOutcome::Succeeded,
+                Some(env_sha.clone()),
+                now,
+            )?
+            .payload();
+            p.model_id = model_id.to_string();
+            p.adapter_manifest_sha256 = adapter_digest;
+            let sig = sign_receipt(&kp, &p)?;
+            Ok::<_, Box<dyn Error>>(p.into_signed(sig))
+        };
+
+        // 1. Valid adapter receipt passes.
+        let valid_adapter = sign_adapter_receipt("lora-alpha", Some(adapter_sha.clone()))?;
+        assert!(verify_receipt_checks(
+            &valid_adapter,
+            &vk,
+            "req_1",
+            "grt_1",
+            "lora-alpha",
+            &bundle,
+            Some(&env_sha),
+        )
+        .is_ok());
+
+        // 2. Stripped adapter_manifest_sha256 fails closed.
+        let stripped = sign_adapter_receipt("lora-alpha", None)?;
+        assert!(matches!(
+            verify_receipt_checks(
+                &stripped,
+                &vk,
+                "req_1",
+                "grt_1",
+                "lora-alpha",
+                &bundle,
+                Some(&env_sha),
+            ),
+            Err(RequestClientError::ReceiptVerificationFailed(_))
+        ));
+
+        // 3. Tampered adapter_manifest_sha256 fails closed.
+        let tampered = sign_adapter_receipt("lora-alpha", Some("f".repeat(64)))?;
+        assert!(matches!(
+            verify_receipt_checks(
+                &tampered,
+                &vk,
+                "req_1",
+                "grt_1",
+                "lora-alpha",
+                &bundle,
+                Some(&env_sha),
+            ),
+            Err(RequestClientError::ReceiptVerificationFailed(_))
+        ));
+
+        // 4. Base receipt returned when client requested adapter fails closed.
+        let base_receipt = sign_adapter_receipt("meta-llama-3-8b", None)?;
+        assert!(matches!(
+            verify_receipt_checks(
+                &base_receipt,
+                &vk,
+                "req_1",
+                "grt_1",
+                "lora-alpha",
+                &bundle,
+                Some(&env_sha),
+            ),
+            Err(RequestClientError::ReceiptVerificationFailed(_))
+        ));
+
+        // 5. Base receipt with unexpected adapter_manifest_sha256 fails closed.
+        let base_with_adapter = sign_adapter_receipt("meta-llama-3-8b", Some(adapter_sha))?;
+        assert!(matches!(
+            verify_receipt_checks(
+                &base_with_adapter,
+                &vk,
+                "req_1",
+                "grt_1",
+                "meta-llama-3-8b",
+                &bundle,
+                Some(&env_sha),
+            ),
+            Err(RequestClientError::ReceiptVerificationFailed(_))
+        ));
         Ok(())
     }
 }

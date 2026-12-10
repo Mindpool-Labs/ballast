@@ -128,12 +128,34 @@ async fn not_found() -> Response {
 
 async fn list_models(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
     let request_id = state.request_id(supplied_request_id(&headers));
-    if let Err(response) = admit(&state, &headers, &request_id) {
-        return response;
+    let admitted = match admit(&state, &headers, &request_id) {
+        Ok(admitted) => admitted,
+        Err(response) => return response,
+    };
+    let mut data = Vec::new();
+    if admitted.grant.min_assurance_tier <= state.assurance_tier {
+        if admitted
+            .grant
+            .allowed_models
+            .iter()
+            .any(|m| m == &state.model_id)
+        {
+            data.push(json!({ "id": state.model_id, "object": "model" }));
+        }
+        for adapter in &state.lora_adapters {
+            if admitted
+                .grant
+                .allowed_models
+                .iter()
+                .any(|m| m == &adapter.adapter_id)
+            {
+                data.push(json!({ "id": adapter.adapter_id, "object": "model" }));
+            }
+        }
     }
     let body = json!({
         "object": "list",
-        "data": [{ "id": state.model_id, "object": "model" }],
+        "data": data,
     });
     json_response(StatusCode::OK, &body, Some(&request_id))
 }
@@ -472,6 +494,7 @@ impl Delivery {
 }
 
 /// Budget, isolation, and upstream path shared by plaintext and HPKE requests on every route.
+#[allow(clippy::too_many_lines)]
 async fn run_request(
     state: Arc<ProxyState>,
     admitted: AdmittedGrant,
@@ -480,11 +503,12 @@ async fn run_request(
     permit: OwnedSemaphorePermit,
     delivery: Delivery,
 ) -> Response {
+    let started_at = std::time::Instant::now();
     let grant = &admitted.grant;
-    if admit_model(&state, grant, request.model()).is_err() {
+    let Ok(adapter_manifest_sha256) = admit_model(&state, grant, request.model()) else {
         return error_response(StatusCode::FORBIDDEN, "forbidden", &request_id);
-    }
-    let plan = match plan_request(request, grant, state.prompt_limits) {
+    };
+    let plan = match plan_request(request, grant, state.prompt_limits, adapter_manifest_sha256) {
         Ok(plan) => plan,
         Err(PlanRejection::Invalid(_)) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid_request", &request_id)
@@ -558,11 +582,12 @@ async fn run_request(
         request_id: request_id.clone(),
         grant_id: grant.grant_id.clone(),
         tenant_id: grant.tenant_id.clone(),
-        model_id: state.model_id.clone(),
+        model_id: plan.model.clone(),
     };
     let tenant_id = grant.tenant_id.clone();
     let reserved = plan.reserved;
-    let settlement = Settlement::new(Arc::clone(&state), key, reserved, base);
+    let settlement = Settlement::new(Arc::clone(&state), key, reserved, base)
+        .with_adapter_manifest_sha256(plan.adapter_manifest_sha256.clone());
     if !state.claim_tenant(&tenant_id) {
         settlement.refund_unused();
         return error_response(StatusCode::FORBIDDEN, "tenant_not_admitted", &request_id);
@@ -574,6 +599,7 @@ async fn run_request(
         request_id,
         permit,
         delivery,
+        started_at,
     };
     forward(state, dispatch).await
 }
@@ -586,8 +612,10 @@ struct Dispatch {
     request_id: String,
     permit: OwnedSemaphorePermit,
     delivery: Delivery,
+    started_at: std::time::Instant,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn forward(state: Arc<ProxyState>, dispatch: Dispatch) -> Response {
     let Dispatch {
         settlement,
@@ -596,16 +624,26 @@ async fn forward(state: Arc<ProxyState>, dispatch: Dispatch) -> Response {
         request_id,
         permit,
         delivery,
+        started_at,
     } = dispatch;
+    let is_hpke = !matches!(delivery, Delivery::Plaintext);
     let Plan {
         route,
+        model,
         stream,
         mut fields,
         shape,
         include_usage,
         ..
     } = plan;
-    if apply_backend_isolation(&mut fields, state.backend, &state.boot_secret, &tenant_id).is_err()
+    if apply_backend_isolation(
+        &mut fields,
+        state.backend,
+        &state.boot_secret,
+        &tenant_id,
+        &model,
+    )
+    .is_err()
     {
         settlement.refund_unused();
         return error_response(
@@ -639,13 +677,24 @@ async fn forward(state: Arc<ProxyState>, dispatch: Dispatch) -> Response {
         Err(UpstreamError::Unavailable) => {
             tracing::warn!("upstream unavailable before dispatch; reservation refunded");
             settlement.refund_unused();
+            state
+                .metrics
+                .observe_request_duration(route, is_hpke, started_at.elapsed());
             return error_response(StatusCode::BAD_GATEWAY, "upstream_unavailable", &request_id);
         }
         Err(UpstreamError::Timeout) => {
-            return upstream_failure(settlement, StatusCode::GATEWAY_TIMEOUT, &request_id).await;
+            let out = upstream_failure(settlement, StatusCode::GATEWAY_TIMEOUT, &request_id).await;
+            state
+                .metrics
+                .observe_request_duration(route, is_hpke, started_at.elapsed());
+            return out;
         }
         Err(UpstreamError::Protocol) => {
-            return upstream_failure(settlement, StatusCode::BAD_GATEWAY, &request_id).await;
+            let out = upstream_failure(settlement, StatusCode::BAD_GATEWAY, &request_id).await;
+            state
+                .metrics
+                .observe_request_duration(route, is_hpke, started_at.elapsed());
+            return out;
         }
     };
     if !response.status().is_success() {
@@ -655,11 +704,19 @@ async fn forward(state: Arc<ProxyState>, dispatch: Dispatch) -> Response {
             crate::upstream::collect_limited(response.into_body(), MAX_ERROR_DRAIN_BYTES),
         )
         .await;
-        return upstream_failure(settlement, status, &request_id).await;
+        let out = upstream_failure(settlement, status, &request_id).await;
+        state
+            .metrics
+            .observe_request_duration(route, is_hpke, started_at.elapsed());
+        return out;
     }
     if stream {
         let Some(kind) = shape.sse_kind() else {
-            return upstream_failure(settlement, StatusCode::BAD_GATEWAY, &request_id).await;
+            let out = upstream_failure(settlement, StatusCode::BAD_GATEWAY, &request_id).await;
+            state
+                .metrics
+                .observe_request_duration(route, is_hpke, started_at.elapsed());
+            return out;
         };
         return stream_response(
             &state,
@@ -667,6 +724,7 @@ async fn forward(state: Arc<ProxyState>, dispatch: Dispatch) -> Response {
             settlement,
             &request_id,
             permit,
+            started_at,
             StreamRequest {
                 kind,
                 include_usage,
@@ -675,24 +733,31 @@ async fn forward(state: Arc<ProxyState>, dispatch: Dispatch) -> Response {
             },
         );
     }
-    complete_response(
+    let out = complete_response(
         &state,
         settlement,
         response,
         &request_id,
+        &model,
         shape,
         &plan.allowed_tools,
         delivery,
     )
-    .await
+    .await;
+    state
+        .metrics
+        .observe_request_duration(route, is_hpke, started_at.elapsed());
+    out
 }
 
 /// Non-streaming path: reads, sanitizes, settles, and returns one response.
+#[allow(clippy::too_many_arguments)]
 async fn complete_response(
     state: &ProxyState,
     settlement: Settlement,
     response: hyper::Response<hyper::body::Incoming>,
     request_id: &str,
+    expected_model: &str,
     shape: Shape,
     allowed_tools: &[String],
     delivery: Delivery,
@@ -703,7 +768,7 @@ async fn complete_response(
     )
     .await;
     let sanitized = match collected {
-        Ok(Ok(bytes)) => match sanitize_non_stream(shape, &state.model_id, allowed_tools, &bytes) {
+        Ok(Ok(bytes)) => match sanitize_non_stream(shape, expected_model, allowed_tools, &bytes) {
             Ok(sanitized) => sanitized,
             Err(_) => {
                 return upstream_failure(settlement, StatusCode::BAD_GATEWAY, request_id).await
@@ -791,11 +856,12 @@ struct StreamRequest {
 
 /// Starts the sanitized stream. HPKE streams add their stream headers and the locality signal.
 fn stream_response(
-    state: &ProxyState,
+    state: &Arc<ProxyState>,
     response: hyper::Response<hyper::body::Incoming>,
     settlement: Settlement,
     request_id: &str,
     permit: OwnedSemaphorePermit,
+    started_at: std::time::Instant,
     request: StreamRequest,
 ) -> Response {
     let StreamRequest {
@@ -837,7 +903,8 @@ fn stream_response(
         permit,
         sealer,
     };
-    let stream = StreamState::new(response.into_body(), setup);
+    let stream = StreamState::new(response.into_body(), setup)
+        .with_state_and_start(Arc::clone(state), started_at.into());
     let mut out = build_response(StatusCode::OK, "text/event-stream", Vec::new(), request_id);
     if let Some((response_enc, locality)) = hpke_headers {
         let headers = out.headers_mut();
@@ -2202,6 +2269,279 @@ mod hpke_router_tests {
         );
         assert_eq!(state.policy_generation(), 1);
         assert_eq!(state.tls_spki_sha256(), boot_spki);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn multi_lora_discovery_concurrent_cache_salt_isolation_and_receipts() -> TestResult {
+        use axum::http::StatusCode;
+        use ballast_core::schema::{AttestationBundleV1, InferenceReceiptV1};
+        use ballast_crypto::ledger::{
+            verify_receipt_against_boot_bundle, verify_receipt_ledger_segments_with_checkpoint,
+            LedgerCheckpoint,
+        };
+        use ballast_crypto::receipt::verify_receipt;
+        use ballast_crypto::weights::verify_weights_path;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir()?;
+        let dir_alpha = tmp.path().join("alpha");
+        let dir_beta = tmp.path().join("beta");
+        let log_dir = tmp.path().join("logs");
+        std::fs::create_dir(&dir_alpha)?;
+        std::fs::create_dir(&dir_beta)?;
+        std::fs::create_dir(&log_dir)?;
+        std::fs::write(dir_alpha.join("adapter.bin"), b"alpha-weights")?;
+        std::fs::write(dir_beta.join("adapter.bin"), b"beta-weights")?;
+        let sha_alpha = verify_weights_path(&dir_alpha, None)?
+            .manifest_sha256()
+            .to_string();
+        let sha_beta = verify_weights_path(&dir_beta, None)?
+            .manifest_sha256()
+            .to_string();
+
+        // Echo back a valid chat completion echoing the requested `model`, while recording all upstream JSON bodies.
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let rec = Arc::clone(&rec_clone);
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                                let rec = Arc::clone(&rec);
+                                async move {
+                                    let bytes = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(http_body_util::Collected::to_bytes)
+                                        .unwrap_or_default();
+                                    let parsed: Value =
+                                        serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                                    let model = parsed
+                                        .get("model")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unknown")
+                                        .to_string();
+                                    if let Ok(mut g) = rec.lock() {
+                                        g.push(parsed);
+                                    }
+                                    let reply = json!({
+                                        "id": "chatcmpl-lora",
+                                        "object": "chat.completion",
+                                        "created": 1_765_200_000u64,
+                                        "model": model,
+                                        "choices": [{
+                                            "index": 0,
+                                            "message": { "role": "assistant", "content": "ok" },
+                                            "finish_reason": "stop"
+                                        }],
+                                        "usage": { "prompt_tokens": 5, "completion_tokens": 2 }
+                                    });
+                                    let out = serde_json::to_vec(&reply).unwrap_or_default();
+                                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                        Full::new(Bytes::from(out)),
+                                    ))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let log_dir_clone = log_dir.clone();
+        let (state, issuer, _base_w) = state_with_loopback_upstream(addr, |cfg| {
+            cfg.receipt_log_dir = Some(log_dir_clone);
+            cfg.add_lora_adapter("lora-beta".to_string(), dir_beta, sha_beta.clone());
+            cfg.add_lora_adapter("lora-alpha".to_string(), dir_alpha, sha_alpha.clone());
+        })?;
+        let app = build_router(Arc::clone(&state));
+        let t = now()?;
+
+        let make_grant = |tenant: &str, models: Vec<&str>| -> Result<String, Box<dyn Error>> {
+            let raw = json!({
+                "schema_version": "oags.inference-grant.v1",
+                "grant_id": format!("grt_{tenant}"),
+                "tenant_id": tenant,
+                "issuer_id": "issuer-1",
+                "audience": state.audience(),
+                "allowed_models": models,
+                "min_assurance_tier": "sovereign-local",
+                "max_prompt_tokens": 4096,
+                "max_completion_tokens": 512,
+                "max_total_tokens_budget": 100_000,
+                "not_before_unix": t.saturating_sub(60),
+                "expires_at_unix": t.saturating_add(3600),
+            });
+            Ok(sign_grant_envelope(&issuer, &serde_json::to_vec(&raw)?)?)
+        };
+
+        let grant_a = make_grant("tenant-a", vec!["test-model", "lora-alpha"])?;
+        let grant_b = make_grant("tenant-b", vec!["lora-alpha", "lora-beta"])?;
+
+        // 1. Grant-filtered GET /v1/models for tenant-a and tenant-b.
+        let list_models_for = |grant: &str| {
+            let app = app.clone();
+            let grant = grant.to_string();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .uri("/v1/models")
+                            .header(super::GRANT_HEADER, grant)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = resp.into_body().collect().await?.to_bytes();
+                let val: Value = serde_json::from_slice(&body)?;
+                let ids: Vec<String> = val
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .ok_or("data array")?
+                    .iter()
+                    .filter_map(|e| e.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                    .collect();
+                Ok::<_, Box<dyn Error>>(ids)
+            }
+        };
+        assert_eq!(
+            list_models_for(&grant_a).await?,
+            vec!["test-model".to_string(), "lora-alpha".to_string()]
+        );
+        assert_eq!(
+            list_models_for(&grant_b).await?,
+            vec!["lora-alpha".to_string(), "lora-beta".to_string()]
+        );
+
+        // 2. tenant-a is forbidden from lora-beta (not in grant) and unconfigured adapter.
+        for forbidden_model in ["lora-beta", "lora-unknown"] {
+            let (st, _) = post_to(
+                &state,
+                "/v1/chat/completions",
+                "application/json",
+                &grant_a,
+                serde_json::to_vec(&json!({
+                    "model": forbidden_model,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))?,
+            )
+            .await?;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+        }
+
+        // 3. Concurrent multi-tenant requests across base + distinct adapters.
+        let send_chat = |grant: String, model: String| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header("content-type", "application/json")
+                            .header(super::GRANT_HEADER, grant)
+                            .body(Body::from(serde_json::to_vec(&json!({
+                                "model": model,
+                                "messages": [{"role": "user", "content": "hello"}],
+                                "cache_salt": "attacker-supplied"
+                            }))?))?,
+                    )
+                    .await?;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let receipt_b64 = resp
+                    .headers()
+                    .get(super::RECEIPT_HEADER)
+                    .ok_or("missing receipt")?
+                    .to_str()?
+                    .to_string();
+                let decoded = URL_SAFE_NO_PAD.decode(receipt_b64)?;
+                let receipt: InferenceReceiptV1 = serde_json::from_slice(&decoded)?;
+                Ok::<_, Box<dyn Error>>(receipt)
+            }
+        };
+
+        let (rcp_t1_base, rcp_t1_alpha, rcp_t2_alpha, rcp_t2_beta) = tokio::join!(
+            send_chat(grant_a.clone(), "test-model".to_string()),
+            send_chat(grant_a, "lora-alpha".to_string()),
+            send_chat(grant_b.clone(), "lora-alpha".to_string()),
+            send_chat(grant_b, "lora-beta".to_string()),
+        );
+        let rcp_t1_base = rcp_t1_base?;
+        let rcp_t1_alpha = rcp_t1_alpha?;
+        let rcp_t2_alpha = rcp_t2_alpha?;
+        let rcp_t2_beta = rcp_t2_beta?;
+
+        // Verify attestation bundle + unified receipt rules for all 4 receipts.
+        let bundle: AttestationBundleV1 = state.attestation().build_bundle(&"ab".repeat(16), t)?;
+        assert_eq!(bundle.lora_adapters.len(), 2);
+        let vk = state.receipt_verifying_key();
+        for (receipt, expected_model, expected_adapter_sha) in [
+            (&rcp_t1_base, "test-model", None),
+            (&rcp_t1_alpha, "lora-alpha", Some(sha_alpha.as_str())),
+            (&rcp_t2_alpha, "lora-alpha", Some(sha_alpha.as_str())),
+            (&rcp_t2_beta, "lora-beta", Some(sha_beta.as_str())),
+        ] {
+            verify_receipt(&vk, receipt)?;
+            verify_receipt_against_boot_bundle(receipt, &bundle)?;
+            assert_eq!(receipt.model_id, expected_model);
+            assert_eq!(
+                receipt.adapter_manifest_sha256.as_deref(),
+                expected_adapter_sha
+            );
+        }
+
+        // Verify cache_salt isolation across BOTH (tenant, model) pairs!
+        let upstream_bodies = recorded.lock().map_err(|_| "lock poisoned")?.clone();
+        assert_eq!(upstream_bodies.len(), 4);
+        let mut salts = std::collections::HashSet::new();
+        for body in &upstream_bodies {
+            let salt = body
+                .get("cache_salt")
+                .and_then(Value::as_str)
+                .ok_or("missing cache_salt")?;
+            assert_ne!(salt, "attacker-supplied");
+            assert_eq!(salt.len(), 64);
+            assert!(
+                salts.insert(salt.to_string()),
+                "cache_salt collided across (tenant, resolved_model) pairs"
+            );
+        }
+
+        // 4. Verify the durable JSONL receipt ledger on disk verifies mixed base + adapter receipts.
+        state
+            .wait_pending_receipts(std::time::Duration::from_secs(2))
+            .await;
+        let mut ledger_files: Vec<std::path::PathBuf> = std::fs::read_dir(&log_dir)?
+            .filter_map(|e| e.ok().map(|ent| ent.path()))
+            .collect();
+        ledger_files.sort();
+        let ledger_refs: Vec<&std::path::Path> = ledger_files
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .collect();
+        let ledger_summary = verify_receipt_ledger_segments_with_checkpoint(
+            &ledger_refs,
+            &state.instance_key.verifying_key_base64(),
+            &LedgerCheckpoint {
+                expected_min_seq: Some(4),
+                expected_head_sha256: None,
+            },
+        )?;
+        assert_eq!(ledger_summary.receipt_count, 4);
         Ok(())
     }
 }

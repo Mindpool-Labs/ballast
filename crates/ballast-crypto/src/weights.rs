@@ -99,14 +99,72 @@ impl ManifestFolder {
 /// Returns [`CryptoError`] on I/O failure, a rejected entry, a malformed pin,
 /// or a digest mismatch.
 pub fn verify_weights_path(path: &Path, expected_sha256: Option<&str>) -> Result<VerifiedWeights> {
+    verify_weights_path_inner(path, expected_sha256, false)
+}
+
+/// Measures a weight directory on a confidential tier, verifying RAM residency (`ramfs` on Linux)
+/// and pinning every opened file to the root directory's filesystem device (`st_dev`) so nested
+/// mounts or path swaps fail closed in a single measurement pass.
+///
+/// # Errors
+/// Returns [`CryptoError`] on non-Linux confidential tiers, non-`ramfs` mounts, mount crossings,
+/// symlinks, non-regular files, or digest mismatches.
+pub fn verify_weights_path_ramfs(path: &Path, expected_sha256: &str) -> Result<VerifiedWeights> {
+    verify_weights_path_inner(path, Some(expected_sha256), true)
+}
+
+fn verify_weights_path_inner(
+    path: &Path,
+    expected_sha256: Option<&str>,
+    require_ramfs: bool,
+) -> Result<VerifiedWeights> {
     let expected = expected_sha256.map(parse_expected_digest).transpose()?;
 
-    let root_meta = fs::symlink_metadata(path)?;
-    if root_meta.file_type().is_symlink() {
-        return Err(CryptoError::WeightsSymlink(display(path)));
-    }
-    if !root_meta.is_dir() {
-        return Err(CryptoError::WeightsRootNotDirectory);
+    #[cfg(unix)]
+    let (root_file, root_dev) = {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| {
+            if err == rustix::io::Errno::LOOP
+                || (err == rustix::io::Errno::NOTDIR
+                    && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()))
+            {
+                CryptoError::WeightsSymlink(display(path))
+            } else if err == rustix::io::Errno::NOTDIR {
+                CryptoError::WeightsRootNotDirectory
+            } else {
+                CryptoError::Io(err.to_string())
+            }
+        })?;
+        let file = File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.is_dir() {
+            return Err(CryptoError::WeightsRootNotDirectory);
+        }
+        if require_ramfs {
+            verify_fd_is_ramfs(&file)?;
+        }
+        let dev = meta.dev();
+        (file, dev)
+    };
+    #[cfg(not(unix))]
+    {
+        if require_ramfs {
+            return Err(CryptoError::Io(
+                "confidential ramfs weight verification requires Linux".to_owned(),
+            ));
+        }
+        let root_meta = fs::symlink_metadata(path)?;
+        if root_meta.file_type().is_symlink() {
+            return Err(CryptoError::WeightsSymlink(display(path)));
+        }
+        if !root_meta.is_dir() {
+            return Err(CryptoError::WeightsRootNotDirectory);
+        }
     }
 
     let mut files = Vec::new();
@@ -115,9 +173,22 @@ pub fn verify_weights_path(path: &Path, expected_sha256: Option<&str>) -> Result
 
     let mut root = ManifestFolder::new();
     for file in &files {
-        let (digest, length) = stream_sha256_of_file(&file.absolute)?;
+        let opened = open_regular_file(&file.absolute)?;
+        #[cfg(unix)]
+        {
+            let meta = opened.metadata()?;
+            if meta.dev() != root_dev {
+                return Err(CryptoError::WeightsNonRegular(file.relative.clone()));
+            }
+            if require_ramfs {
+                verify_fd_is_ramfs(&opened)?;
+            }
+        }
+        let (digest, length) = stream_sha256(opened)?;
         root.add_file(file.relative.as_bytes(), length, &digest)?;
     }
+    #[cfg(unix)]
+    drop(root_file);
     let manifest: [u8; 32] = root.finish();
     let manifest_hex = hex::encode(manifest);
 
@@ -131,6 +202,28 @@ pub fn verify_weights_path(path: &Path, expected_sha256: Option<&str>) -> Result
             manifest_hex,
             WeightVerificationMode::MeasuredLocalDir,
         )),
+    }
+}
+
+#[cfg(unix)]
+fn verify_fd_is_ramfs(file: &File) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        const RAMFS_MAGIC: i64 = 0x8584_58f6;
+        let stat = rustix::fs::fstatfs(file).map_err(|err| CryptoError::Io(err.to_string()))?;
+        if i64::from(stat.f_type) != RAMFS_MAGIC {
+            return Err(CryptoError::Io(
+                "confidential adapter weights directory must reside on Linux ramfs".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Err(CryptoError::Io(
+            "confidential ramfs weight verification requires Linux".to_owned(),
+        ))
     }
 }
 
@@ -168,11 +261,6 @@ pub(crate) fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) 
         return Err(CryptoError::WeightsEmptyDirectory(display(dir)));
     }
     Ok(())
-}
-
-/// Streams one file through SHA-256 in 64 KiB chunks. Returns the digest and the byte count read.
-fn stream_sha256_of_file(path: &Path) -> Result<([u8; 32], u64)> {
-    stream_sha256(open_regular_file(path)?)
 }
 
 /// Streams any reader through SHA-256 in 64 KiB chunks. Returns the digest and the byte count read.

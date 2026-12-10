@@ -302,6 +302,7 @@ mod tests {
             outcome: ReceiptOutcome::Succeeded,
             response_envelope_sha256: None,
             issued_at_unix: 1_765_200_012,
+            adapter_manifest_sha256: None,
         }
     }
 
@@ -323,6 +324,7 @@ mod tests {
             tee_quote_base64: None,
             gpu_attestation: None,
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         }
     }
 

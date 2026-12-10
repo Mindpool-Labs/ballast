@@ -12,6 +12,9 @@ pub mod nvidia_cc;
 pub mod server;
 pub mod transport;
 
+#[cfg(test)]
+mod adversarial_tests;
+
 pub use error::CollectorError;
 pub use nvidia_cc::{
     inspect_nvidia_cc_host, parse_nvidia_evidence_json, NvidiaCcAdapterTransport,

@@ -135,7 +135,11 @@ pub fn admit_grant(
     })
 }
 
-/// Checks the requested model and the instance assurance tier against the grant (Step 5).
+/// Checks the requested model (base model or configured `LoRA` adapter) and the instance
+/// assurance tier against the grant (Step 5).
+///
+/// Returns `Ok(None)` for the base model or `Ok(Some(adapter_manifest_sha256))` for a
+/// configured `LoRA` adapter.
 ///
 /// # Errors
 /// Returns [`GrantRejection::ModelNotAllowed`] or [`GrantRejection::TierTooLow`].
@@ -143,14 +147,17 @@ pub fn admit_model(
     state: &ProxyState,
     grant: &OagsInferenceGrantV1,
     model: &str,
-) -> Result<(), GrantRejection> {
-    if model != state.model_id || !grant.allowed_models.iter().any(|allowed| allowed == model) {
+) -> Result<Option<String>, GrantRejection> {
+    let resolved = state
+        .resolve_served_model(model)
+        .ok_or(GrantRejection::ModelNotAllowed)?;
+    if !grant.allowed_models.iter().any(|allowed| allowed == model) {
         return Err(GrantRejection::ModelNotAllowed);
     }
     if grant.min_assurance_tier > state.assurance_tier {
         return Err(GrantRejection::TierTooLow);
     }
-    Ok(())
+    Ok(resolved.into_adapter_sha256())
 }
 
 #[cfg(test)]

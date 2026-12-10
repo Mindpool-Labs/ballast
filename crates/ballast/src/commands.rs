@@ -18,11 +18,11 @@ use ballast_attest::{
 };
 use ballast_core::endpoint::{BackendEndpoint, EndpointError};
 use ballast_core::schema::{
-    parse_json_no_duplicate_keys, InferenceReceiptV1, ReceiptOutcome, SchemaError,
-    WeightVerificationMode,
+    parse_json_no_duplicate_keys, validate_adapter_id, InferenceReceiptV1, ReceiptOutcome,
+    SchemaError, WeightVerificationMode, MAX_LORA_ADAPTERS,
 };
 use ballast_core::secrets::SecretBytes;
-use ballast_core::{AssuranceTier, BackendKind};
+use ballast_core::{is_valid_sha256_hex, AssuranceTier, BackendKind};
 use ballast_crypto::evidence::{
     compute_weight_manifest, export_evidence_bundle_segments, verify_evidence_bundle_segments,
 };
@@ -39,7 +39,7 @@ use ballast_proxy::{
 };
 use clap::{Args, ValueEnum};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -425,6 +425,9 @@ pub struct ServeArgs {
     /// Optional expected 64-character lowercase hex SHA-256 weight manifest pin.
     #[arg(long)]
     pub expected_weight_sha256: Option<String>,
+    /// Statically bound `LoRA` adapter (`<adapter_id>=<weights_dir>:<expected_sha256>`, repeatable, max 32).
+    #[arg(long = "lora-adapter")]
+    pub lora_adapters: Vec<String>,
     /// Honest assurance tier to declare and enforce.
     #[arg(long, value_enum, default_value_t = CliAssuranceTier::SovereignLocal)]
     pub assurance_tier: CliAssuranceTier,
@@ -543,7 +546,7 @@ pub struct ServeArgs {
     /// Absolute path to a local backend executable to supervise (`sovereign-local` only).
     #[arg(long)]
     pub spawn_bin: Option<PathBuf>,
-    /// Argument for `--spawn-bin` (repeatable). Supports `{BALLAST_UPSTREAM_UDS}`, `{BALLAST_UPSTREAM_LOOPBACK}`, and `{BALLAST_WEIGHTS_DIR}`.
+    /// Argument for `--spawn-bin` (repeatable). Supports `{BALLAST_UPSTREAM_UDS}`, `{BALLAST_UPSTREAM_LOOPBACK}`, `{BALLAST_WEIGHTS_DIR}`, and `{BALLAST_LORA_MODULES}`.
     #[arg(long, allow_hyphen_values = true)]
     pub spawn_arg: Vec<String>,
     /// Parent environment variable name the supervised backend may inherit (repeatable).
@@ -1252,11 +1255,77 @@ fn build_trusted_issuers_and_validate_reload_files(
     Ok(trusted_issuers)
 }
 
+/// Parses `--lora-adapter <adapter_id>=<weights_dir>:<expected_sha256>`.
+///
+/// Splits on the first `=` into `(adapter_id, rhs)` and on the last `:` of `rhs` into
+/// `(weights_dir, expected_sha256)`.
+pub(crate) fn parse_lora_adapter_spec(
+    spec: &str,
+    base_model_id: &str,
+) -> Result<(String, PathBuf, String), CliError> {
+    let Some((adapter_id, rhs)) = spec.split_once('=') else {
+        return Err(CliError::InvalidArgument(
+            "--lora-adapter must have form <adapter_id>=<weights_dir>:<expected_sha256>",
+        ));
+    };
+    let Some((weights_dir, expected_sha256)) = rhs.rsplit_once(':') else {
+        return Err(CliError::InvalidArgument(
+            "--lora-adapter must have form <adapter_id>=<weights_dir>:<expected_sha256>",
+        ));
+    };
+    if adapter_id.is_empty() || weights_dir.is_empty() || expected_sha256.is_empty() {
+        return Err(CliError::InvalidArgument(
+            "--lora-adapter components must not be empty",
+        ));
+    }
+    validate_adapter_id(adapter_id)?;
+    if adapter_id == base_model_id {
+        return Err(CliError::InvalidArgument(
+            "--lora-adapter adapter_id must not equal --model-id",
+        ));
+    }
+    if !is_valid_sha256_hex(expected_sha256) {
+        return Err(CliError::InvalidArgument(
+            "--lora-adapter expected_sha256 must be 64 lowercase hex characters",
+        ));
+    }
+    Ok((
+        adapter_id.to_owned(),
+        PathBuf::from(weights_dir),
+        expected_sha256.to_owned(),
+    ))
+}
+
+fn parse_lora_adapters(
+    specs: &[String],
+    base_model_id: &str,
+) -> Result<Vec<(String, PathBuf, String)>, CliError> {
+    if specs.len() > MAX_LORA_ADAPTERS {
+        return Err(CliError::InvalidArgument(
+            "at most 32 --lora-adapter flags are permitted",
+        ));
+    }
+    let mut parsed = Vec::with_capacity(specs.len());
+    let mut seen = HashSet::with_capacity(specs.len());
+    for spec in specs {
+        let (adapter_id, weights_dir, expected_sha256) =
+            parse_lora_adapter_spec(spec, base_model_id)?;
+        if !seen.insert(adapter_id.clone()) {
+            return Err(CliError::InvalidArgument(
+                "duplicate adapter_id in --lora-adapter flags",
+            ));
+        }
+        parsed.push((adapter_id, weights_dir, expected_sha256));
+    }
+    Ok(parsed)
+}
+
 pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliError> {
     let tier: AssuranceTier = args.assurance_tier.into();
     let backend: BackendKind = args.backend.into();
     let require_fips = args.require_fips || tier != AssuranceTier::SovereignLocal;
     let weight_source = build_weight_source(args, tier, require_fips)?;
+    let parsed_adapters = parse_lora_adapters(&args.lora_adapters, &args.model_id)?;
 
     let hpke_mode = if tier != AssuranceTier::SovereignLocal || args.require_hpke {
         HpkeMode::Required
@@ -1346,6 +1415,9 @@ pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliErr
         .gpu_attest_socket
         .clone_from(&args.gpu_attest_socket);
     proxy_cfg.gpu_pki_config = load_gpu_pki_if_needed(args, tier)?;
+    for (adapter_id, weights_dir, expected_sha256) in parsed_adapters {
+        proxy_cfg.add_lora_adapter(adapter_id, weights_dir, expected_sha256);
+    }
 
     Ok(proxy_cfg)
 }
@@ -1512,10 +1584,11 @@ pub(crate) fn build_spawn_plan(args: &ServeArgs) -> Result<Option<SpawnPlan>, Cl
     for name in &args.spawn_env {
         supervisor::validate_env_name(name)?;
     }
-    supervisor::validate_placeholder_availability(
+    supervisor::validate_placeholder_availability_with_lora(
         &args.spawn_arg,
         args.upstream_uds.is_some(),
         args.upstream_loopback.is_some(),
+        !args.lora_adapters.is_empty(),
     )?;
     let secs = args
         .spawn_ready_timeout_secs
@@ -1610,6 +1683,7 @@ pub(crate) fn sovereign_local_test_args(
         model_id: model_id.to_owned(),
         weights_path: Some(weights_path),
         expected_weight_sha256: None,
+        lora_adapters: Vec::new(),
         assurance_tier: CliAssuranceTier::SovereignLocal,
         require_fips: false,
         enable_hpke: false,
@@ -1755,6 +1829,7 @@ mod tests {
             outcome: ReceiptOutcome::Succeeded,
             response_envelope_sha256: None,
             issued_at_unix: 1_765_200_000,
+            adapter_manifest_sha256: None,
         };
         let sig = sign_receipt(&kp, &payload)?;
         let receipt = payload.into_signed(sig);
@@ -1839,6 +1914,7 @@ mod tests {
             model_id: "meta-llama-3-8b".to_owned(),
             weights_path: Some(weights_dir.clone()),
             expected_weight_sha256: None,
+            lora_adapters: Vec::new(),
             assurance_tier: tier,
             require_fips: false,
             enable_hpke: false,
@@ -1980,6 +2056,7 @@ mod tests {
             model_id: "meta-llama-3-8b".to_owned(),
             weights_path: None,
             expected_weight_sha256: None,
+            lora_adapters: Vec::new(),
             assurance_tier: CliAssuranceTier::SovereignLocal,
             require_fips: false,
             enable_hpke: false,
@@ -2085,6 +2162,7 @@ mod tests {
             model_id: "meta-llama-3-8b".to_owned(),
             weights_path: None,
             expected_weight_sha256: None,
+            lora_adapters: Vec::new(),
             assurance_tier: CliAssuranceTier::SovereignLocal,
             require_fips: false,
             enable_hpke: false,
@@ -2375,6 +2453,62 @@ mod tests {
         }
         handle.abort();
         assert_eq!(state.policy_generation(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn lora_adapter_parser_handles_colons_and_rejects_invalid_specs() -> Result<(), Box<dyn Error>>
+    {
+        let sha = "a".repeat(64);
+        let (id, dir, digest) =
+            parse_lora_adapter_spec(&format!("lora_01=/tmp/dir:with:colons/a:{sha}"), "base-m")?;
+        assert_eq!(id, "lora_01");
+        assert_eq!(dir, PathBuf::from("/tmp/dir:with:colons/a"));
+        assert_eq!(digest, sha);
+
+        for bad in [
+            "missing_equals",
+            "lora_01=missing_colon",
+            &format!("=/tmp/dir:{sha}"),
+            &format!("lora_01=:{sha}"),
+            "lora_01=/tmp/dir:",
+            &format!("base-m=/tmp/dir:{sha}"),
+            &format!("../bad=/tmp/dir:{sha}"),
+            &format!("bad..id=/tmp/dir:{sha}"),
+            &format!("bad/id=/tmp/dir:{sha}"),
+            &format!("bad:id=/tmp/dir:{sha}"),
+            &format!("{}=/tmp/dir:{sha}", "a".repeat(129)),
+            &format!("lora_01=/tmp/dir:{}", "A".repeat(64)),
+            &format!("lora_01=/tmp/dir:{}", "a".repeat(63)),
+        ] {
+            assert!(
+                parse_lora_adapter_spec(bad, "base-m").is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+
+        // Duplicate adapter_id and > 32 adapters fail in build_proxy_config.
+        let tmp = tempfile::tempdir()?;
+        let sock = tmp.path().join("backend.sock");
+        let issuer = Ed25519Keypair::generate()?;
+        let mut args = make_test_serve_args(tmp.path(), sock, issuer.verifying_key_base64())?;
+        args.weights_path = Some(tmp.path().to_path_buf());
+        args.lora_adapters = vec![
+            format!("lora_01=/tmp/a:{sha}"),
+            format!("lora_01=/tmp/b:{sha}"),
+        ];
+        assert!(matches!(
+            build_proxy_config(&args),
+            Err(CliError::InvalidArgument(_))
+        ));
+
+        args.lora_adapters = (0..=MAX_LORA_ADAPTERS)
+            .map(|i| format!("lora_{i:02}=/tmp/a:{sha}"))
+            .collect();
+        assert!(matches!(
+            build_proxy_config(&args),
+            Err(CliError::InvalidArgument(_))
+        ));
         Ok(())
     }
 }

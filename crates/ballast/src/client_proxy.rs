@@ -680,19 +680,33 @@ async fn handle_models(state: &ClientProxyState) -> Response<ProxyBody> {
     let Ok(now_unix) = wall_clock_unix() else {
         return error_response(StatusCode::BAD_GATEWAY, "upstream_verification_failed");
     };
-    let model_authorized = grant.is_currently_valid(now_unix)
-        && grant
+    let mut data = Vec::new();
+    if grant.is_currently_valid(now_unix)
+        && active_session.bundle.assurance_tier >= grant.min_assurance_tier
+    {
+        if grant
             .allowed_models
             .iter()
-            .any(|m| m == &active_session.bundle.model_id);
-    let data = if model_authorized {
-        vec![json!({
-            "id": active_session.bundle.model_id,
-            "object": "model",
-        })]
-    } else {
-        Vec::new()
-    };
+            .any(|m| m == &active_session.bundle.model_id)
+        {
+            data.push(json!({
+                "id": active_session.bundle.model_id,
+                "object": "model",
+            }));
+        }
+        for adapter in &active_session.bundle.lora_adapters {
+            if grant
+                .allowed_models
+                .iter()
+                .any(|m| m == &adapter.adapter_id)
+            {
+                data.push(json!({
+                    "id": adapter.adapter_id,
+                    "object": "model",
+                }));
+            }
+        }
+    }
     json_response_with_permit(
         StatusCode::OK,
         &json!({
@@ -1326,6 +1340,7 @@ mod tests {
             tee_quote_base64,
             gpu_attestation: None,
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         let sig = sign_attestation(signer, &payload).unwrap_or_default();
         payload.into_signed(sig)
@@ -1662,6 +1677,7 @@ mod tests {
             outcome: ReceiptOutcome::Succeeded,
             response_envelope_sha256,
             issued_at_unix: now,
+            adapter_manifest_sha256: None,
         };
         let sig = sign_receipt(signer, &payload).unwrap_or_default();
         payload.into_signed(sig)
@@ -2809,5 +2825,332 @@ mod tests {
         };
         let year = if m <= 2 { y.saturating_add(1) } else { y };
         format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn client_proxy_multi_lora_filters_models_and_verifies_adapter_receipts(
+    ) -> Result<(), Box<dyn Error>> {
+        use ballast_core::schema::MeasuredAdapterV1;
+        use ballast_crypto::hpke::{open_once, seal_once, HPKE_INFO_V1};
+
+        let signer = Arc::new(Ed25519Keypair::generate()?);
+        let issuer = Ed25519Keypair::generate()?;
+        let hpke = Arc::new(RecipientKeypair::generate()?);
+        let tls = build_tls_server_config(LEAF_PEM, LEAF_KEY_PEM, false)?;
+        let spki = tls.spki_sha256().to_owned();
+        let adapter_1_sha = "d".repeat(64);
+        let adapter_2_sha = "e".repeat(64);
+        let tamper_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = listener.local_addr()?;
+        let acceptor = TlsAcceptor::from(Arc::clone(tls.config()));
+        let srv_signer = Arc::clone(&signer);
+        let srv_hpke = Arc::clone(&hpke);
+        let srv_spki = spki.clone();
+        let srv_tamper = Arc::clone(&tamper_mode);
+        let a1_sha = adapter_1_sha.clone();
+        let a2_sha = adapter_2_sha.clone();
+
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let signer = Arc::clone(&srv_signer);
+                let hpke = Arc::clone(&srv_hpke);
+                let spki = srv_spki.clone();
+                let tamper = Arc::clone(&srv_tamper);
+                let a1_sha = a1_sha.clone();
+                let a2_sha = a2_sha.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let signer = Arc::clone(&signer);
+                        let hpke = Arc::clone(&hpke);
+                        let spki = spki.clone();
+                        let tamper = Arc::clone(&tamper);
+                        let a1_sha = a1_sha.clone();
+                        let a2_sha = a2_sha.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let query = req.uri().query().unwrap_or("").to_owned();
+                            let now = wall_clock_unix().unwrap_or(1_765_200_000);
+                            let nonce = query
+                                .strip_prefix("nonce=")
+                                .unwrap_or("00112233445566778899aabbccddeeff");
+                            let bundle_payload = AttestationBundlePayloadV1 {
+                                schema_version: ATTESTATION_SCHEMA_VERSION.to_owned(),
+                                assurance_tier: AssuranceTier::SovereignLocal,
+                                hardware_tee: "none".to_owned(),
+                                fips_mode: false,
+                                weight_verification: WeightVerificationMode::MeasuredLocalDir,
+                                model_id: "meta-llama-3-8b".to_owned(),
+                                image_digest: None,
+                                model_manifest_sha256: "b".repeat(64),
+                                tls_spki_sha256: spki,
+                                hpke_public_key_base64: Some(hpke.public_key().public_key_base64()),
+                                receipt_verifying_key_base64: signer.verifying_key_base64(),
+                                nonce: nonce.to_owned(),
+                                issued_at_unix: now,
+                                tee_quote_base64: None,
+                                gpu_attestation: None,
+                                additional_gpu_attestations: None,
+                                lora_adapters: vec![
+                                    MeasuredAdapterV1 {
+                                        adapter_id: "lora-1".to_owned(),
+                                        manifest_sha256: a1_sha.clone(),
+                                    },
+                                    MeasuredAdapterV1 {
+                                        adapter_id: "lora-2".to_owned(),
+                                        manifest_sha256: a2_sha.clone(),
+                                    },
+                                ],
+                            };
+                            let b_sig =
+                                sign_attestation(&signer, &bundle_payload).unwrap_or_default();
+                            let bundle = bundle_payload.into_signed(b_sig);
+                            if path == "/.well-known/attestation" {
+                                let json = serde_json::to_vec(&bundle).unwrap_or_default();
+                                return Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(json)));
+                            }
+                            let grant_raw = req
+                                .headers()
+                                .get(GRANT_HEADER)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let Ok(grant) = parse_grant_token(Zeroizing::new(grant_raw)) else {
+                                return Response::builder()
+                                    .status(StatusCode::UNAUTHORIZED)
+                                    .body(Full::new(Bytes::new()));
+                            };
+                            let Ok(body) = req.into_body().collect().await else {
+                                return Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(Full::new(Bytes::new()));
+                            };
+                            let Ok(env): Result<HpkeRequestEnvelopeV1, _> =
+                                parse_json_no_duplicate_keys(&body.to_bytes())
+                            else {
+                                return Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(Full::new(Bytes::new()));
+                            };
+                            let Ok(req_enc): Result<[u8; 32], _> = STANDARD
+                                .decode(&env.enc_base64)
+                                .unwrap_or_default()
+                                .try_into()
+                            else {
+                                return Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(Full::new(Bytes::new()));
+                            };
+                            let Ok(resp_pk): Result<[u8; 32], _> = STANDARD
+                                .decode(&env.response_enc_pubkey_base64)
+                                .unwrap_or_default()
+                                .try_into()
+                            else {
+                                return Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(Full::new(Bytes::new()));
+                            };
+                            let req_ct =
+                                STANDARD.decode(&env.ciphertext_base64).unwrap_or_default();
+                            let aad = build_hpke_request_aad(
+                                &env.request_id,
+                                &grant.grant_id,
+                                bundle.assurance_tier,
+                                env.expires_at_unix,
+                                &resp_pk,
+                            )
+                            .unwrap_or_default();
+                            let pt =
+                                open_once(hpke.secret(), &req_enc, HPKE_INFO_V1, &aad, &req_ct)
+                                    .unwrap_or_default();
+                            let req_val: Value = serde_json::from_slice(&pt).unwrap_or(Value::Null);
+                            let req_model = req_val
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .unwrap_or("meta-llama-3-8b")
+                                .to_owned();
+
+                            let resp_json = json!({ "id": "resp-lora", "model": req_model });
+                            let resp_aad = build_hpke_response_aad(
+                                &env.request_id,
+                                &grant.grant_id,
+                                bundle.assurance_tier,
+                                &req_enc,
+                            )
+                            .unwrap_or_default();
+                            let (resp_enc, resp_ct) = seal_once(
+                                &resp_pk,
+                                HPKE_INFO_V1,
+                                &resp_aad,
+                                &serde_json::to_vec(&resp_json).unwrap_or_default(),
+                            )
+                            .unwrap_or((Vec::new(), Vec::new()));
+                            let mut d_in = Vec::new();
+                            d_in.extend_from_slice(&resp_enc);
+                            d_in.extend_from_slice(&resp_ct);
+
+                            let r_payload = InferenceReceiptPayloadV1 {
+                                schema_version: RECEIPT_SCHEMA_VERSION.to_owned(),
+                                seq: 1,
+                                prev_receipt_sha256: None,
+                                receipt_id: "rcp_cp_lora".to_owned(),
+                                request_id: env.request_id.clone(),
+                                grant_id: grant.grant_id,
+                                tenant_id_hmac: "a".repeat(64),
+                                model_id: req_model.clone(),
+                                weight_verification: bundle.weight_verification,
+                                model_manifest_sha256: bundle.model_manifest_sha256.clone(),
+                                assurance_tier: bundle.assurance_tier,
+                                fips_mode: bundle.fips_mode,
+                                reserved_tokens: 512,
+                                prompt_tokens: Some(10),
+                                completion_tokens: Some(4),
+                                outcome: ReceiptOutcome::Succeeded,
+                                response_envelope_sha256: Some(sha256_hex(&d_in)),
+                                issued_at_unix: now,
+                                adapter_manifest_sha256: if tamper.load(Ordering::SeqCst) {
+                                    None
+                                } else if req_model == "lora-1" {
+                                    Some(a1_sha)
+                                } else {
+                                    None
+                                },
+                            };
+                            let r_sig = sign_receipt(&signer, &r_payload).unwrap_or_default();
+                            let receipt = r_payload.into_signed(r_sig);
+                            let receipt_encoded = URL_SAFE_NO_PAD
+                                .encode(serde_json::to_vec(&receipt).unwrap_or_default());
+                            let out_env = HpkeResponseEnvelopeV1 {
+                                schema_version: HPKE_SCHEMA_VERSION.to_owned(),
+                                request_id: env.request_id,
+                                enc_base64: STANDARD.encode(resp_enc),
+                                ciphertext_base64: STANDARD.encode(resp_ct),
+                            };
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, HPKE_MEDIA_TYPE)
+                                .header(RECEIPT_HEADER, receipt_encoded)
+                                .body(Full::new(Bytes::from(
+                                    serde_json::to_vec(&out_env).unwrap_or_default(),
+                                )))
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir()?;
+        let ca_path = tmp.path().join("ca.pem");
+        let tok_path = tmp.path().join("tok.txt");
+        write_0600(&ca_path, CA_PEM)?;
+        write_0600(&tok_path, TEST_AUTH_TOKEN.as_bytes())?;
+
+        let now = wall_clock_unix()?;
+        let aud = signer.verifying_key_sha256_hex();
+        // Grant authorizes base model + lora-1, excluding lora-2.
+        let grant_str = make_grant(
+            &issuer,
+            &aud,
+            &["meta-llama-3-8b", "lora-1"],
+            "sovereign-local",
+            now,
+        )?;
+        let upstream_url = format!("https://localhost:{}", upstream_addr.port());
+        let proxy = start_test_proxy(base_proxy_cfg(
+            &upstream_url,
+            &ca_path,
+            &tok_path,
+            None,
+            Some(grant_str),
+        ))
+        .await?;
+        let host = format!("localhost:{}", proxy.addr.port());
+        let auth = format!("Bearer {TEST_AUTH_TOKEN}");
+
+        let (st_models, _, body_models) = send_local_http(
+            proxy.addr,
+            Method::GET,
+            "/v1/models",
+            vec![("host", host.clone()), ("authorization", auth.clone())],
+            Vec::new(),
+        )
+        .await?;
+        assert_eq!(st_models, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body_models)?,
+            json!({
+                "object": "list",
+                "data": [
+                    { "id": "meta-llama-3-8b", "object": "model" },
+                    { "id": "lora-1", "object": "model" }
+                ]
+            })
+        );
+
+        let req_body = serde_json::to_vec(&json!({
+            "model": "lora-1",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))?;
+        let (st_ok, headers_ok, body_ok) = send_local_http(
+            proxy.addr,
+            Method::POST,
+            "/v1/chat/completions",
+            vec![
+                ("host", host.clone()),
+                ("authorization", auth.clone()),
+                ("content-type", "application/json".to_owned()),
+            ],
+            req_body.clone(),
+        )
+        .await?;
+        assert_eq!(st_ok, StatusCode::OK);
+        let parsed_resp: Value = serde_json::from_slice(&body_ok)?;
+        assert_eq!(
+            parsed_resp.get("model").and_then(Value::as_str),
+            Some("lora-1")
+        );
+        let receipt_b64 = headers_ok
+            .get(RECEIPT_HEADER)
+            .ok_or("missing receipt header")?;
+        let receipt: InferenceReceiptV1 =
+            parse_json_no_duplicate_keys(&URL_SAFE_NO_PAD.decode(receipt_b64)?)?;
+        assert_eq!(receipt.model_id, "lora-1");
+        assert_eq!(
+            receipt.adapter_manifest_sha256.as_deref(),
+            Some(adapter_1_sha.as_str())
+        );
+
+        // Stripped adapter_manifest_sha256 in upstream receipt fails closed at client-proxy!
+        tamper_mode.store(true, Ordering::SeqCst);
+        let (st_tampered, _, _) = send_local_http(
+            proxy.addr,
+            Method::POST,
+            "/v1/chat/completions",
+            vec![
+                ("host", host),
+                ("authorization", auth),
+                ("content-type", "application/json".to_owned()),
+            ],
+            req_body,
+        )
+        .await?;
+        assert_eq!(st_tampered, StatusCode::BAD_GATEWAY);
+
+        srv_handle.abort();
+        Ok(())
     }
 }

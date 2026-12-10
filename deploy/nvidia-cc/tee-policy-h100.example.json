@@ -1,0 +1,42 @@
+{
+  "max_bundle_age_secs": 300,
+  "snp": {
+    "allowed_measurements": [
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+    ],
+    "require_no_debug": true,
+    "require_no_migrate_ma": true,
+    "min_tcb": {
+      "boot_loader": 4,
+      "tee": 1,
+      "snp": 8,
+      "microcode": 73
+    }
+  },
+  "tdx": {
+    "allowed_mr_td": [
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002"
+    ],
+    "allowed_mr_seam": [
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003"
+    ],
+    "allowed_rtmr0": null,
+    "allowed_rtmr1": null,
+    "allowed_rtmr2": null,
+    "allowed_rtmr3": null,
+    "require_no_debug": true,
+    "expected_qe_mrsigner": "0000000000000000000000000000000000000000000000000000000000000004",
+    "min_qe_isvsvn": 1,
+    "allowed_tcb_statuses": [
+      "UpToDate"
+    ],
+    "min_tcb_evaluation_data_number": 16
+  },
+  "gpu": {
+    "allowed_measurements": [
+      "0000000000000000000000000000000000000000000000000000000000000005"
+    ],
+    "min_driver_version": "550.90.07",
+    "expected_gpu_count": 1
+  }
+}

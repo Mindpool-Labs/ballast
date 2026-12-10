@@ -4,7 +4,7 @@
 
 use crate::chat::UpstreamUsage;
 use crate::ledger::LedgerKey;
-use crate::state::lock;
+use crate::state::{lock, ResolvedModel};
 use crate::{ProxyError, ProxyState};
 use ballast_core::schema::MAX_SAFE_JSON_INT;
 use ballast_core::schema::{
@@ -422,6 +422,12 @@ impl ProxyState {
         outcome: ReceiptOutcome,
         response_envelope_sha256: Option<String>,
     ) -> Result<InferenceReceiptV1, ProxyError> {
+        let adapter_manifest_sha256 = self
+            .resolve_served_model(&base.model_id)
+            .ok_or(ProxyError::Internal(
+                "receipt model_id is not served by this instance",
+            ))?
+            .into_adapter_sha256();
         let tenant_id_hmac = derive_tenant_hmac(&self.boot_secret, &base.tenant_id)?;
         let issued_at_unix = crate::state::now_unix()?;
         let mut chain = lock(&self.receipts)?;
@@ -448,6 +454,7 @@ impl ProxyState {
             outcome,
             response_envelope_sha256,
             issued_at_unix,
+            adapter_manifest_sha256,
         };
         let signature = match sign_receipt(&self.instance_key, &payload) {
             Ok(sig) => sig,
@@ -547,6 +554,7 @@ struct SettleCtx {
     key: LedgerKey,
     reserved: u64,
     base: ReceiptBase,
+    expected_model: Option<ResolvedModel>,
 }
 
 impl Settlement {
@@ -562,8 +570,21 @@ impl Settlement {
                 key,
                 reserved,
                 base,
+                expected_model: None,
             }),
         }
+    }
+
+    /// Binds the planner-resolved adapter manifest digest (`None` for base model) onto this
+    /// settlement so receipt issuance cross-checks it fail-closed.
+    pub(crate) fn with_adapter_manifest_sha256(mut self, digest: Option<String>) -> Self {
+        if let Some(ref mut ctx) = self.ctx {
+            ctx.expected_model = Some(match digest {
+                None => ResolvedModel::Base,
+                Some(sha) => ResolvedModel::Adapter(sha),
+            });
+        }
+        self
     }
 
     /// Returns the expected model ID bound to this settlement.
@@ -607,6 +628,14 @@ impl Settlement {
         let Some(ctx) = self.ctx.take() else {
             return Err(ProxyError::Internal("settlement already consumed"));
         };
+        if let Some(ref expected_model) = ctx.expected_model {
+            let resolved = ctx.state.resolve_served_model(&ctx.base.model_id);
+            if resolved.as_ref() != Some(expected_model) {
+                return Err(ProxyError::Internal(
+                    "settlement adapter digest mismatch with served model",
+                ));
+            }
+        }
         let usage = usage.filter(|u| {
             u.prompt_tokens <= MAX_SAFE_JSON_INT && u.completion_tokens <= MAX_SAFE_JSON_INT
         });

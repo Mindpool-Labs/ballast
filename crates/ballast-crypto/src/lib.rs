@@ -14,6 +14,11 @@ pub mod sealed_weights;
 pub mod tls;
 pub mod weights;
 
+#[cfg(test)]
+mod adversarial_tests;
+#[cfg(test)]
+mod golden_vectors_tests;
+
 pub use error::CryptoError;
 pub use tls::{
     read_private_0600_file_zeroizing, read_regular_file_zeroizing, server_config_with_resolver,

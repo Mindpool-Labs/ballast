@@ -141,6 +141,7 @@ pub(crate) struct SseSanitizer {
     scan_offset: usize,
     usage: Option<UpstreamUsage>,
     emitted: usize,
+    seen_token_delta: bool,
     done: bool,
 }
 
@@ -164,6 +165,7 @@ impl SseSanitizer {
             scan_offset: 0,
             usage: None,
             emitted: 0,
+            seen_token_delta: false,
             done: false,
         }
     }
@@ -171,6 +173,11 @@ impl SseSanitizer {
     /// Returns the SSE kind enforced by this sanitizer.
     pub(crate) const fn kind(&self) -> SseKind {
         self.kind
+    }
+
+    /// Returns `true` once at least one token/text/tool-call delta frame has been sanitized.
+    pub(crate) const fn seen_token_delta(&self) -> bool {
+        self.seen_token_delta
     }
 
     /// Consumes upstream bytes and appends each sanitized client frame to `frames`, in order.
@@ -304,6 +311,9 @@ impl SseSanitizer {
             &mut self.tool_call_names,
         )?);
         self.usage = usage;
+        if chunk_has_token_delta(self.kind, &sanitized.0) {
+            self.seen_token_delta = true;
+        }
         let usage_only = sanitized
             .get("choices")
             .and_then(Value::as_array)
@@ -357,6 +367,12 @@ impl SseSanitizer {
             &mut usage,
         )?;
         self.usage = usage;
+        if matches!(
+            event_type,
+            "response.output_text.delta" | "response.function_call_arguments.delta"
+        ) {
+            self.seen_token_delta = true;
+        }
         if !self.include_usage {
             if let Some(resp_map) = sanitized
                 .0
@@ -389,6 +405,35 @@ impl SseSanitizer {
 struct ParsedRawSse<'a> {
     event_name: Option<&'a str>,
     data: Zeroizing<String>,
+}
+
+fn chunk_has_token_delta(kind: SseKind, value: &Value) -> bool {
+    let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+        return false;
+    };
+    match kind {
+        SseKind::Chat => choices.iter().any(|choice| {
+            let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+                return false;
+            };
+            let has_content = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let has_tools = delta
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            has_content || has_tools
+        }),
+        SseKind::Completion => choices.iter().any(|choice| {
+            choice
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        }),
+        SseKind::Responses { .. } => false,
+    }
 }
 
 fn parse_sse_lines(kind: SseKind, frame: &[u8]) -> Result<Option<ParsedRawSse<'_>>, SseError> {

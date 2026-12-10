@@ -5,6 +5,20 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0]
+
+### Added
+- **Multi-LoRA Attested Adapter Routing (`--lora-adapter`):**
+  - Supports up to 32 startup-measured LoRA adapters (`--lora-adapter <adapter_id>=<weights_dir>:<expected_sha256>`) with single-pass `ramfs` + `st_dev` verification on confidential tiers, upstream `/v1/models` startup verification, supervised `{BALLAST_LORA_MODULES}` multi-argument expansion, and `VLLM_ALLOW_RUNTIME_LORA_UPDATING` environment denial.
+  - Extended `AttestationBundleV1` (`lora_adapters`) and `InferenceReceiptV1` (`adapter_manifest_sha256`) with full wire/payload signature parity while omitting both fields on single-model deployments for 100% byte-for-byte `v0.5–v0.10` verifier compatibility.
+  - Added per-tenant + per-adapter `vLLM` KV `cache_salt` isolation (`HMAC-SHA256(boot_salt_key, tenant_id || "\0" || resolved_model_id)`), grant-filtered `GET /v1/models` in both `ballast serve` and `ballast client-proxy`, and one unified receipt verification rule across `ballast-crypto` (`ledger.rs`, `evidence.rs`) and `ballast` (`request_client.rs`, `client_proxy.rs`).
+- **Content-Free Latency Histograms in Operator `/metrics`:**
+  - Added lock-free, saturating fixed-bucket Prometheus 0.0.4 histograms (`ballast_request_duration_seconds`, `ballast_ttft_seconds`) strictly behind `--metrics-token-file` with fixed enum labels (`route`, `transport`), unified request-entry timing, token-delta-gated TTFT recording, and guaranteed single-snapshot `le="+Inf" == _count` and cumulative `le` monotonicity.
+- **NVIDIA Confidential Computing Kit, Adversarial Parser Coverage, & `v1.0.0` Wire Freeze:**
+  - Added `deploy/nvidia-cc/README.md` and strict `TeePolicy` JSON templates (`tee-policy-h100.example.json`, `tee-policy-b200.example.json`) verified directly by unit tests.
+  - Added per-crate deterministic adversarial parser test suites across `ballast-core`, `ballast-crypto`, `ballast-attest`, `ballast-proxy`, and `ballast-gpu-collector`.
+  - Published `docs/wire-compatibility.md` freezing all `v1` schemas and canonical signing rules, backed by deterministic golden vectors in `ballast-crypto` covering grants, single-model & multi-LoRA attestations and receipts, evidence bundles, and HPKE AAD v1/v2.
+
 ## [0.10.0]
 
 ### Added

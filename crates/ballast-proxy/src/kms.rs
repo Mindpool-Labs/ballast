@@ -1010,6 +1010,7 @@ mod tests {
             tee_quote_base64: Some("QUFBQQ==".to_string()),
             gpu_attestation: None,
             additional_gpu_attestations: None,
+            lora_adapters: Vec::new(),
         };
         let sig = sign_attestation(&signer, &payload).map_err(|e| e.to_string())?;
         Ok(payload.into_signed(sig))

@@ -10,20 +10,79 @@
 use crate::chat::UpstreamUsage;
 use crate::hpke_stream::{pad_frame_with_limit, HpkeStreamSealer};
 use crate::receipt::{settle_blocking, Settlement};
+use crate::route::Route;
 use crate::sse::{
     receipt_event, sanitized_error_event, SseKind, SseSanitizer, DONE_EVENT, MAX_STREAM_DURATION,
     MAX_STREAM_PLAINTEXT_BYTES,
 };
+use crate::ProxyState;
 use ballast_core::schema::ReceiptOutcome;
 use bytes::Bytes;
 use futures_util::stream;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{timeout, Instant};
 use zeroize::Zeroizing;
+
+const fn route_from_sse_kind(kind: SseKind) -> Route {
+    match kind {
+        SseKind::Chat => Route::Chat,
+        SseKind::Completion => Route::Completions,
+        SseKind::Responses { .. } => Route::Responses,
+    }
+}
+
+struct StreamLatencyTracker {
+    state: Option<Arc<ProxyState>>,
+    route: Route,
+    hpke: bool,
+    started_at: Instant,
+    ttft_recorded: bool,
+    duration_recorded: bool,
+}
+
+impl StreamLatencyTracker {
+    const fn new(kind: SseKind, hpke: bool, started_at: Instant) -> Self {
+        Self {
+            state: None,
+            route: route_from_sse_kind(kind),
+            hpke,
+            started_at,
+            ttft_recorded: false,
+            duration_recorded: false,
+        }
+    }
+
+    fn record_ttft_once(&mut self) {
+        if self.ttft_recorded {
+            return;
+        }
+        self.ttft_recorded = true;
+        if let Some(state) = self.state.as_ref() {
+            state
+                .metrics
+                .observe_ttft(self.route, self.hpke, self.started_at.elapsed());
+        }
+    }
+
+    fn record_duration_once(&mut self) {
+        if self.duration_recorded {
+            return;
+        }
+        self.duration_recorded = true;
+        if let Some(state) = self.state.as_ref() {
+            state.metrics.observe_request_duration(
+                self.route,
+                self.hpke,
+                self.started_at.elapsed(),
+            );
+        }
+    }
+}
 
 /// Everything one stream needs besides its body.
 #[derive(Debug)]
@@ -54,6 +113,7 @@ pub(crate) struct StreamState<B> {
     finished: bool,
     idle_timeout: Duration,
     deadline: Instant,
+    latency: StreamLatencyTracker,
 }
 
 impl<B> StreamState<B>
@@ -63,6 +123,8 @@ where
     /// Starts a stream over `body`. The absolute deadline starts now.
     pub(crate) fn new(body: B, setup: StreamSetup) -> Self {
         let expected_model = setup.settlement.model_id().unwrap_or_default().to_string();
+        let now = Instant::now();
+        let hpke = setup.sealer.is_some();
         Self {
             body,
             sanitizer: SseSanitizer::new(
@@ -80,10 +142,28 @@ where
             upstream_done: false,
             finished: false,
             idle_timeout: setup.idle_timeout,
-            deadline: Instant::now()
-                .checked_add(MAX_STREAM_DURATION)
-                .unwrap_or_else(Instant::now),
+            deadline: now.checked_add(MAX_STREAM_DURATION).unwrap_or(now),
+            latency: StreamLatencyTracker::new(setup.kind, hpke, now),
         }
+    }
+
+    /// Attaches the proxy state so streaming TTFT and request-duration histograms are recorded.
+    #[cfg(test)]
+    pub(crate) fn with_state(mut self, state: Arc<ProxyState>) -> Self {
+        self.latency.state = Some(state);
+        self
+    }
+
+    /// Attaches the proxy state and request-entry start time so streaming TTFT and
+    /// request-duration histograms include upstream header latency.
+    pub(crate) fn with_state_and_start(
+        mut self,
+        state: Arc<ProxyState>,
+        started_at: Instant,
+    ) -> Self {
+        self.latency.state = Some(state);
+        self.latency.started_at = started_at;
+        self
     }
 
     /// Settles the stream once and queues its terminal events.
@@ -145,6 +225,9 @@ where
     async fn emit(&mut self, frame: Zeroizing<Vec<u8>>) {
         let event = match self.sealer.as_mut() {
             None => {
+                if self.sanitizer.seen_token_delta() {
+                    self.latency.record_ttft_once();
+                }
                 self.pending.push_back(Bytes::copy_from_slice(&frame));
                 return;
             }
@@ -162,7 +245,12 @@ where
             }
         };
         match event {
-            Ok(event) => self.pending.push_back(Bytes::copy_from_slice(&event)),
+            Ok(event) => {
+                if self.sanitizer.seen_token_delta() {
+                    self.latency.record_ttft_once();
+                }
+                self.pending.push_back(Bytes::copy_from_slice(&event));
+            }
             Err(_) => self.fail().await,
         }
     }
@@ -207,6 +295,7 @@ where
             return Some((Ok(chunk), st));
         }
         if st.finished {
+            st.latency.record_duration_once();
             return None;
         }
         if let Some(frame) = st.frames.pop_front() {
@@ -252,6 +341,7 @@ where
 
 impl<B> Drop for StreamState<B> {
     fn drop(&mut self) {
+        self.latency.record_duration_once();
         let Some(settlement) = self.settlement.take() else {
             return;
         };
@@ -732,6 +822,212 @@ mod tests {
             .is_some_and(|s| s.starts_with("event: response.completed\n")));
         assert_eq!(recipient.status(), StreamStatus::Completed);
         assert!(receipt_seen);
+        Ok(())
+    }
+
+    fn metric_value(rendered: &str, prefix: &str) -> Result<String, Box<dyn Error>> {
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix).map(str::to_string))
+            .ok_or_else(|| format!("missing metric line {prefix}").into())
+    }
+
+    #[tokio::test]
+    async fn streaming_records_ttft_once_on_first_application_frame_and_duration_on_finish(
+    ) -> TestResult {
+        let (state, _issuer, _w) = offline_state(BackendKind::Vllm, |_| {})?;
+        let setup_chat = setup(&state, SseKind::Chat, None, false)?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
+        let async_body = StreamBody::new(Box::pin(fstream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        })));
+        let st = StreamState::new(async_body, setup_chat).with_state(Arc::clone(&state));
+
+        let sender = tokio::spawn(async move {
+            // Keepalive comments and stripped usage-only frames must NOT trigger TTFT.
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))))
+                .await;
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(USAGE.as_bytes()))))
+                .await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(FRAME.as_bytes()))))
+                .await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(FRAME.as_bytes()))))
+                .await;
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))))
+                .await;
+        });
+
+        let _out = drain(st).await;
+        sender.await?;
+
+        let rendered = state.metrics.render_prometheus(
+            AssuranceTier::SovereignLocal,
+            BackendKind::Vllm,
+            false,
+            0,
+            4,
+        );
+        assert_eq!(
+            metric_value(
+                &rendered,
+                "ballast_ttft_seconds_count{route=\"chat\",transport=\"plaintext\"} "
+            )?,
+            "1"
+        );
+        // First application frame arrived after 25ms sleep, so le="0.01" must be 0.
+        assert_eq!(
+            metric_value(
+                &rendered,
+                "ballast_ttft_seconds_bucket{route=\"chat\",transport=\"plaintext\",le=\"0.01\"} "
+            )?,
+            "0"
+        );
+        assert_eq!(
+            metric_value(
+                &rendered,
+                "ballast_request_duration_seconds_count{route=\"chat\",transport=\"plaintext\"} "
+            )?,
+            "1"
+        );
+        // Full stream finished after >= 60ms, so le="0.05" must be 0.
+        assert_eq!(
+            metric_value(
+                &rendered,
+                "ballast_request_duration_seconds_bucket{route=\"chat\",transport=\"plaintext\",le=\"0.05\"} "
+            )?,
+            "0"
+        );
+        let ttft_sum: f64 = metric_value(
+            &rendered,
+            "ballast_ttft_seconds_sum{route=\"chat\",transport=\"plaintext\"} ",
+        )?
+        .parse()?;
+        let dur_sum: f64 = metric_value(
+            &rendered,
+            "ballast_request_duration_seconds_sum{route=\"chat\",transport=\"plaintext\"} ",
+        )?
+        .parse()?;
+        assert!(
+            dur_sum > ttft_sum,
+            "expected request duration {dur_sum} > ttft {ttft_sum}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completions_hpke_and_responses_record_ttft_and_duration_and_errors_skip_ttft(
+    ) -> TestResult {
+        let (state, _issuer, _w) = offline_state(BackendKind::Vllm, |_| {})?;
+
+        // 1. Completions HPKE stream records completions/hpke TTFT + duration.
+        let client = RecipientKeypair::generate()?;
+        let response_pub = client.public_key().public_key_bytes();
+        let reply = HpkeStreamReply::new(
+            REQUEST.to_string(),
+            GRANT.to_string(),
+            AssuranceTier::SovereignLocal,
+            REQUEST_ENC,
+            &response_pub,
+            0,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let sealer = HpkeStreamSealer::new(reply)?;
+        let setup_comp = setup(&state, SseKind::Completion, Some(sealer), true)?;
+        let comp_frame = "data: {\"id\":\"cmpl_1\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"hello\",\"finish_reason\":null}]}\n\n";
+        let st_comp = StreamState::new(body(&[comp_frame, "data: [DONE]\n\n"]), setup_comp)
+            .with_state(Arc::clone(&state));
+        let _ = drain(st_comp).await;
+
+        // 2. Responses plaintext stream records responses/plaintext TTFT + duration.
+        let setup_resp = setup(
+            &state,
+            SseKind::Responses {
+                require_tool_call: false,
+                allow_parallel_tool_calls: true,
+            },
+            None,
+            true,
+        )?;
+        let resp_frames = responses_frames("hi", true);
+        let resp_refs: Vec<&str> = resp_frames.iter().map(String::as_str).collect();
+        let st_resp = StreamState::new(body(&resp_refs), setup_resp).with_state(Arc::clone(&state));
+        let _ = drain(st_resp).await;
+
+        // 3. Immediate upstream error before any sanitized frame: duration=1, ttft=0.
+        let setup_err = setup(&state, SseKind::Chat, None, true)?;
+        let st_err = StreamState::new(
+            body(&["event: error\ndata: {\"message\":\"boom\"}\n\n"]),
+            setup_err,
+        )
+        .with_state(Arc::clone(&state));
+        let _ = drain(st_err).await;
+
+        // 4. Premature client disconnect after first chunk records duration=1 once on Drop.
+        let setup_abort = setup(&state, SseKind::Chat, None, true)?;
+        let st_abort = StreamState::new(body(&[FRAME, FRAME, "data: [DONE]\n\n"]), setup_abort)
+            .with_state(Arc::clone(&state));
+        let next = next_stream_chunk(st_abort).await;
+        assert!(next.is_some());
+        drop(next);
+
+        let rendered = state.metrics.render_prometheus(
+            AssuranceTier::SovereignLocal,
+            BackendKind::Vllm,
+            false,
+            0,
+            4,
+        );
+        assert_eq!(
+            metric_value(
+                &rendered,
+                "ballast_ttft_seconds_count{route=\"completions\",transport=\"hpke\"} "
+            )?,
+            "1"
+        );
+        assert_eq!(
+            metric_value(
+                &rendered,
+                "ballast_request_duration_seconds_count{route=\"completions\",transport=\"hpke\"} "
+            )?,
+            "1"
+        );
+        assert_eq!(
+            metric_value(
+                &rendered,
+                "ballast_ttft_seconds_count{route=\"responses\",transport=\"plaintext\"} "
+            )?,
+            "1"
+        );
+        assert_eq!(
+            metric_value(
+                &rendered,
+                "ballast_request_duration_seconds_count{route=\"responses\",transport=\"plaintext\"} "
+            )?,
+            "1"
+        );
+        // Chat plaintext had 1 error stream (no TTFT) + 1 aborted stream (1 TTFT), 2 durations total.
+        assert_eq!(
+            metric_value(
+                &rendered,
+                "ballast_ttft_seconds_count{route=\"chat\",transport=\"plaintext\"} "
+            )?,
+            "1"
+        );
+        assert_eq!(
+            metric_value(
+                &rendered,
+                "ballast_request_duration_seconds_count{route=\"chat\",transport=\"plaintext\"} "
+            )?,
+            "2"
+        );
         Ok(())
     }
 }
