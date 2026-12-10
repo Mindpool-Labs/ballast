@@ -55,6 +55,8 @@ use zeroize::Zeroizing;
 
 /// Maximum single SSE event frame buffered by the client before `\n\n` or `\r\n\r\n` (128 KiB).
 pub(crate) const MAX_CLIENT_SSE_EVENT_BYTES: usize = 128 * 1024;
+/// Maximum single `/v1/responses` SSE event frame buffered by the client (2 MiB).
+pub(crate) const MAX_CLIENT_RESPONSES_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum total decrypted/plaintext streaming output buffered before verification (16 MiB).
 pub(crate) const MAX_CLIENT_STREAM_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum single-shot response body read by the client (16 MiB).
@@ -135,7 +137,7 @@ pub enum RequestClientError {
     ModeMismatch(&'static str),
     #[error("response body exceeded size limit")]
     ResponseTooLarge,
-    #[error("SSE event exceeded 128 KiB limit")]
+    #[error("SSE event exceeded frame size limit")]
     SseEventTooLarge,
     #[error("streaming output exceeded 16 MiB verification buffer limit")]
     StreamOutputTooLarge,
@@ -908,6 +910,7 @@ pub(crate) async fn dispatch_verified_request(
     .map_err(DispatchError::pre_send)?;
 
     let ctx = RequestVerificationContext {
+        endpoint,
         request_id: &request_id,
         grant_id: &grant.grant_id,
         expected_model: requested_model,
@@ -1120,6 +1123,7 @@ struct HpkeClientSession {
 }
 
 struct RequestVerificationContext<'a> {
+    endpoint: CliEndpoint,
     request_id: &'a str,
     grant_id: &'a str,
     expected_model: &'a str,
@@ -1356,8 +1360,9 @@ async fn handle_hpke_stream(
     let mut digest = HpkeStreamDigest::new(&response_enc);
 
     let mut output = VerifiedOutput::default();
+    let mut seen_responses_terminal = false;
     let mut receipt: Option<InferenceReceiptV1> = None;
-    let mut sse_reader = SseEventReader::default();
+    let mut sse_reader = SseEventReader::with_limit(max_client_sse_event_bytes(ctx.endpoint));
 
     let mut body = response.into_body();
     while let Some(frame_res) = body.frame().await {
@@ -1368,10 +1373,12 @@ async fn handle_hpke_stream(
         let events = sse_reader.push_bytes(&data)?;
         for event in events {
             process_hpke_sse_event(
+                ctx.endpoint,
                 event,
                 &mut opener,
                 &aad_prefix,
                 &mut digest,
+                &mut seen_responses_terminal,
                 &mut output,
                 &mut receipt,
             )?;
@@ -1382,6 +1389,11 @@ async fn handle_hpke_stream(
     if !opener.is_completed() {
         return Err(RequestClientError::InvalidSse(
             "HPKE stream closed before terminal fin chunk",
+        ));
+    }
+    if ctx.endpoint == CliEndpoint::Responses && !seen_responses_terminal {
+        return Err(RequestClientError::InvalidSse(
+            "Responses HPKE stream ended before terminal response event",
         ));
     }
     let receipt = receipt.ok_or(RequestClientError::MissingReceipt)?;
@@ -1402,11 +1414,14 @@ async fn handle_hpke_stream(
     Ok((output, Some(receipt)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_hpke_sse_event(
+    endpoint: CliEndpoint,
     event: ParsedSseEvent,
     opener: &mut ballast_crypto::hpke::StreamRecipientContext,
     aad_prefix: &[u8],
     digest: &mut HpkeStreamDigest,
+    seen_responses_terminal: &mut bool,
     output: &mut VerifiedOutput,
     receipt: &mut Option<InferenceReceiptV1>,
 ) -> Result<(), RequestClientError> {
@@ -1455,6 +1470,11 @@ fn process_hpke_sse_event(
     digest.update(chunk.seq, chunk.fin, &ct)?;
 
     if chunk.fin {
+        if endpoint == CliEndpoint::Responses && !*seen_responses_terminal {
+            return Err(RequestClientError::InvalidSse(
+                "Responses HPKE stream ended before terminal response event",
+            ));
+        }
         if plaintext.as_slice() != b"data: [DONE]\n\n" {
             return Err(RequestClientError::InvalidSse(
                 "terminal hpke_chunk was not data: [DONE]",
@@ -1462,8 +1482,16 @@ fn process_hpke_sse_event(
         }
         output.push_chunk(Zeroizing::new(b"data: [DONE]\n\n".to_vec()))?;
     } else {
+        if endpoint == CliEndpoint::Responses && *seen_responses_terminal {
+            return Err(RequestClientError::InvalidSse(
+                "unexpected Responses SSE event after terminal response event",
+            ));
+        }
         let stripped = strip_leading_sse_comments(&plaintext);
-        validate_non_final_hpke_frame(stripped)?;
+        let is_terminal_resp = validate_non_final_hpke_frame(endpoint, stripped)?;
+        if is_terminal_resp {
+            *seen_responses_terminal = true;
+        }
         let out_chunk = if stripped.len() == plaintext.len() {
             plaintext
         } else {
@@ -1475,17 +1503,95 @@ fn process_hpke_sse_event(
     Ok(())
 }
 
-fn validate_non_final_hpke_frame(stripped: &[u8]) -> Result<(), RequestClientError> {
+const fn max_client_sse_event_bytes(endpoint: CliEndpoint) -> usize {
+    match endpoint {
+        CliEndpoint::Responses => MAX_CLIENT_RESPONSES_SSE_EVENT_BYTES,
+        CliEndpoint::Chat | CliEndpoint::Completions | CliEndpoint::Embeddings => {
+            MAX_CLIENT_SSE_EVENT_BYTES
+        }
+    }
+}
+
+fn is_allowlisted_responses_sse_event(name: &str) -> bool {
+    matches!(
+        name,
+        "response.created"
+            | "response.in_progress"
+            | "response.output_item.added"
+            | "response.content_part.added"
+            | "response.output_text.delta"
+            | "response.output_text.done"
+            | "response.content_part.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.output_item.done"
+            | "response.completed"
+            | "response.incomplete"
+    )
+}
+
+fn is_terminal_responses_sse_event(name: &str) -> bool {
+    matches!(name, "response.completed" | "response.incomplete")
+}
+
+#[derive(serde::Deserialize)]
+struct ResponsesEventTypeTag<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: std::borrow::Cow<'a, str>,
+}
+
+fn validate_responses_sse_payload(
+    expected_event: &str,
+    payload: &str,
+) -> Result<bool, RequestClientError> {
+    if !is_allowlisted_responses_sse_event(expected_event) {
+        return Err(RequestClientError::InvalidSse(
+            "unexpected Responses SSE event name",
+        ));
+    }
+    if payload.trim() == "[DONE]" || !payload.starts_with('{') {
+        return Err(RequestClientError::InvalidSse(
+            "Responses SSE frame must contain a JSON object",
+        ));
+    }
+    let parsed: ResponsesEventTypeTag<'_> = serde_json::from_str(payload)
+        .map_err(|_| RequestClientError::InvalidSse("malformed JSON in Responses SSE frame"))?;
+    if parsed.kind.as_ref() != expected_event {
+        return Err(RequestClientError::InvalidSse(
+            "Responses SSE event name does not match payload type",
+        ));
+    }
+    Ok(is_terminal_responses_sse_event(expected_event))
+}
+
+fn validate_non_final_hpke_frame(
+    endpoint: CliEndpoint,
+    stripped: &[u8],
+) -> Result<bool, RequestClientError> {
     let inner = stripped
         .strip_suffix(b"\r\n\r\n")
         .or_else(|| stripped.strip_suffix(b"\n\n"))
         .ok_or(RequestClientError::InvalidSse(
             "non-final HPKE frame missing SSE delimiter",
         ))?;
-    if frame_boundary(inner).is_some() {
+    if frame_boundary_from(inner, 0).is_some() {
         return Err(RequestClientError::InvalidSse(
             "non-final HPKE chunk contains multiple SSE frames",
         ));
+    }
+    if endpoint == CliEndpoint::Responses {
+        let parsed = parse_sse_event(inner)?;
+        let Some(ev_name) = parsed.event.as_deref() else {
+            return Err(RequestClientError::InvalidSse(
+                "Responses HPKE frame missing SSE event header",
+            ));
+        };
+        let Some(payload) = parsed.data else {
+            return Err(RequestClientError::InvalidSse(
+                "Responses HPKE frame missing data payload",
+            ));
+        };
+        return validate_responses_sse_payload(ev_name, &payload);
     }
     let text = std::str::from_utf8(inner)
         .map_err(|_| RequestClientError::InvalidSse("non-final HPKE frame is not valid UTF-8"))?;
@@ -1512,7 +1618,7 @@ fn validate_non_final_hpke_frame(stripped: &[u8]) -> Result<(), RequestClientErr
     }
     serde_json::from_str::<serde::de::IgnoredAny>(payload)
         .map_err(|_| RequestClientError::InvalidSse("malformed JSON in non-final HPKE frame"))?;
-    Ok(())
+    Ok(false)
 }
 
 async fn handle_plaintext_stream(
@@ -1533,8 +1639,9 @@ async fn handle_plaintext_stream(
 
     let mut output = VerifiedOutput::default();
     let mut seen_done = false;
+    let mut seen_responses_terminal = false;
     let mut receipt: Option<InferenceReceiptV1> = None;
-    let mut sse_reader = SseEventReader::default();
+    let mut sse_reader = SseEventReader::with_limit(max_client_sse_event_bytes(ctx.endpoint));
 
     let mut body = response.into_body();
     while let Some(frame_res) = body.frame().await {
@@ -1544,7 +1651,14 @@ async fn handle_plaintext_stream(
         };
         let events = sse_reader.push_bytes(&data)?;
         for event in events {
-            process_plaintext_sse_event(event, &mut seen_done, &mut output, &mut receipt)?;
+            process_plaintext_sse_event(
+                ctx.endpoint,
+                event,
+                &mut seen_done,
+                &mut seen_responses_terminal,
+                &mut output,
+                &mut receipt,
+            )?;
         }
     }
     sse_reader.finish()?;
@@ -1552,6 +1666,11 @@ async fn handle_plaintext_stream(
     if !seen_done {
         return Err(RequestClientError::InvalidSse(
             "plaintext stream closed before [DONE]",
+        ));
+    }
+    if ctx.endpoint == CliEndpoint::Responses && !seen_responses_terminal {
+        return Err(RequestClientError::InvalidSse(
+            "Responses SSE stream closed before terminal response event",
         ));
     }
     let receipt = receipt.ok_or(RequestClientError::MissingReceipt)?;
@@ -1572,8 +1691,10 @@ async fn handle_plaintext_stream(
 }
 
 fn process_plaintext_sse_event(
+    endpoint: CliEndpoint,
     event: ParsedSseEvent,
     seen_done: &mut bool,
+    seen_responses_terminal: &mut bool,
     output: &mut VerifiedOutput,
     receipt: &mut Option<InferenceReceiptV1>,
 ) -> Result<(), RequestClientError> {
@@ -1599,6 +1720,57 @@ fn process_plaintext_sse_event(
     if !event.has_non_comment_fields {
         return Ok(());
     }
+    if event.event.is_none() && event.data.as_deref().map(String::as_str) == Some("[DONE]") {
+        if endpoint == CliEndpoint::Responses && !*seen_responses_terminal {
+            return Err(RequestClientError::InvalidSse(
+                "Responses SSE stream sent [DONE] before terminal response event",
+            ));
+        }
+        *seen_done = true;
+        output.push_chunk(Zeroizing::new(b"data: [DONE]\n\n".to_vec()))?;
+        return Ok(());
+    }
+
+    if endpoint == CliEndpoint::Responses {
+        if *seen_responses_terminal {
+            return Err(RequestClientError::InvalidSse(
+                "unexpected Responses SSE event after terminal response event",
+            ));
+        }
+        let Some(ev_name) = event.event.as_deref() else {
+            return Err(RequestClientError::InvalidSse(
+                "Responses SSE frame missing event header before [DONE]",
+            ));
+        };
+        let Some(data) = event.data else {
+            return Err(RequestClientError::InvalidSse(
+                "Responses SSE event missing data payload",
+            ));
+        };
+        if validate_responses_sse_payload(ev_name, &data)? {
+            *seen_responses_terminal = true;
+        }
+        let line_count = data.split('\n').count();
+        let cap = 7usize
+            .saturating_add(ev_name.len())
+            .saturating_add(1)
+            .saturating_add(data.len())
+            .saturating_add(line_count.saturating_mul(7))
+            .saturating_add(1);
+        let mut frame_buf = Zeroizing::new(Vec::with_capacity(cap));
+        frame_buf.extend_from_slice(b"event: ");
+        frame_buf.extend_from_slice(ev_name.as_bytes());
+        frame_buf.push(b'\n');
+        for line in data.split('\n') {
+            frame_buf.extend_from_slice(b"data: ");
+            frame_buf.extend_from_slice(line.as_bytes());
+            frame_buf.push(b'\n');
+        }
+        frame_buf.push(b'\n');
+        output.push_chunk(frame_buf)?;
+        return Ok(());
+    }
+
     if event.event.is_some() {
         return Err(RequestClientError::InvalidSse(
             "unexpected named SSE event before [DONE]",
@@ -1651,18 +1823,38 @@ struct ParsedSseEvent {
     has_non_comment_fields: bool,
 }
 
-#[derive(Default)]
 struct SseEventReader {
     pending: Zeroizing<Vec<u8>>,
+    scan_offset: usize,
+    max_event_bytes: usize,
+}
+
+impl Default for SseEventReader {
+    fn default() -> Self {
+        Self::with_limit(MAX_CLIENT_SSE_EVENT_BYTES)
+    }
 }
 
 impl SseEventReader {
+    fn with_limit(max_event_bytes: usize) -> Self {
+        Self {
+            pending: Zeroizing::new(Vec::new()),
+            scan_offset: 0,
+            max_event_bytes,
+        }
+    }
+
     fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<ParsedSseEvent>, RequestClientError> {
         let mut events = Vec::new();
         let mut rest = chunk;
         loop {
-            while let Some((end, delimiter)) = frame_boundary(&self.pending) {
-                if end > MAX_CLIENT_SSE_EVENT_BYTES {
+            loop {
+                let scan_start = self.scan_offset.saturating_sub(3);
+                let Some((end, delimiter)) = frame_boundary_from(&self.pending, scan_start) else {
+                    self.scan_offset = self.pending.len();
+                    break;
+                };
+                if end > self.max_event_bytes {
                     return Err(RequestClientError::SseEventTooLarge);
                 }
                 let frame = self
@@ -1672,16 +1864,18 @@ impl SseEventReader {
                 let parsed = parse_sse_event(frame)?;
                 events.push(parsed);
                 self.pending.drain(..end.saturating_add(delimiter));
+                self.scan_offset = 0;
             }
             if rest.is_empty() {
-                if self.pending.len() > MAX_CLIENT_SSE_EVENT_BYTES
-                    && !could_end_with_partial_delimiter(&self.pending)
-                {
-                    return Err(RequestClientError::SseEventTooLarge);
+                if self.pending.len() > self.max_event_bytes {
+                    let tail = self.pending.get(self.max_event_bytes..).unwrap_or_default();
+                    if !is_partial_delimiter_tail(tail) {
+                        return Err(RequestClientError::SseEventTooLarge);
+                    }
                 }
                 break;
             }
-            let max_buf = MAX_CLIENT_SSE_EVENT_BYTES.saturating_add(MAX_SSE_DELIMITER_BYTES);
+            let max_buf = self.max_event_bytes.saturating_add(MAX_SSE_DELIMITER_BYTES);
             if self.pending.len() >= max_buf {
                 return Err(RequestClientError::SseEventTooLarge);
             }
@@ -1704,15 +1898,14 @@ impl SseEventReader {
     }
 }
 
-fn could_end_with_partial_delimiter(buf: &[u8]) -> bool {
-    buf.ends_with(b"\r\n\r")
-        || buf.ends_with(b"\r\n")
-        || buf.ends_with(b"\r")
-        || buf.ends_with(b"\n")
+fn is_partial_delimiter_tail(tail: &[u8]) -> bool {
+    !tail.is_empty()
+        && tail.len() < MAX_SSE_DELIMITER_BYTES
+        && (b"\r\n\r\n".starts_with(tail) || b"\n\n".starts_with(tail))
 }
 
-fn frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
-    (0..buf.len()).find_map(|index| {
+fn frame_boundary_from(buf: &[u8], start: usize) -> Option<(usize, usize)> {
+    (start..buf.len()).find_map(|index| {
         let rest = buf.get(index..)?;
         if rest.starts_with(b"\r\n\r\n") {
             Some((index, 4))
@@ -2041,11 +2234,6 @@ fn validate_endpoint_flags(cfg: &RequestConfig<'_>) -> Result<(), RequestClientE
             "--system-file is only supported for --endpoint chat or responses",
         ));
     }
-    if cfg.endpoint == CliEndpoint::Responses && cfg.stream {
-        return Err(RequestClientError::InvalidArgument(
-            "--stream is not supported for --endpoint responses",
-        ));
-    }
     Ok(())
 }
 
@@ -2204,7 +2392,7 @@ fn serialize_prompt_request(
                 parallel_tool_calls: None,
                 text: None,
                 store: Some(false),
-                stream: Some(false),
+                stream: Some(stream),
             };
             serde_json::to_vec(&req).map_err(|err| RequestClientError::Http(err.to_string()))?
         }
@@ -2334,11 +2522,15 @@ fn build_responses_body_file_payload(
             "store: true is disallowed on --endpoint responses",
         ));
     }
-    if req.stream == Some(true) {
-        return Err(RequestClientError::InvalidArgument(
-            "stream: true is not supported on --endpoint responses",
-        ));
+    if cfg.stream {
+        if req.stream == Some(false) {
+            return Err(RequestClientError::InvalidArgument(
+                "--stream conflicts with stream: false in --body-file",
+            ));
+        }
+        req.stream = Some(true);
     }
+    let stream = req.stream.unwrap_or(false);
     if let Some(mt) = cfg.max_tokens {
         if req.max_output_tokens.is_some_and(|existing| existing != mt) {
             return Err(RequestClientError::InvalidArgument(
@@ -2352,7 +2544,7 @@ fn build_responses_body_file_payload(
     Ok(BuiltRequestPayload {
         body: Zeroizing::new(out),
         model,
-        stream: false,
+        stream,
     })
 }
 
@@ -2909,8 +3101,22 @@ mod tests {
         HpkeStreamNonFinalErrorEvent,
         HpkeStreamNonFinalDone,
         ConfidentialCpuNoPlaintext,
-        SovereignLocalPlaintextSingleShot { omit_hpke_key: bool },
-        SovereignLocalPlaintextStream { trailing_event: bool },
+        SovereignLocalPlaintextSingleShot {
+            omit_hpke_key: bool,
+        },
+        SovereignLocalPlaintextStream {
+            trailing_event: bool,
+        },
+        SovereignLocalPlaintextResponsesStream {
+            mismatch_event: bool,
+            missing_terminal: bool,
+        },
+        HpkeResponsesStream {
+            large_frame: bool,
+        },
+        HpkeResponsesStreamMissingTerminal,
+        HpkeResponsesStreamExtraAfterTerminal,
+        HpkeResponsesStreamFailedEvent,
         Redirect302,
         OutcomeUpstreamError,
     }
@@ -3072,7 +3278,8 @@ mod tests {
                 MockServerMode::SovereignLocalPlaintextSingleShot {
                     omit_hpke_key: true,
                 }
-                | MockServerMode::SovereignLocalPlaintextStream { .. } => None,
+                | MockServerMode::SovereignLocalPlaintextStream { .. }
+                | MockServerMode::SovereignLocalPlaintextResponsesStream { .. } => None,
                 _ => Some(server_hpke.public_key().public_key_base64()),
             },
             receipt_verifying_key_base64: signer.verifying_key_base64(),
@@ -3132,13 +3339,29 @@ mod tests {
             MockServerMode::SovereignLocalPlaintextStream { trailing_event } => {
                 mock_plaintext_stream(signer, &req_id_hdr, grant_id, &bundle, now, trailing_event)
             }
+            MockServerMode::SovereignLocalPlaintextResponsesStream {
+                mismatch_event,
+                missing_terminal,
+            } => mock_plaintext_responses_stream(
+                signer,
+                &req_id_hdr,
+                grant_id,
+                &bundle,
+                now,
+                mismatch_event,
+                missing_terminal,
+            ),
             MockServerMode::HpkeSingleShot
             | MockServerMode::OutcomeUpstreamError
             | MockServerMode::HpkeStream
             | MockServerMode::HpkeStreamTruncated
             | MockServerMode::HpkeStreamTamperedReceipt
             | MockServerMode::HpkeStreamNonFinalErrorEvent
-            | MockServerMode::HpkeStreamNonFinalDone => mock_hpke_dispatch(
+            | MockServerMode::HpkeStreamNonFinalDone
+            | MockServerMode::HpkeResponsesStream { .. }
+            | MockServerMode::HpkeResponsesStreamMissingTerminal
+            | MockServerMode::HpkeResponsesStreamExtraAfterTerminal
+            | MockServerMode::HpkeResponsesStreamFailedEvent => mock_hpke_dispatch(
                 mode,
                 &path,
                 &body.to_bytes(),
@@ -3181,6 +3404,50 @@ mod tests {
                 serde_json::to_string(&receipt).unwrap_or_default(),
             )
             .body(Full::new(Bytes::from_static(resp_json)))
+    }
+
+    fn mock_plaintext_responses_stream(
+        signer: &Ed25519Keypair,
+        req_id_hdr: &str,
+        grant_id: &str,
+        bundle: &AttestationBundleV1,
+        now: u64,
+        mismatch_event: bool,
+        missing_terminal: bool,
+    ) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
+        let mut sse = Vec::new();
+        if mismatch_event {
+            sse.extend_from_slice(
+                b"event: response.created\ndata: {\"type\":\"response.in_progress\"}\n\n",
+            );
+        } else {
+            sse.extend_from_slice(
+                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            );
+            if !missing_terminal {
+                sse.extend_from_slice(
+                    b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"meta-llama-3-8b\",\"output\":[]}}\n\n",
+                );
+            }
+        }
+        sse.extend_from_slice(b"data: [DONE]\n\n");
+        if let Ok(receipt) = make_receipt(
+            signer,
+            req_id_hdr,
+            grant_id,
+            bundle,
+            ReceiptOutcome::Succeeded,
+            None,
+            now,
+        ) {
+            sse.extend_from_slice(b"event: oags_receipt\ndata: ");
+            sse.extend_from_slice(&serde_json::to_vec(&receipt).unwrap_or_default());
+            sse.extend_from_slice(b"\n\n");
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Full::new(Bytes::from(sse)))
     }
 
     fn mock_plaintext_stream(
@@ -3287,7 +3554,11 @@ mod tests {
             | MockServerMode::HpkeStreamTruncated
             | MockServerMode::HpkeStreamTamperedReceipt
             | MockServerMode::HpkeStreamNonFinalErrorEvent
-            | MockServerMode::HpkeStreamNonFinalDone => mock_hpke_stream_resp(
+            | MockServerMode::HpkeStreamNonFinalDone
+            | MockServerMode::HpkeResponsesStream { .. }
+            | MockServerMode::HpkeResponsesStreamMissingTerminal
+            | MockServerMode::HpkeResponsesStreamExtraAfterTerminal
+            | MockServerMode::HpkeResponsesStreamFailedEvent => mock_hpke_stream_resp(
                 mode,
                 signer,
                 &env.request_id,
@@ -3380,11 +3651,30 @@ mod tests {
         };
         let mut stream_digest = HpkeStreamDigest::new(&resp_enc);
         let mut sse_body = Vec::new();
+        let large_frame_storage: Vec<u8>;
         let chunk0_pt: &[u8] = match mode {
             MockServerMode::HpkeStreamNonFinalErrorEvent => {
                 b"event: error\ndata: {\"error\":{\"type\":\"upstream_error\"}}\n\n"
             }
             MockServerMode::HpkeStreamNonFinalDone => b":   \ndata: [DONE]\n\n",
+            MockServerMode::HpkeResponsesStreamFailedEvent => {
+                b"event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n"
+            }
+            MockServerMode::HpkeResponsesStreamMissingTerminal => {
+                b":        \nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"
+            }
+            MockServerMode::HpkeResponsesStream { large_frame: false }
+            | MockServerMode::HpkeResponsesStreamExtraAfterTerminal => {
+                b":        \nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"meta-llama-3-8b\",\"output\":[]}}\n\n"
+            }
+            MockServerMode::HpkeResponsesStream { large_frame: true } => {
+                let big = "R".repeat(160 * 1024);
+                large_frame_storage = format!(
+                    "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"meta-llama-3-8b\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{big}\"}}]}}]}}}}\n\n"
+                )
+                .into_bytes();
+                &large_frame_storage
+            }
             _ => b":        \ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
         };
         if let Ok((seq0, ct0)) = sender.seal_chunk(&aad_prefix, chunk0_pt, false) {
@@ -3398,6 +3688,21 @@ mod tests {
             sse_body.extend_from_slice(b"event: hpke_chunk\ndata: ");
             sse_body.extend_from_slice(&serde_json::to_vec(&c0).unwrap_or_default());
             sse_body.extend_from_slice(b"\n\n");
+        }
+        if matches!(mode, MockServerMode::HpkeResponsesStreamExtraAfterTerminal) {
+            let extra = b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"late\"}\n\n";
+            if let Ok((seq_extra, ct_extra)) = sender.seal_chunk(&aad_prefix, extra, false) {
+                let _ = stream_digest.update(seq_extra, false, &ct_extra);
+                let ce = HpkeStreamChunkV1 {
+                    schema_version: HPKE_STREAM_SCHEMA_VERSION.to_owned(),
+                    seq: seq_extra,
+                    fin: false,
+                    ciphertext_base64: STANDARD.encode(ct_extra),
+                };
+                sse_body.extend_from_slice(b"event: hpke_chunk\ndata: ");
+                sse_body.extend_from_slice(&serde_json::to_vec(&ce).unwrap_or_default());
+                sse_body.extend_from_slice(b"\n\n");
+            }
         }
         if !matches!(mode, MockServerMode::HpkeStreamTruncated) {
             if let Ok((seq1, ct1)) = sender.seal_chunk(&aad_prefix, b"data: [DONE]\n\n", true) {
@@ -3827,6 +4132,177 @@ mod tests {
             let err = execute_request_bytes(&cfg, None, Some(&srv.grant_token)).await;
             assert!(matches!(err, Err(RequestClientError::InvalidSse(_))));
             srv.handle.abort();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn responses_client_flags_body_file_and_2mib_sse_limit() -> Result<(), Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let prompt_path = tmp.path().join("prompt.txt");
+        let body_path = tmp.path().join("responses_body.json");
+        std::fs::write(&prompt_path, "hello responses")?;
+        std::fs::write(
+            &body_path,
+            r#"{"model":"meta-llama-3-8b","input":"hi","store":false}"#,
+        )?;
+
+        let cfg_prompt = RequestConfig {
+            url: "https://localhost:8443",
+            endpoint: CliEndpoint::Responses,
+            model: Some("meta-llama-3-8b"),
+            prompt_file: Some(&prompt_path),
+            system_file: None,
+            prompt_stdin: false,
+            body_file: None,
+            max_tokens: Some(64),
+            stream: true,
+            grant_file: None,
+            plaintext: false,
+            verify_receipt: true,
+            timeout_secs: 60,
+            nonce: None,
+            ca_cert: None,
+            pin_spki: None,
+            require_hpke_flag: false,
+            attest_options: AttestVerifyOptions::default(),
+        };
+        let built_prompt = build_request_payload(&cfg_prompt, None)?;
+        assert!(built_prompt.stream);
+        let parsed_prompt: ResponsesRequestV1 = parse_json_no_duplicate_keys(&built_prompt.body)?;
+        assert_eq!(parsed_prompt.stream, Some(true));
+        assert_eq!(parsed_prompt.store, Some(false));
+
+        let cfg_body = RequestConfig {
+            prompt_file: None,
+            body_file: Some(&body_path),
+            max_tokens: None,
+            ..cfg_prompt
+        };
+        let built_body = build_request_payload(&cfg_body, None)?;
+        assert!(built_body.stream);
+        let parsed_body: ResponsesRequestV1 = parse_json_no_duplicate_keys(&built_body.body)?;
+        assert_eq!(parsed_body.stream, Some(true));
+
+        let mut reader = SseEventReader::with_limit(MAX_CLIENT_RESPONSES_SSE_EVENT_BYTES);
+        let large_ok = format!(
+            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"pad\":\"{}\"}}\n\n",
+            "x".repeat(300 * 1024)
+        );
+        let events = reader.push_bytes(large_ok.as_bytes())?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events.first().and_then(|e| e.event.as_deref()),
+            Some("response.completed")
+        );
+
+        let over_2mib = vec![b'a'; MAX_CLIENT_RESPONSES_SSE_EVENT_BYTES.saturating_add(1)];
+        assert!(matches!(
+            reader.push_bytes(&over_2mib),
+            Err(RequestClientError::SseEventTooLarge)
+        ));
+        Ok(())
+    }
+
+    fn responses_test_cfg<'a>(
+        url: &'a str,
+        prompt_path: &'a Path,
+        ca_path: &'a Path,
+        pin_spki: &'a str,
+        plaintext: bool,
+    ) -> RequestConfig<'a> {
+        RequestConfig {
+            url,
+            endpoint: CliEndpoint::Responses,
+            model: Some("meta-llama-3-8b"),
+            prompt_file: Some(prompt_path),
+            system_file: None,
+            prompt_stdin: false,
+            body_file: None,
+            max_tokens: None,
+            stream: true,
+            grant_file: None,
+            plaintext,
+            verify_receipt: true,
+            timeout_secs: 10,
+            nonce: None,
+            ca_cert: Some(ca_path),
+            pin_spki: Some(pin_spki),
+            require_hpke_flag: false,
+            attest_options: AttestVerifyOptions::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_tls13_responses_plaintext_and_hpke_streaming() -> Result<(), Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let ca_path = tmp.path().join("ca.pem");
+        let prompt_path = tmp.path().join("prompt.txt");
+        std::fs::write(&ca_path, CA_PEM)?;
+        std::fs::write(&prompt_path, "stream responses")?;
+
+        // 1. Plaintext streaming preserves event: response.* framing and requires terminal event.
+        let srv_pt =
+            spawn_mock_tls_server_full(MockServerMode::SovereignLocalPlaintextResponsesStream {
+                mismatch_event: false,
+                missing_terminal: false,
+            })
+            .await?;
+        let url_pt = format!("https://localhost:{}", srv_pt.addr.port());
+        let cfg_pt = responses_test_cfg(&url_pt, &prompt_path, &ca_path, &srv_pt.spki, true);
+        let pt_out = execute_request_bytes(&cfg_pt, None, Some(&srv_pt.grant_token)).await?;
+        assert_eq!(
+            std::str::from_utf8(&pt_out)?,
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"meta-llama-3-8b\",\"output\":[]}}\n\ndata: [DONE]\n\n"
+        );
+        srv_pt.handle.abort();
+
+        // 2. Plaintext event/type mismatch and delta-only + [DONE] (missing terminal event) fail closed.
+        for (mismatch_event, missing_terminal) in [(true, false), (false, true)] {
+            let srv_bad_pt = spawn_mock_tls_server_full(
+                MockServerMode::SovereignLocalPlaintextResponsesStream {
+                    mismatch_event,
+                    missing_terminal,
+                },
+            )
+            .await?;
+            let url_bad_pt = format!("https://localhost:{}", srv_bad_pt.addr.port());
+            let cfg_bad_pt =
+                responses_test_cfg(&url_bad_pt, &prompt_path, &ca_path, &srv_bad_pt.spki, true);
+            assert!(matches!(
+                execute_request_bytes(&cfg_bad_pt, None, Some(&srv_bad_pt.grant_token)).await,
+                Err(RequestClientError::InvalidSse(_))
+            ));
+            srv_bad_pt.handle.abort();
+        }
+
+        // 3. HPKE chunked streaming (> 128 KiB frame within 2 MiB client cap) succeeds.
+        let srv_hpke =
+            spawn_mock_tls_server_full(MockServerMode::HpkeResponsesStream { large_frame: true })
+                .await?;
+        let url_hpke = format!("https://localhost:{}", srv_hpke.addr.port());
+        let cfg_hpke = responses_test_cfg(&url_hpke, &prompt_path, &ca_path, &srv_hpke.spki, false);
+        let hpke_out = execute_request_bytes(&cfg_hpke, None, Some(&srv_hpke.grant_token)).await?;
+        let hpke_str = std::str::from_utf8(&hpke_out)?;
+        assert!(hpke_str.starts_with("event: response.completed\ndata: "));
+        assert!(hpke_str.ends_with("\n\ndata: [DONE]\n\n"));
+        srv_hpke.handle.abort();
+
+        // 4. HPKE non-final response.failed, missing terminal event before fin, and extra event after terminal fail closed.
+        for bad_mode in [
+            MockServerMode::HpkeResponsesStreamFailedEvent,
+            MockServerMode::HpkeResponsesStreamMissingTerminal,
+            MockServerMode::HpkeResponsesStreamExtraAfterTerminal,
+        ] {
+            let srv_failed = spawn_mock_tls_server_full(bad_mode).await?;
+            let url_failed = format!("https://localhost:{}", srv_failed.addr.port());
+            let cfg_failed =
+                responses_test_cfg(&url_failed, &prompt_path, &ca_path, &srv_failed.spki, false);
+            assert!(matches!(
+                execute_request_bytes(&cfg_failed, None, Some(&srv_failed.grant_token)).await,
+                Err(RequestClientError::InvalidSse(_))
+            ));
+            srv_failed.handle.abort();
         }
         Ok(())
     }

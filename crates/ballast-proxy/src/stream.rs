@@ -8,7 +8,7 @@
 //! client fails closed.
 
 use crate::chat::UpstreamUsage;
-use crate::hpke_stream::{pad_frame, HpkeStreamSealer};
+use crate::hpke_stream::{pad_frame_with_limit, HpkeStreamSealer};
 use crate::receipt::{settle_blocking, Settlement};
 use crate::sse::{
     receipt_event, sanitized_error_event, SseKind, SseSanitizer, DONE_EVENT, MAX_STREAM_DURATION,
@@ -62,9 +62,15 @@ where
 {
     /// Starts a stream over `body`. The absolute deadline starts now.
     pub(crate) fn new(body: B, setup: StreamSetup) -> Self {
+        let expected_model = setup.settlement.model_id().unwrap_or_default().to_string();
         Self {
             body,
-            sanitizer: SseSanitizer::new(setup.kind, setup.include_usage, setup.allowed_tools),
+            sanitizer: SseSanitizer::new(
+                setup.kind,
+                setup.include_usage,
+                setup.allowed_tools,
+                expected_model,
+            ),
             frames: VecDeque::new(),
             sealer: setup.sealer,
             settlement: Some(setup.settlement),
@@ -143,7 +149,8 @@ where
                 return;
             }
             Some(sealer) => {
-                let padded = pad_frame(&frame);
+                let padded =
+                    pad_frame_with_limit(&frame, self.sanitizer.kind().max_outbound_frame_bytes());
                 // Reserve 64 bytes so the fixed terminal frame never pushes sealed plaintext past 16 MiB.
                 let next_total = self.sealed_plaintext_bytes.saturating_add(padded.len());
                 if next_total > MAX_STREAM_PLAINTEXT_BYTES.saturating_sub(64) {
@@ -548,6 +555,183 @@ mod tests {
                 assert!(!chunk.fin, "no fin chunk may leave on a failed settlement");
             }
         }
+        Ok(())
+    }
+
+    fn responses_frames(reply_text: &str, include_terminal: bool) -> Vec<String> {
+        use serde_json::json;
+        let mut frames = vec![
+            format!(
+                "event: response.created\ndata: {}\n\n",
+                json!({"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"in_progress","model":"test-model","output":[]}})
+            ),
+            format!(
+                "event: response.output_item.added\ndata: {}\n\n",
+                json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"msg_1","type":"message","status":"in_progress","role":"assistant","content":[]}})
+            ),
+            format!(
+                "event: response.content_part.added\ndata: {}\n\n",
+                json!({"type":"response.content_part.added","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}})
+            ),
+            format!(
+                "event: response.output_text.delta\ndata: {}\n\n",
+                json!({"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"delta":reply_text})
+            ),
+            format!(
+                "event: response.output_text.done\ndata: {}\n\n",
+                json!({"type":"response.output_text.done","sequence_number":4,"item_id":"msg_1","output_index":0,"content_index":0,"text":reply_text})
+            ),
+            format!(
+                "event: response.content_part.done\ndata: {}\n\n",
+                json!({"type":"response.content_part.done","sequence_number":5,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":reply_text}})
+            ),
+            format!(
+                "event: response.output_item.done\ndata: {}\n\n",
+                json!({"type":"response.output_item.done","sequence_number":6,"output_index":0,"item":{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":reply_text}]}})
+            ),
+        ];
+        if include_terminal {
+            frames.push(format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({"type":"response.completed","sequence_number":7,"response":{"id":"resp_1","object":"response","status":"completed","model":"test-model","output":[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":reply_text}]}],"usage":{"input_tokens":11,"output_tokens":9,"total_tokens":20}}})
+            ));
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn responses_plaintext_and_premature_eof_settle_correctly() -> TestResult {
+        let (state, _issuer, _w) = offline_state(BackendKind::Vllm, |_| {})?;
+        let setup_ok = setup(
+            &state,
+            SseKind::Responses {
+                require_tool_call: false,
+                allow_parallel_tool_calls: true,
+            },
+            None,
+            true,
+        )?;
+        let frames = responses_frames("hello responses", true);
+        let refs: Vec<&str> = frames.iter().map(String::as_str).collect();
+        let st = StreamState::new(body(&refs), setup_ok);
+        let out = drain(st).await;
+        let evs = events(&out);
+        let last = evs.last().ok_or("no events")?;
+        assert_eq!(last.0, "oags_receipt");
+        let receipt: InferenceReceiptV1 = serde_json::from_str(&last.1)?;
+        assert_eq!(receipt.outcome, ReceiptOutcome::Succeeded);
+        assert_eq!(receipt.prompt_tokens, Some(11));
+        assert_eq!(receipt.completion_tokens, Some(9));
+        assert_eq!(evs[evs.len() - 2], (String::new(), "[DONE]".to_string()));
+        assert_eq!(evs[0].0, "response.created");
+        assert_eq!(evs[evs.len() - 3].0, "response.completed");
+
+        // Premature EOF before response.completed settles as UpstreamError.
+        let setup_eof = setup(
+            &state,
+            SseKind::Responses {
+                require_tool_call: false,
+                allow_parallel_tool_calls: true,
+            },
+            None,
+            true,
+        )?;
+        let eof_frames = responses_frames("partial", false);
+        let eof_refs: Vec<&str> = eof_frames.iter().map(String::as_str).collect();
+        let st_eof = StreamState::new(body(&eof_refs), setup_eof);
+        let out_eof = drain(st_eof).await;
+        let evs_eof = events(&out_eof);
+        let last_eof = evs_eof.last().ok_or("no events")?;
+        assert_eq!(last_eof.0, "oags_receipt");
+        let eof_receipt: InferenceReceiptV1 = serde_json::from_str(&last_eof.1)?;
+        assert_eq!(eof_receipt.outcome, ReceiptOutcome::UpstreamError);
+        assert_eq!(evs_eof[evs_eof.len() - 2].0, "error");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_hpke_chunked_roundtrip_over_64kib_binds_digest() -> TestResult {
+        let (state, _issuer, _w) = offline_state(BackendKind::Vllm, |_| {})?;
+        let client = RecipientKeypair::generate()?;
+        let response_pub = client.public_key().public_key_bytes();
+        let reply = HpkeStreamReply::new(
+            REQUEST.to_string(),
+            GRANT.to_string(),
+            AssuranceTier::SovereignLocal,
+            REQUEST_ENC,
+            &response_pub,
+            0,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let response_enc = reply.response_enc;
+        let sealer = HpkeStreamSealer::new(reply)?;
+        let setup_hpke = setup(
+            &state,
+            SseKind::Responses {
+                require_tool_call: false,
+                allow_parallel_tool_calls: true,
+            },
+            Some(sealer),
+            true,
+        )?;
+        let big_reply = "Z".repeat(72 * 1024);
+        let frames = responses_frames(&big_reply, true);
+        let refs: Vec<&str> = frames.iter().map(String::as_str).collect();
+        let st = StreamState::new(body(&refs), setup_hpke);
+        let out = drain(st).await;
+
+        let mut recipient = setup_base_stream_recipient(&response_enc, client.secret())?;
+        let aad = build_hpke_stream_aad_prefix(
+            REQUEST,
+            GRANT,
+            AssuranceTier::SovereignLocal,
+            &REQUEST_ENC,
+        )?;
+        let mut digest = Some(HpkeStreamDigest::new(&response_enc));
+        let mut saw_fin = false;
+        let mut receipt_seen = false;
+        let mut response_events = Vec::new();
+        for (name, data) in events(&out) {
+            if name == "oags_receipt" {
+                assert!(saw_fin);
+                let receipt: InferenceReceiptV1 = serde_json::from_str(&data)?;
+                assert_eq!(receipt.outcome, ReceiptOutcome::Succeeded);
+                let expected = digest.take().ok_or("digest consumed")?.finalize_hex()?;
+                assert_eq!(
+                    receipt.response_envelope_sha256.as_deref(),
+                    Some(expected.as_str())
+                );
+                receipt_seen = true;
+                continue;
+            }
+            assert_eq!(name, "hpke_chunk");
+            let chunk: HpkeStreamChunkV1 = serde_json::from_str(&data)?;
+            let ciphertext = STANDARD.decode(&chunk.ciphertext_base64)?;
+            digest
+                .as_mut()
+                .ok_or("digest missing")?
+                .update(chunk.seq, chunk.fin, &ciphertext)?;
+            let opened = recipient.open_chunk(&aad, &ciphertext, chunk.fin)?;
+            if chunk.fin {
+                assert_eq!(opened.as_slice(), b"data: [DONE]\n\n");
+                saw_fin = true;
+            } else {
+                let text = std::str::from_utf8(&opened)?;
+                let stripped: String = text
+                    .split('\n')
+                    .skip_while(|line| line.starts_with(':'))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(stripped.starts_with("event: response."));
+                response_events.push(stripped);
+            }
+        }
+        assert_eq!(response_events.len(), 8);
+        assert!(response_events
+            .last()
+            .is_some_and(|s| s.starts_with("event: response.completed\n")));
+        assert_eq!(recipient.status(), StreamStatus::Completed);
+        assert!(receipt_seen);
         Ok(())
     }
 }

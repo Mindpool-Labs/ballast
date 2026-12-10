@@ -149,7 +149,14 @@ impl Shape {
         match self {
             Self::Chat => Some(SseKind::Chat),
             Self::Completion { .. } => Some(SseKind::Completion),
-            Self::Embedding { .. } | Self::Responses { .. } => None,
+            Self::Embedding { .. } => None,
+            Self::Responses {
+                require_tool_call,
+                allow_parallel_tool_calls,
+            } => Some(SseKind::Responses {
+                require_tool_call,
+                allow_parallel_tool_calls,
+            }),
         }
     }
 }

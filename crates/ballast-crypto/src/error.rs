@@ -14,6 +14,10 @@ pub enum CryptoError {
     InvalidPem(&'static str),
     #[error("TLS server configuration rejected: {0}")]
     TlsConfig(String),
+    #[error("TLS reload rejected: leaf SPKI digest changed")]
+    TlsSpkiMismatch,
+    #[error("private file rejected: {0}")]
+    PrivateFile(&'static str),
     #[error("invalid X.509 certificate: {0}")]
     Certificate(String),
     #[error("FIPS mode is required but rustls reports it inactive")]

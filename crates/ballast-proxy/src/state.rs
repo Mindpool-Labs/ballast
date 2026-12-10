@@ -9,6 +9,10 @@ use crate::kms::{BootstrapBundleBuilder, HttpAttestedKeyProvider};
 use crate::ledger::{OagsLedger, LEDGER_MAX_ENTRIES};
 use crate::metrics::ProxyMetrics;
 use crate::receipt::{ReceiptChain, ReceiptLog};
+use crate::reload::{
+    record_worker_failure, reload_from_disk, IssuerKeyring, PolicySnapshot, ReloadError,
+    ReloadSources, RevocationSet,
+};
 use crate::replay::HpkeReplayCache;
 use crate::upstream::UpstreamClient;
 use crate::{ProxyConfig, ProxyError};
@@ -32,7 +36,6 @@ use ballast_crypto::sealed_weights::{
 };
 use ballast_crypto::tls::{build_tls_server_config, TlsServerConfig};
 use ballast_crypto::weights::{verify_weights_path, VerifiedWeights};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -82,7 +85,8 @@ pub struct ProxyState {
     pub(crate) backend: BackendKind,
     pub(crate) model_id: String,
     pub(crate) upstream: UpstreamClient,
-    pub(crate) trusted_issuers: HashMap<String, [u8; 32]>,
+    pub(crate) reload_sources: ReloadSources,
+    pub(crate) reload_lock: Mutex<()>,
     pub(crate) max_grant_ttl_secs: u64,
     pub(crate) max_request_body_bytes: usize,
     pub(crate) prompt_limits: PromptLimits,
@@ -289,12 +293,35 @@ impl ProxyState {
             None => None,
         };
 
+        let initial_keyring = match config.oags_issuer_keys_file.as_deref() {
+            Some(path) => IssuerKeyring::load_from_file(path)?,
+            None => IssuerKeyring::from_legacy_map(&config.trusted_issuers)?,
+        };
+        let initial_revocations = match config.revoked_grants_file.as_deref() {
+            Some(path) => RevocationSet::load_from_file(path)?,
+            None => RevocationSet::default(),
+        };
+        let initial_policy = PolicySnapshot {
+            generation: 0,
+            issuer_keyring: initial_keyring,
+            revoked_grants: initial_revocations,
+            admission_paused: false,
+        };
+        let reload_sources = ReloadSources {
+            tls_cert_path: config.tls_cert_path,
+            tls_key_path: config.tls_key_path,
+            oags_issuer_keys_file: config.oags_issuer_keys_file,
+            revoked_grants_file: config.revoked_grants_file,
+            fail_closed_on_reload_error: config.fail_closed_on_reload_error,
+        };
+
         Ok(Self {
             assurance_tier: tier,
             backend: config.backend,
             model_id: config.model_id,
             upstream: UpstreamClient::new(config.upstream, config.upstream_timeout),
-            trusted_issuers: config.trusted_issuers,
+            reload_sources,
+            reload_lock: Mutex::new(()),
             max_grant_ttl_secs: config.max_grant_ttl_secs,
             max_request_body_bytes: config.max_request_body_bytes,
             prompt_limits: PromptLimits {
@@ -305,7 +332,7 @@ impl ProxyState {
             max_concurrency: config.max_concurrency,
             inflight: Arc::new(Semaphore::new(config.max_concurrency)),
             clock: MonotonicClock::new(boot_unix),
-            ledger: OagsLedger::new(LEDGER_MAX_ENTRIES),
+            ledger: OagsLedger::with_policy(LEDGER_MAX_ENTRIES, initial_policy),
             boot_secret,
             instance_key,
             audience,
@@ -429,6 +456,40 @@ impl ProxyState {
     #[must_use]
     pub fn tls_config(&self) -> Arc<tokio_rustls::rustls::ServerConfig> {
         Arc::clone(self.tls.config())
+    }
+
+    /// Returns the immutable lowercase hex SHA-256 of the boot TLS leaf SPKI.
+    #[must_use]
+    pub fn tls_spki_sha256(&self) -> &str {
+        self.tls.spki_sha256()
+    }
+
+    /// Atomically validates and applies a `SIGHUP` reload of TLS certs, issuer keyring, and
+    /// revocation list.
+    ///
+    /// # Errors
+    /// Returns [`ReloadError`] if any configured input fails validation or file I/O.
+    pub fn reload_policy_and_tls(&self) -> Result<u64, ReloadError> {
+        reload_from_disk(self)
+    }
+
+    /// Records a `SIGHUP` reload worker failure (e.g., `spawn_blocking` panic or cancellation),
+    /// updating reload error metrics and pausing admissions when `--fail-closed-on-reload-error`
+    /// is enabled.
+    pub fn record_reload_worker_failure(&self) {
+        record_worker_failure(self);
+    }
+
+    /// Returns the active policy generation counter.
+    #[must_use]
+    pub fn policy_generation(&self) -> u64 {
+        self.ledger.current_generation()
+    }
+
+    /// Returns `true` when new OAGS admissions are paused fail-closed after a reload error.
+    #[must_use]
+    pub fn is_admission_paused(&self) -> bool {
+        self.ledger.is_admission_paused()
     }
 
     /// Returns the attestation service mounted at `GET /.well-known/attestation`.
@@ -698,6 +759,7 @@ mod tests {
     use ballast_core::endpoint::BackendEndpoint;
     use ballast_core::schema::parse_json_no_duplicate_keys;
     use ballast_core::secrets::SecretBytes;
+    use std::collections::HashMap;
     use std::error::Error;
     use std::path::{Path, PathBuf};
 
@@ -741,8 +803,9 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../ballast-crypto/tests/fixtures");
         let cert = std::fs::read(fixtures.join("test-leaf-cert.pem"))?;
         let key = std::fs::read(fixtures.join("test-leaf-key.pem"))?;
+        let issuer = Ed25519Keypair::generate()?;
         let mut trusted = HashMap::new();
-        trusted.insert("issuer-1".to_string(), [9u8; 32]);
+        trusted.insert("issuer-1".to_string(), issuer.verifying_key_bytes());
         let mut cfg = ProxyConfig::sovereign_local(
             BackendKind::Vllm,
             BackendEndpoint::UnixSocket(sock_path),

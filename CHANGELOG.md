@@ -5,6 +5,19 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0]
+
+### Added
+- **Streaming SSE Parity on `POST /v1/responses` (`SseKind::Responses`, `ballast request --endpoint responses --stream`, `ballast client-proxy`):**
+  - Enabled `stream: true` on `POST /v1/responses` for both plaintext (`sovereign-local`) and chunked HPKE streaming (`confidential-cpu`, `confidential-gpu`), preserving `"store": false` and strict `RequestAad::V2("/v1/responses")` binding.
+  - Added strict named-event (`event: response.*` == `data.type`) SSE framing with uniform `1 MiB` server / `2 MiB` client frame limits, linear-time delimiter scanning, split-delimiter boundary handling, intermediate `.done` text stripping after byte-equality verification, and aligned 16 MiB plaintext stream budgeting.
+  - Implemented the strict 11-event Responses state machine enforcing sequential output/content indices, `output_text.done` before `content_part.done`, byte-equal frozen text and tool-argument verification, `require_tool_call` and `parallel_tool_calls: false` parity, zeroized error paths, terminal completion checks on both server and client, and premature-EOF `UpstreamError` settlement.
+- **Zero-Downtime Credential & Key Rotation (`SIGHUP` Reload):**
+  - Added multi-key OAGS issuer keyring (`--oags-issuer-keys-file`, `ballast.oags-issuer-keyring.v1`, up to 64 issuers × 8 keys/issuer, strict canonical Ed25519 validation, cross-issuer duplicate key rejection).
+  - Added local grant revocation list (`--revoked-grants-file`, `ballast.oags-revocations.v1`, up to 100,000 entries) checked in `admit_grant` and atomically re-verified under the shared policy/ledger coordination lock in `OagsLedger::reserve_checked`.
+  - Added same-key TLS leaf certificate renewal (`ReloadableCertResolver` with opaque `StagedTlsCert` and unconditional `new_spki_sha256 == boot_spki_sha256` enforcement on every assurance tier, keeping `AttestationService` immutable).
+  - Added serialized atomic all-or-nothing `SIGHUP` reload coordination (`--fail-closed-on-reload-error`) in both plain `ballast serve` and supervised execution, plus content-free Prometheus metrics (`ballast_policy_generation`, `ballast_admission_paused`, `ballast_config_reloads_total`).
+
 ## [0.9.0]
 
 ### Added

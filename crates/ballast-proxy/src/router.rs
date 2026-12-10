@@ -511,15 +511,28 @@ async fn run_request(
             &request_id,
         );
     };
-    match state.ledger.reserve(
+    match state.ledger.reserve_checked(
         &key,
         plan.reserved,
         grant.max_total_tokens_budget,
         grant.expires_at_unix,
         &state.clock,
         system_now,
+        admitted.policy_generation,
+        &admitted.verifying_key,
     ) {
         Ok(()) => {}
+        Err(LedgerError::AdmissionPaused) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admission_paused",
+                &request_id,
+            )
+        }
+        Err(LedgerError::PolicyRevoked) => {
+            state.metrics.inc_grant_rejected();
+            return unauthorized(&request_id);
+        }
         Err(LedgerError::Expired) => {
             return error_response(StatusCode::FORBIDDEN, "forbidden", &request_id)
         }
@@ -893,6 +906,13 @@ fn admit(
         ));
     };
     admit_grant(state, envelope, now).map_err(|rejection: GrantRejection| {
+        if rejection == GrantRejection::AdmissionPaused {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admission_paused",
+                request_id,
+            );
+        }
         state.metrics.inc_grant_rejected();
         if rejection.is_authentication_failure() {
             unauthorized(request_id)
@@ -1784,7 +1804,6 @@ mod hpke_router_tests {
 
         for bad in [
             json!({ "model": "test-model", "input": "hi", "store": true }),
-            json!({ "model": "test-model", "input": "hi", "stream": true }),
             json!({ "model": "test-model", "input": "hi", "previous_response_id": "resp_0" }),
         ] {
             let (status, val) = post_to(
@@ -2028,6 +2047,161 @@ mod hpke_router_tests {
         .await?;
         assert_eq!(wrong_status, axum::http::StatusCode::BAD_REQUEST);
         assert_eq!(error_type(&wrong_val), Some("decrypt_failed"));
+        Ok(())
+    }
+
+    async fn get_models_status(
+        app: &axum::Router,
+        grant: &str,
+    ) -> Result<axum::http::StatusCode, Box<dyn Error>> {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header(super::GRANT_HEADER, grant)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        Ok(resp.status())
+    }
+
+    #[tokio::test]
+    async fn fail_closed_reload_error_pauses_admissions_and_recovers_on_valid_reload() -> TestResult
+    {
+        use axum::http::StatusCode;
+        use ballast_core::secrets::SecretBytes;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let keys_path = dir.path().join("keys.json");
+        let rev_path = dir.path().join("revoked.json");
+        let issuer = Ed25519Keypair::generate()?;
+        let write_0600 = |p: &std::path::Path, bytes: &[u8]| -> Result<(), Box<dyn Error>> {
+            std::fs::write(p, bytes)?;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+            Ok(())
+        };
+        write_0600(
+            &keys_path,
+            &serde_json::to_vec(&json!({
+                "schema_version": crate::reload::ISSUER_KEYRING_SCHEMA_VERSION,
+                "issuers": [{
+                    "issuer_id": "issuer-1",
+                    "verifying_keys_base64": [issuer.verifying_key_base64()]
+                }]
+            }))?,
+        )?;
+        write_0600(
+            &rev_path,
+            &serde_json::to_vec(&json!({
+                "schema_version": crate::reload::REVOCATIONS_SCHEMA_VERSION,
+                "revoked": []
+            }))?,
+        )?;
+
+        let operator_token = "0123456789abcdef0123456789abcdef01234567";
+        let (state, _ignored_issuer, _weights) = offline_state(BackendKind::Vllm, |cfg| {
+            cfg.trusted_issuers.clear();
+            cfg.oags_issuer_keys_file = Some(keys_path.clone());
+            cfg.revoked_grants_file = Some(rev_path.clone());
+            cfg.fail_closed_on_reload_error = true;
+            cfg.metrics_bearer_token = Some(SecretBytes::new(operator_token.as_bytes().to_vec()));
+        })?;
+        let grant_ok = grant_envelope(&state, &issuer, "tenant-a")?;
+        let grant_revoked = grant_envelope(&state, &issuer, "tenant-revoked")?;
+        let app = build_router(Arc::clone(&state));
+        assert_eq!(get_models_status(&app, &grant_ok).await?, StatusCode::OK);
+
+        // Corrupt revocations file -> reload fails -> fail-closed admission pause (503).
+        write_0600(&rev_path, b"{not valid json")?;
+        assert!(state.reload_policy_and_tls().is_err());
+        assert_eq!(state.policy_generation(), 1);
+        assert!(state.is_admission_paused());
+        assert_eq!(
+            get_models_status(&app, &grant_ok).await?,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let r_health = app
+            .clone()
+            .oneshot(Request::builder().uri("/healthz").body(Body::empty())?)
+            .await?;
+        assert_eq!(r_health.status(), StatusCode::OK);
+        let metrics_paused = fetch_metrics_text(app.clone(), operator_token).await?;
+        assert!(metrics_paused.contains("ballast_policy_generation 1"));
+        assert!(metrics_paused.contains("ballast_admission_paused 1"));
+        assert!(metrics_paused.contains("ballast_config_reloads_total{result=\"error\"} 1"));
+
+        // Fix revocations file (revoking grt_tenant-revoked) -> valid reload unpauses!
+        write_0600(
+            &rev_path,
+            &serde_json::to_vec(&json!({
+                "schema_version": crate::reload::REVOCATIONS_SCHEMA_VERSION,
+                "revoked": [{ "issuer_id": "issuer-1", "grant_id": "grt_tenant-revoked" }]
+            }))?,
+        )?;
+        assert_eq!(state.reload_policy_and_tls()?, 2);
+        assert!(!state.is_admission_paused());
+        assert_eq!(get_models_status(&app, &grant_ok).await?, StatusCode::OK);
+        assert_eq!(
+            get_models_status(&app, &grant_revoked).await?,
+            StatusCode::UNAUTHORIZED
+        );
+        let metrics_recovered = fetch_metrics_text(app, operator_token).await?;
+        assert!(metrics_recovered.contains("ballast_policy_generation 2"));
+        assert!(metrics_recovered.contains("ballast_admission_paused 0"));
+        assert!(metrics_recovered.contains("ballast_config_reloads_total{result=\"ok\"} 1"));
+        assert!(metrics_recovered.contains("ballast_config_reloads_total{result=\"error\"} 1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spki_changing_tls_reload_is_rejected_and_retains_active_state() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ballast-crypto/tests/fixtures");
+        let cert_path = dir.path().join("leaf.pem");
+        let key_path = dir.path().join("leaf.key");
+        let keys_path = dir.path().join("keys.json");
+        let issuer = Ed25519Keypair::generate()?;
+
+        std::fs::copy(fixtures.join("test-leaf-cert.pem"), &cert_path)?;
+        std::fs::copy(fixtures.join("test-leaf-key.pem"), &key_path)?;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::write(
+            &keys_path,
+            serde_json::to_vec(&json!({
+                "schema_version": crate::reload::ISSUER_KEYRING_SCHEMA_VERSION,
+                "issuers": [{
+                    "issuer_id": "issuer-1",
+                    "verifying_keys_base64": [issuer.verifying_key_base64()]
+                }]
+            }))?,
+        )?;
+        std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600))?;
+
+        let (state, _ignored, _weights) = offline_state(BackendKind::Vllm, |cfg| {
+            cfg.trusted_issuers.clear();
+            cfg.oags_issuer_keys_file = Some(keys_path.clone());
+            cfg.tls_cert_path = Some(cert_path.clone());
+            cfg.tls_key_path = Some(key_path.clone());
+        })?;
+        let boot_spki = state.tls_spki_sha256().to_owned();
+
+        // Reloading with the same cert+key succeeds (same SPKI).
+        assert_eq!(state.reload_policy_and_tls()?, 1);
+        assert_eq!(state.tls_spki_sha256(), boot_spki);
+
+        // Replacing cert with CA cert (different SPKI!) fails closed with TlsSpkiMismatch.
+        std::fs::copy(fixtures.join("test-ca-cert.pem"), &cert_path)?;
+        assert_eq!(
+            state.reload_policy_and_tls().err(),
+            Some(crate::ReloadError::TlsSpkiMismatch)
+        );
+        assert_eq!(state.policy_generation(), 1);
+        assert_eq!(state.tls_spki_sha256(), boot_spki);
         Ok(())
     }
 }

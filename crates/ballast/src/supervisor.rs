@@ -822,17 +822,54 @@ enum ServeEnd {
     Backend(Result<(), SupervisorError>),
 }
 
+/// Spawns the sequential `SIGHUP` configuration reloader task for a running [`ProxyState`].
+pub(crate) fn spawn_sighup_reloader(
+    state: Arc<ProxyState>,
+    mut sighup: tokio::signal::unix::Signal,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while sighup.recv().await.is_some() {
+            let state_for_reload = Arc::clone(&state);
+            let result =
+                tokio::task::spawn_blocking(move || state_for_reload.reload_policy_and_tls()).await;
+            match result {
+                Ok(Ok(generation)) => {
+                    tracing::info!(
+                        policy_generation = generation,
+                        "configuration reloaded via SIGHUP"
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::error!(
+                        error_code = err.code(),
+                        "configuration reload via SIGHUP rejected"
+                    );
+                }
+                Err(_) => {
+                    state.record_reload_worker_failure();
+                    tracing::error!(
+                        error_code = "reload_worker_failed",
+                        "configuration reload task failed"
+                    );
+                }
+            }
+        }
+    })
+}
+
 /// Serves until the server ends, a shutdown signal arrives, or the backend exits. Then tears down
 /// in the required order: drain the server, drain receipts, kill the group, unlink, wipe.
 async fn serve_phase(
     mut session: Session,
     signals: &mut ShutdownSignals,
     listener: TcpListener,
+    sighup: tokio::signal::unix::Signal,
 ) -> Result<(), SupervisorError> {
     let Some(ready) = session.ready.take() else {
         return finish_before_serve(session, Abort::Failed(SupervisorError::Internal)).await;
     };
     let state = Arc::new(ready);
+    let reload_handle = spawn_sighup_reloader(Arc::clone(&state), sighup);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     let (server_result, backend_state) = {
@@ -859,6 +896,7 @@ async fn serve_phase(
         };
         (server_result, backend_state)
     };
+    reload_handle.abort();
 
     state.wait_pending_receipts(RECEIPT_DRAIN).await;
     let reap = session.backend.terminate(BACKEND_GRACE).await;
@@ -901,6 +939,7 @@ pub async fn run_supervised_serve(
     signals: &mut ShutdownSignals,
     env_lookup: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<(), SupervisorError> {
+    let sighup = signal(SignalKind::hangup())?;
     let endpoint = cfg.upstream.clone();
     let tier = cfg.assurance_tier;
     let allow_loopback = cfg.allow_loopback_upstream;
@@ -967,7 +1006,7 @@ pub async fn run_supervised_serve(
             return finish_before_serve(session, Abort::Failed(err.into())).await;
         }
     };
-    serve_phase(session, signals, listener).await
+    serve_phase(session, signals, listener, sighup).await
 }
 
 #[cfg(test)]

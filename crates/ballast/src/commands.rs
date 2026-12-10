@@ -27,12 +27,15 @@ use ballast_crypto::evidence::{
     compute_weight_manifest, export_evidence_bundle_segments, verify_evidence_bundle_segments,
 };
 use ballast_crypto::ledger::{verify_receipt_ledger_segments_with_checkpoint, LedgerCheckpoint};
-use ballast_crypto::receipt::{parse_verifying_key_base64, verify_receipt, Ed25519Keypair};
+use ballast_crypto::receipt::{verify_receipt, Ed25519Keypair};
 use ballast_crypto::weights::verify_weights_path;
-use ballast_crypto::CryptoError;
+use ballast_crypto::{
+    parse_strict_ed25519_verifying_key_base64, read_private_0600_file_zeroizing,
+    read_regular_file_zeroizing, CryptoError, MAX_TLS_PEM_BYTES,
+};
 use ballast_proxy::{
-    serve_tls, verify_upstream_model, HpkeMode, KmsConfig, ProxyConfig, ProxyError, ProxyState,
-    SinkConfig, WeightSource,
+    serve_tls, verify_upstream_model, HpkeMode, IssuerKeyring, KmsConfig, ProxyConfig, ProxyError,
+    ProxyState, RevocationSet, SinkConfig, WeightSource,
 };
 use clap::{Args, ValueEnum};
 use serde::Serialize;
@@ -386,6 +389,11 @@ pub struct ClientProxyArgs {
         .required(true)
         .args(["upstream_uds", "upstream_loopback"])
 ))]
+#[command(group(
+    clap::ArgGroup::new("oags_issuer")
+        .required(true)
+        .args(["oags_issuer_id", "oags_issuer_keys_file"])
+))]
 pub struct ServeArgs {
     /// TLS listener socket address.
     #[arg(long)]
@@ -447,12 +455,21 @@ pub struct ServeArgs {
     /// Mandatory 64-character lowercase hex SPKI SHA-256 pin for `--weight-kms-url`.
     #[arg(long)]
     pub weight_kms_pin_spki: Option<String>,
-    /// Trusted OAGS grant issuer identifier.
+    /// Trusted OAGS grant issuer identifier (mutually exclusive with `--oags-issuer-keys-file`).
+    #[arg(long, group = "oags_issuer", requires = "oags_issuer_pubkey")]
+    pub oags_issuer_id: Option<String>,
+    /// Standard base64-encoded 32-byte `Ed25519` verifying key for OAGS grants (mutually exclusive with `--oags-issuer-keys-file`).
+    #[arg(long, requires = "oags_issuer_id")]
+    pub oags_issuer_pubkey: Option<String>,
+    /// Path to a `0o600` JSON multi-key OAGS issuer keyring file (mutually exclusive with `--oags-issuer-id` and `--oags-issuer-pubkey`).
+    #[arg(long, group = "oags_issuer", conflicts_with_all = ["oags_issuer_id", "oags_issuer_pubkey"])]
+    pub oags_issuer_keys_file: Option<PathBuf>,
+    /// Optional path to a `0o600` JSON local OAGS grant revocation list file.
     #[arg(long)]
-    pub oags_issuer_id: String,
-    /// Standard base64-encoded 32-byte `Ed25519` verifying key for OAGS grants.
-    #[arg(long)]
-    pub oags_issuer_pubkey: String,
+    pub revoked_grants_file: Option<PathBuf>,
+    /// Pause new OAGS grant admissions (`503`) if a `SIGHUP` configuration reload fails.
+    #[arg(long, default_value_t = false)]
+    pub fail_closed_on_reload_error: bool,
     /// Maximum concurrent requests allowed.
     #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENCY)]
     pub max_concurrency: usize,
@@ -698,7 +715,7 @@ pub fn run_seal_weights(_args: &SealWeightsArgs) -> Result<(), CliError> {
 pub fn run_verify_receipt(args: &VerifyReceiptArgs) -> Result<(), CliError> {
     let bytes = read_file_capped(&args.receipt, MAX_CLI_FILE_BYTES)?;
     let receipt: InferenceReceiptV1 = parse_json_no_duplicate_keys(&bytes)?;
-    let verifying_key = parse_verifying_key_base64(args.pubkey.trim())?;
+    let verifying_key = ballast_crypto::receipt::parse_verifying_key_base64(args.pubkey.trim())?;
     verify_receipt(&verifying_key, &receipt)?;
 
     let out = VerifyReceiptOutput {
@@ -1201,6 +1218,40 @@ fn build_sink_config(
     }
 }
 
+fn build_trusted_issuers_and_validate_reload_files(
+    args: &ServeArgs,
+) -> Result<HashMap<String, [u8; 32]>, CliError> {
+    let mut trusted_issuers = HashMap::new();
+    if let Some(keys_path) = args.oags_issuer_keys_file.as_deref() {
+        if args.oags_issuer_id.is_some() || args.oags_issuer_pubkey.is_some() {
+            return Err(CliError::InvalidArgument(
+                "--oags-issuer-keys-file cannot be combined with --oags-issuer-id or --oags-issuer-pubkey",
+            ));
+        }
+        let _ = IssuerKeyring::load_from_file(keys_path).map_err(ProxyError::from)?;
+    } else {
+        let (Some(issuer_id), Some(issuer_pubkey_b64)) = (
+            args.oags_issuer_id.as_deref(),
+            args.oags_issuer_pubkey.as_deref(),
+        ) else {
+            return Err(CliError::InvalidArgument(
+                "specify either --oags-issuer-keys-file or both --oags-issuer-id and --oags-issuer-pubkey",
+            ));
+        };
+        if issuer_id.trim().is_empty() {
+            return Err(CliError::InvalidArgument(
+                "--oags-issuer-id must not be empty",
+            ));
+        }
+        let issuer_pubkey = parse_strict_ed25519_verifying_key_base64(issuer_pubkey_b64.trim())?;
+        trusted_issuers.insert(issuer_id.to_owned(), issuer_pubkey);
+    }
+    if let Some(revoked_path) = args.revoked_grants_file.as_deref() {
+        let _ = RevocationSet::load_from_file(revoked_path).map_err(ProxyError::from)?;
+    }
+    Ok(trusted_issuers)
+}
+
 pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliError> {
     let tier: AssuranceTier = args.assurance_tier.into();
     let backend: BackendKind = args.backend.into();
@@ -1215,14 +1266,7 @@ pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliErr
         HpkeMode::Disabled
     };
 
-    if args.oags_issuer_id.trim().is_empty() {
-        return Err(CliError::InvalidArgument(
-            "--oags-issuer-id must not be empty",
-        ));
-    }
-    let issuer_pubkey = parse_verifying_key_base64(args.oags_issuer_pubkey.trim())?;
-    let mut trusted_issuers = HashMap::new();
-    trusted_issuers.insert(args.oags_issuer_id.clone(), issuer_pubkey);
+    let trusted_issuers = build_trusted_issuers_and_validate_reload_files(args)?;
 
     let endpoint = match (&args.upstream_uds, args.upstream_loopback) {
         (Some(path), None) => BackendEndpoint::UnixSocket(path.clone()),
@@ -1256,8 +1300,11 @@ pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliErr
         "--oags-receipt-export-url requires --oags-receipt-ca-cert",
     )?;
 
-    let cert_pem = read_file_capped(&args.tls_cert, MAX_CLI_FILE_BYTES)?;
-    let key_pem = SecretBytes::new(read_file_capped(&args.tls_key, MAX_CLI_FILE_BYTES)?);
+    reject_non_gpu_pki_flags(args, tier)?;
+    let cert_pem = read_regular_file_zeroizing(&args.tls_cert, MAX_TLS_PEM_BYTES)?.to_vec();
+    let key_pem = SecretBytes::new(
+        read_private_0600_file_zeroizing(&args.tls_key, MAX_TLS_PEM_BYTES)?.to_vec(),
+    );
 
     let fallback_weights_dir = args.weights_path.clone().unwrap_or_default();
     let mut proxy_cfg = ProxyConfig::sovereign_local(
@@ -1269,6 +1316,15 @@ pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliErr
         cert_pem,
         key_pem,
     );
+    proxy_cfg.tls_cert_path = Some(args.tls_cert.clone());
+    proxy_cfg.tls_key_path = Some(args.tls_key.clone());
+    proxy_cfg
+        .oags_issuer_keys_file
+        .clone_from(&args.oags_issuer_keys_file);
+    proxy_cfg
+        .revoked_grants_file
+        .clone_from(&args.revoked_grants_file);
+    proxy_cfg.fail_closed_on_reload_error = args.fail_closed_on_reload_error;
     proxy_cfg.assurance_tier = tier;
     proxy_cfg.allow_loopback_upstream = args.allow_loopback_upstream;
     proxy_cfg.weight_source = Some(weight_source);
@@ -1286,29 +1342,34 @@ pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliErr
     if let Some(token_path) = args.metrics_token_file.as_deref() {
         proxy_cfg.metrics_bearer_token = Some(read_metrics_token_file(token_path)?);
     }
-    reject_non_gpu_pki_flags(args, tier)?;
     proxy_cfg
         .gpu_attest_socket
         .clone_from(&args.gpu_attest_socket);
-    proxy_cfg.gpu_pki_config = if tier == AssuranceTier::ConfidentialGpu {
-        load_offline_pki_config(&PkiCliInputs {
-            amd_ark_pem: args.amd_ark_pem.as_deref(),
-            cpu_cert_chain_pem: args.cpu_cert_chain_pem.as_deref(),
-            intel_root_pem: args.intel_root_pem.as_deref(),
-            gpu_root_pem: args.gpu_root_pem.as_deref(),
-            crl_pem: args.crl_pem.as_deref(),
-            intel_tcb_info_json: args.intel_tcb_info_json.as_deref(),
-            intel_qe_identity_json: args.intel_qe_identity_json.as_deref(),
-            intel_tcb_signing_chain_pem: args.intel_tcb_signing_chain_pem.as_deref(),
-            policy_file: args.policy_file.as_deref(),
-            accept_unevaluated_revocation: args.accept_unevaluated_revocation,
-            accept_unevaluated_tcb: args.accept_unevaluated_tcb,
-        })?
-    } else {
-        None
-    };
+    proxy_cfg.gpu_pki_config = load_gpu_pki_if_needed(args, tier)?;
 
     Ok(proxy_cfg)
+}
+
+fn load_gpu_pki_if_needed(
+    args: &ServeArgs,
+    tier: AssuranceTier,
+) -> Result<Option<OfflinePkiConfig>, CliError> {
+    if tier != AssuranceTier::ConfidentialGpu {
+        return Ok(None);
+    }
+    Ok(load_offline_pki_config(&PkiCliInputs {
+        amd_ark_pem: args.amd_ark_pem.as_deref(),
+        cpu_cert_chain_pem: args.cpu_cert_chain_pem.as_deref(),
+        intel_root_pem: args.intel_root_pem.as_deref(),
+        gpu_root_pem: args.gpu_root_pem.as_deref(),
+        crl_pem: args.crl_pem.as_deref(),
+        intel_tcb_info_json: args.intel_tcb_info_json.as_deref(),
+        intel_qe_identity_json: args.intel_qe_identity_json.as_deref(),
+        intel_tcb_signing_chain_pem: args.intel_tcb_signing_chain_pem.as_deref(),
+        policy_file: args.policy_file.as_deref(),
+        accept_unevaluated_revocation: args.accept_unevaluated_revocation,
+        accept_unevaluated_tcb: args.accept_unevaluated_tcb,
+    })?)
 }
 
 fn reject_non_gpu_pki_flags(args: &ServeArgs, tier: AssuranceTier) -> Result<(), CliError> {
@@ -1385,6 +1446,9 @@ pub async fn run_serve(args: &ServeArgs) -> Result<(), CliError> {
     #[cfg(not(unix))]
     reject_spawn_flags(args)?;
 
+    #[cfg(unix)]
+    let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+
     let proxy_cfg = build_proxy_config(args)?;
     let mut state = ProxyState::new(proxy_cfg)?;
     state.spawn_configured_exporters()?;
@@ -1414,7 +1478,12 @@ pub async fn run_serve(args: &ServeArgs) -> Result<(), CliError> {
         "ballast TLS 1.3 inference perimeter listening"
     );
 
-    serve_tls(listener, state, async move { signals.recv().await }).await?;
+    #[cfg(unix)]
+    let reload_handle = supervisor::spawn_sighup_reloader(Arc::clone(&state), sighup);
+    let serve_result = serve_tls(listener, state, async move { signals.recv().await }).await;
+    #[cfg(unix)]
+    reload_handle.abort();
+    serve_result?;
     Ok(())
 }
 
@@ -1515,11 +1584,25 @@ pub(crate) fn sovereign_local_test_args(
     model_id: &str,
 ) -> Result<ServeArgs, Box<dyn std::error::Error>> {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ballast-crypto/tests/fixtures");
+    let tls_key = if let Some(parent) = weights_path.parent() {
+        let key_copy = parent.join("test-leaf-key.pem");
+        if !key_copy.exists() {
+            std::fs::copy(fixtures.join("test-leaf-key.pem"), &key_copy)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_copy, std::fs::Permissions::from_mode(0o600))?;
+        }
+        key_copy
+    } else {
+        fixtures.join("test-leaf-key.pem")
+    };
     let issuer = Ed25519Keypair::generate()?;
     Ok(ServeArgs {
         listen,
         tls_cert: fixtures.join("test-leaf-cert.pem"),
-        tls_key: fixtures.join("test-leaf-key.pem"),
+        tls_key,
         backend: CliBackendKind::Vllm,
         allow_loopback_upstream: upstream_loopback.is_some(),
         upstream_uds,
@@ -1537,8 +1620,11 @@ pub(crate) fn sovereign_local_test_args(
         weight_kms_url: None,
         weight_kms_ca_cert: None,
         weight_kms_pin_spki: None,
-        oags_issuer_id: "oags-issuer-1".to_owned(),
-        oags_issuer_pubkey: issuer.verifying_key_base64(),
+        oags_issuer_id: Some("oags-issuer-1".to_owned()),
+        oags_issuer_pubkey: Some(issuer.verifying_key_base64()),
+        oags_issuer_keys_file: None,
+        revoked_grants_file: None,
+        fail_closed_on_reload_error: false,
         max_concurrency: DEFAULT_MAX_CONCURRENCY,
         receipt_log_dir: None,
         receipt_segment_max_bytes: ProxyConfig::DEFAULT_RECEIPT_SEGMENT_MAX_BYTES,
@@ -1738,11 +1824,14 @@ mod tests {
 
         let issuer = Ed25519Keypair::generate()?;
         let fixtures = test_fixtures_dir();
+        let tls_key = tmp.path().join("leaf.key");
+        std::fs::copy(fixtures.join("test-leaf-key.pem"), &tls_key)?;
+        std::fs::set_permissions(&tls_key, std::fs::Permissions::from_mode(0o600))?;
 
         let make_args = |tier: CliAssuranceTier| ServeArgs {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443),
             tls_cert: fixtures.join("test-leaf-cert.pem"),
-            tls_key: fixtures.join("test-leaf-key.pem"),
+            tls_key: tls_key.clone(),
             backend: CliBackendKind::Vllm,
             upstream_uds: Some(sock_path.clone()),
             upstream_loopback: None,
@@ -1760,8 +1849,11 @@ mod tests {
             weight_kms_url: None,
             weight_kms_ca_cert: None,
             weight_kms_pin_spki: None,
-            oags_issuer_id: "oags-issuer-1".to_owned(),
-            oags_issuer_pubkey: issuer.verifying_key_base64(),
+            oags_issuer_id: Some("oags-issuer-1".to_owned()),
+            oags_issuer_pubkey: Some(issuer.verifying_key_base64()),
+            oags_issuer_keys_file: None,
+            revoked_grants_file: None,
+            fail_closed_on_reload_error: false,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             receipt_log_dir: None,
             receipt_segment_max_bytes: ProxyConfig::DEFAULT_RECEIPT_SEGMENT_MAX_BYTES,
@@ -1874,10 +1966,13 @@ mod tests {
 
         let issuer = Ed25519Keypair::generate()?;
         let fixtures = test_fixtures_dir();
+        let tls_key = tmp.path().join("leaf.key");
+        std::fs::copy(fixtures.join("test-leaf-key.pem"), &tls_key)?;
+        std::fs::set_permissions(&tls_key, std::fs::Permissions::from_mode(0o600))?;
         let base_args = || ServeArgs {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443),
             tls_cert: fixtures.join("test-leaf-cert.pem"),
-            tls_key: fixtures.join("test-leaf-key.pem"),
+            tls_key: tls_key.clone(),
             backend: CliBackendKind::Vllm,
             upstream_uds: Some(sock_path.clone()),
             upstream_loopback: None,
@@ -1895,8 +1990,11 @@ mod tests {
             weight_kms_url: None,
             weight_kms_ca_cert: None,
             weight_kms_pin_spki: None,
-            oags_issuer_id: "oags-issuer-1".to_owned(),
-            oags_issuer_pubkey: issuer.verifying_key_base64(),
+            oags_issuer_id: Some("oags-issuer-1".to_owned()),
+            oags_issuer_pubkey: Some(issuer.verifying_key_base64()),
+            oags_issuer_keys_file: None,
+            revoked_grants_file: None,
+            fail_closed_on_reload_error: false,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             receipt_log_dir: None,
             receipt_segment_max_bytes: ProxyConfig::DEFAULT_RECEIPT_SEGMENT_MAX_BYTES,
@@ -1964,12 +2062,22 @@ mod tests {
         Ok(())
     }
 
-    fn make_test_serve_args(sock_path: PathBuf, issuer_pubkey: String) -> ServeArgs {
+    #[cfg(unix)]
+    fn make_test_serve_args(
+        dir: &Path,
+        sock_path: PathBuf,
+        issuer_pubkey: String,
+    ) -> Result<ServeArgs, Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
         let fixtures = test_fixtures_dir();
-        ServeArgs {
+        let tls_key = dir.join("leaf.key");
+        std::fs::copy(fixtures.join("test-leaf-key.pem"), &tls_key)?;
+        std::fs::set_permissions(&tls_key, std::fs::Permissions::from_mode(0o600))?;
+        Ok(ServeArgs {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443),
             tls_cert: fixtures.join("test-leaf-cert.pem"),
-            tls_key: fixtures.join("test-leaf-key.pem"),
+            tls_key,
             backend: CliBackendKind::Vllm,
             upstream_uds: Some(sock_path),
             upstream_loopback: None,
@@ -1987,8 +2095,11 @@ mod tests {
             weight_kms_url: None,
             weight_kms_ca_cert: None,
             weight_kms_pin_spki: None,
-            oags_issuer_id: "oags-issuer-1".to_owned(),
-            oags_issuer_pubkey: issuer_pubkey,
+            oags_issuer_id: Some("oags-issuer-1".to_owned()),
+            oags_issuer_pubkey: Some(issuer_pubkey),
+            oags_issuer_keys_file: None,
+            revoked_grants_file: None,
+            fail_closed_on_reload_error: false,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             receipt_log_dir: None,
             receipt_segment_max_bytes: ProxyConfig::DEFAULT_RECEIPT_SEGMENT_MAX_BYTES,
@@ -2016,7 +2127,7 @@ mod tests {
             spawn_arg: Vec::new(),
             spawn_env: Vec::new(),
             spawn_ready_timeout_secs: None,
-        }
+        })
     }
 
     #[cfg(unix)]
@@ -2034,7 +2145,8 @@ mod tests {
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
 
         let issuer = Ed25519Keypair::generate()?;
-        let base_args = || make_test_serve_args(sock_path.clone(), issuer.verifying_key_base64());
+        let base_args =
+            || make_test_serve_args(tmp.path(), sock_path.clone(), issuer.verifying_key_base64());
 
         let ca_path = tmp.path().join("ca.pem");
         std::fs::write(
@@ -2044,7 +2156,7 @@ mod tests {
         let valid_pin =
             "8b3d82147e3072feb733bcf14273f6534b70d1a52e6ea17d8e27f7b7df52f52d".to_string();
 
-        let mut kms_local = base_args();
+        let mut kms_local = base_args()?;
         kms_local.weight_kms_url = Some("https://localhost:8443".to_string());
         kms_local.weight_kms_ca_cert = Some(ca_path.clone());
         kms_local.weight_kms_pin_spki = Some(valid_pin.clone());
@@ -2056,7 +2168,7 @@ mod tests {
             Err(CliError::InvalidArgument(_))
         ));
 
-        let mut kms_with_dek = base_args();
+        let mut kms_with_dek = base_args()?;
         kms_with_dek.assurance_tier = CliAssuranceTier::ConfidentialCpu;
         kms_with_dek.weight_kms_url = Some("https://localhost:8443".to_string());
         kms_with_dek.weight_kms_ca_cert = Some(ca_path.clone());
@@ -2070,7 +2182,7 @@ mod tests {
             Err(CliError::InvalidArgument(_))
         ));
 
-        let mut kms_no_pin = base_args();
+        let mut kms_no_pin = base_args()?;
         kms_no_pin.assurance_tier = CliAssuranceTier::ConfidentialCpu;
         kms_no_pin.weight_kms_url = Some("https://localhost:8443".to_string());
         kms_no_pin.weight_kms_ca_cert = Some(ca_path.clone());
@@ -2087,7 +2199,7 @@ mod tests {
         std::fs::create_dir(&weights_dir)?;
         std::fs::write(weights_dir.join("w.bin"), b"weights")?;
 
-        let mut oags_no_log = base_args();
+        let mut oags_no_log = base_args()?;
         oags_no_log.weights_path = Some(weights_dir.clone());
         oags_no_log.oags_receipt_export_url = Some("https://localhost:8443/v1/oags".to_string());
         oags_no_log.oags_receipt_ca_cert = Some(ca_path.clone());
@@ -2102,7 +2214,7 @@ mod tests {
         assert!(build_proxy_state(&oags_no_log).is_ok());
 
         // --oips-export-url requires --oips-ca-cert.
-        let mut oips_no_ca = base_args();
+        let mut oips_no_ca = base_args()?;
         oips_no_ca.weights_path = Some(weights_dir);
         oips_no_ca.oips_export_url = Some("https://localhost:8443/v1/oips".to_string());
         assert!(matches!(
@@ -2110,6 +2222,159 @@ mod tests {
             Err(CliError::InvalidArgument(_))
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn serve_cli_validates_oags_issuer_keys_file_mutual_exclusivity() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+
+        let base = [
+            "ballast",
+            "--listen",
+            "127.0.0.1:8443",
+            "--tls-cert",
+            "cert.pem",
+            "--tls-key",
+            "key.pem",
+            "--backend",
+            "vllm",
+            "--upstream-uds",
+            "/run/b.sock",
+            "--model-id",
+            "m",
+        ];
+
+        // Neither legacy pair nor --oags-issuer-keys-file -> rejected.
+        assert!(Cli::try_parse_from(base).is_err());
+
+        // --oags-issuer-keys-file without legacy pair -> accepted.
+        let mut with_file = base.to_vec();
+        with_file.extend([
+            "--oags-issuer-keys-file",
+            "/etc/ballast/keys.json",
+            "--revoked-grants-file",
+            "/etc/ballast/revoked.json",
+            "--fail-closed-on-reload-error",
+        ]);
+        let parsed = Cli::try_parse_from(with_file);
+        assert!(parsed.is_ok());
+        if let Ok(cli) = parsed {
+            assert_eq!(
+                cli.serve.oags_issuer_keys_file,
+                Some(PathBuf::from("/etc/ballast/keys.json"))
+            );
+            assert_eq!(
+                cli.serve.revoked_grants_file,
+                Some(PathBuf::from("/etc/ballast/revoked.json"))
+            );
+            assert!(cli.serve.fail_closed_on_reload_error);
+        }
+
+        // Combining --oags-issuer-keys-file with --oags-issuer-id -> rejected.
+        let mut conflict = base.to_vec();
+        conflict.extend([
+            "--oags-issuer-keys-file",
+            "/etc/ballast/keys.json",
+            "--oags-issuer-id",
+            "issuer-1",
+            "--oags-issuer-pubkey",
+            "key",
+        ]);
+        assert!(Cli::try_parse_from(conflict).is_err());
+
+        // Partial legacy pair -> rejected.
+        let mut partial = base.to_vec();
+        partial.extend(["--oags-issuer-id", "issuer-1"]);
+        assert!(Cli::try_parse_from(partial).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sighup_reloader_rotates_issuer_keyring_on_unix_signal() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir()?;
+        let sock_dir = tmp.path().join("run");
+        std::fs::create_dir(&sock_dir)?;
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))?;
+        let sock_path = sock_dir.join("backend.sock");
+        let _listener = UnixListener::bind(&sock_path)?;
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+
+        let weights_dir = tmp.path().join("weights");
+        std::fs::create_dir(&weights_dir)?;
+        std::fs::write(weights_dir.join("w.bin"), b"weights")?;
+
+        let k1 = Ed25519Keypair::generate()?;
+        let k2 = Ed25519Keypair::generate()?;
+        let keys_path = tmp.path().join("keys.json");
+        std::fs::write(
+            &keys_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": ballast_proxy::reload::ISSUER_KEYRING_SCHEMA_VERSION,
+                "issuers": [{
+                    "issuer_id": "issuer-1",
+                    "verifying_keys_base64": [k1.verifying_key_base64()]
+                }]
+            }))?,
+        )?;
+        std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600))?;
+
+        let mut args = make_test_serve_args(tmp.path(), sock_path, k1.verifying_key_base64())?;
+        args.weights_path = Some(weights_dir);
+        args.oags_issuer_id = None;
+        args.oags_issuer_pubkey = None;
+        args.oags_issuer_keys_file = Some(keys_path.clone());
+        let state = build_proxy_state(&args)?;
+        assert_eq!(state.policy_generation(), 0);
+
+        // Loose TLS key permissions (0o644) are rejected at startup as well as on reload.
+        let bad_key = tmp.path().join("bad-leaf.key");
+        std::fs::copy(test_fixtures_dir().join("test-leaf-key.pem"), &bad_key)?;
+        std::fs::set_permissions(&bad_key, std::fs::Permissions::from_mode(0o644))?;
+        let mut bad_key_args = make_test_serve_args(
+            tmp.path(),
+            tmp.path().join("run/backend.sock"),
+            k1.verifying_key_base64(),
+        )?;
+        bad_key_args.weights_path = Some(tmp.path().join("weights"));
+        bad_key_args.tls_key = bad_key;
+        assert!(matches!(
+            build_proxy_config(&bad_key_args),
+            Err(CliError::Crypto(CryptoError::PrivateFile(_)))
+        ));
+
+        let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+        let handle = supervisor::spawn_sighup_reloader(Arc::clone(&state), sighup);
+
+        std::fs::write(
+            &keys_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": ballast_proxy::reload::ISSUER_KEYRING_SCHEMA_VERSION,
+                "issuers": [{
+                    "issuer_id": "issuer-1",
+                    "verifying_keys_base64": [k1.verifying_key_base64(), k2.verifying_key_base64()]
+                }]
+            }))?,
+        )?;
+        std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600))?;
+
+        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::HUP)?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while state.policy_generation() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        handle.abort();
+        assert_eq!(state.policy_generation(), 1);
         Ok(())
     }
 }

@@ -64,7 +64,13 @@ impl HpkeStreamReply {
 /// The comment is `:` followed by spaces and a newline. An SSE client ignores it. The padded
 /// length never exceeds [`MAX_STREAM_PLAINTEXT_FRAME`]. When no comment fits, the frame is
 /// returned unpadded.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pad_frame(frame: &[u8]) -> Zeroizing<Vec<u8>> {
+    pad_frame_with_limit(frame, MAX_STREAM_PLAINTEXT_FRAME)
+}
+
+/// Pads one sanitized frame up to `max_frame` bytes using a leading SSE comment.
+pub(crate) fn pad_frame_with_limit(frame: &[u8], max_frame: usize) -> Zeroizing<Vec<u8>> {
     let len = frame.len();
     let target = len.div_ceil(PAD_BUCKET).saturating_mul(PAD_BUCKET);
     let pad = target.saturating_sub(len);
@@ -77,7 +83,7 @@ pub(crate) fn pad_frame(frame: &[u8]) -> Zeroizing<Vec<u8>> {
         pad.saturating_add(PAD_BUCKET)
     };
     let mut out = Zeroizing::new(Vec::with_capacity(len.saturating_add(comment)));
-    if comment > 0 && len.saturating_add(comment) <= MAX_STREAM_PLAINTEXT_FRAME {
+    if comment > 0 && len.saturating_add(comment) <= max_frame {
         out.push(b':');
         out.extend(std::iter::repeat_n(b' ', comment.saturating_sub(2)));
         out.push(b'\n');

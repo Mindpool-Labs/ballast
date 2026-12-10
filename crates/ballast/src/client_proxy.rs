@@ -960,7 +960,7 @@ fn pre_parse_request(
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return Err(error_response(StatusCode::BAD_REQUEST, "invalid_request")),
     };
-    if stream && matches!(endpoint, CliEndpoint::Embeddings | CliEndpoint::Responses) {
+    if stream && matches!(endpoint, CliEndpoint::Embeddings) {
         return Err(error_response(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     Ok((model.to_owned(), stream))
@@ -1471,6 +1471,7 @@ mod tests {
         if stream {
             respond_hpke_stream(
                 behavior,
+                path,
                 signer,
                 &env.request_id,
                 grant_id,
@@ -1497,6 +1498,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn respond_hpke_stream(
         behavior: UpstreamBehavior,
+        path: &str,
         signer: &Ed25519Keypair,
         request_id: &str,
         grant_id: &str,
@@ -1519,21 +1521,27 @@ mod tests {
         };
         let mut digest = HpkeStreamDigest::new(&resp_enc);
         let mut sse = Vec::new();
-        if let Ok((seq0, ct0)) = sender.seal_chunk(
-            &aad_prefix,
-            b": padding\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
-            false,
-        ) {
-            let _ = digest.update(seq0, false, &ct0);
-            let c0 = HpkeStreamChunkV1 {
-                schema_version: HPKE_STREAM_SCHEMA_VERSION.to_owned(),
-                seq: seq0,
-                fin: false,
-                ciphertext_base64: STANDARD.encode(ct0),
-            };
-            sse.extend_from_slice(b"event: hpke_chunk\ndata: ");
-            sse.extend_from_slice(&serde_json::to_vec(&c0).unwrap_or_default());
-            sse.extend_from_slice(b"\n\n");
+        let chunks: &[&[u8]] = if path == "/v1/responses" {
+            &[
+                b": padding\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hi\"}\n\n",
+                b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"meta-llama-3-8b\",\"output\":[]}}\n\n",
+            ]
+        } else {
+            &[b": padding\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"]
+        };
+        for chunk_pt in chunks {
+            if let Ok((seq, ct)) = sender.seal_chunk(&aad_prefix, chunk_pt, false) {
+                let _ = digest.update(seq, false, &ct);
+                let chunk = HpkeStreamChunkV1 {
+                    schema_version: HPKE_STREAM_SCHEMA_VERSION.to_owned(),
+                    seq,
+                    fin: false,
+                    ciphertext_base64: STANDARD.encode(ct),
+                };
+                sse.extend_from_slice(b"event: hpke_chunk\ndata: ");
+                sse.extend_from_slice(&serde_json::to_vec(&chunk).unwrap_or_default());
+                sse.extend_from_slice(b"\n\n");
+            }
         }
         if !matches!(behavior, UpstreamBehavior::TruncatedStream) {
             if let Ok((seq1, ct1)) = sender.seal_chunk(&aad_prefix, b"data: [DONE]\n\n", true) {
@@ -2071,19 +2079,17 @@ mod tests {
         let host = format!("127.0.0.1:{}", proxy.addr.port());
         let auth = format!("Bearer {TEST_AUTH_TOKEN}");
 
-        // stream: true on embeddings and responses -> 400 before touching upstream.
+        // stream: true on embeddings -> 400 before touching upstream.
         let stream_body = br#"{"model":"meta-llama-3-8b","stream":true}"#.to_vec();
-        for path in ["/v1/embeddings", "/v1/responses"] {
-            let (st, _, _) = send_local_http(
-                proxy.addr,
-                Method::POST,
-                path,
-                vec![("host", host.clone()), ("authorization", auth.clone())],
-                stream_body.clone(),
-            )
-            .await?;
-            assert_eq!(st, StatusCode::BAD_REQUEST);
-        }
+        let (st, _, _) = send_local_http(
+            proxy.addr,
+            Method::POST,
+            "/v1/embeddings",
+            vec![("host", host.clone()), ("authorization", auth.clone())],
+            stream_body,
+        )
+        .await?;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // Raw CONNECT & absolute-form URI -> 400.
         let connect_resp = send_raw_http(
@@ -2296,6 +2302,30 @@ mod tests {
         assert_eq!(
             sse_text,
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+        );
+
+        let responses_stream_req =
+            br#"{"model":"meta-llama-3-8b","input":"hi","stream":true}"#.to_vec();
+        let (resp_st, resp_hdrs, resp_sse_body) = send_local_http(
+            proxy.addr,
+            Method::POST,
+            "/v1/responses",
+            vec![("host", host.clone()), ("authorization", auth.clone())],
+            responses_stream_req,
+        )
+        .await?;
+        assert_eq!(resp_st, StatusCode::OK);
+        assert_eq!(
+            resp_hdrs
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream; charset=utf-8")
+        );
+        let resp_sse_text = std::str::from_utf8(&resp_sse_body)?;
+        assert!(!resp_sse_text.contains(": padding"));
+        assert_eq!(
+            resp_sse_text,
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hi\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"meta-llama-3-8b\",\"output\":[]}}\n\ndata: [DONE]\n\n"
         );
 
         for bad_behavior in [

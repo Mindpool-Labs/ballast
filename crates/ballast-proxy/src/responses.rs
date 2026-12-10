@@ -25,24 +25,23 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
 /// Maximum byte length of `model` and `id` strings on `/v1/responses`.
-const MAX_IDENTIFIER_BYTES: usize = 256;
+pub(crate) const MAX_IDENTIFIER_BYTES: usize = 256;
 /// Maximum number of input items allowed in `ResponsesInputV1::Items`.
 const MAX_INPUT_ITEMS: usize = 1024;
 /// Maximum number of output items accepted from an upstream `/v1/responses` payload.
 const MAX_OUTPUT_ITEMS: usize = 128;
 /// Maximum byte length of a single sanitized `function_call.arguments` string (64 KiB).
-const MAX_TOOL_ARGUMENTS_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_TOOL_ARGUMENTS_BYTES: usize = 64 * 1024;
 /// Maximum serialized byte size of `tool_choice`.
 const MAX_TOOL_CHOICE_BYTES: usize = 512;
 /// Maximum JSON-safe unsigned integer (`2^53 - 1`).
-const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+pub(crate) const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 
 /// Validates a `/v1/responses` request against the OAGS grant and builds its upstream plan.
 ///
-/// Streaming (`stream: true`) and server-side persistence (`store: true`) are both rejected
-/// fail-closed. All structural, tool, schema, and token budget validations execute before any
-/// owned JSON payload is constructed, and every forwarded upstream payload explicitly carries
-/// `"store": false`.
+/// Server-side persistence (`store: true`) is rejected fail-closed. All structural, tool, schema,
+/// and token budget validations execute before any owned JSON payload is constructed, and every
+/// forwarded upstream payload explicitly carries `"store": false` and `"stream": <bool>`.
 ///
 /// # Errors
 /// Returns [`PlanRejection::Invalid`] on any schema bound, sampling range, tool, schema,
@@ -52,11 +51,6 @@ pub(crate) fn plan_responses(
     grant: &OagsInferenceGrantV1,
     limits: PromptLimits,
 ) -> Result<Plan, PlanRejection> {
-    if req.stream == Some(true) {
-        return Err(PlanRejection::Invalid(
-            "streaming is not supported on /v1/responses",
-        ));
-    }
     if req.store == Some(true) {
         return Err(PlanRejection::Invalid("store=true is forbidden"));
     }
@@ -127,6 +121,7 @@ pub(crate) fn plan_responses(
         ));
     }
 
+    let stream = req.stream.unwrap_or(false);
     let require_tool_call = matches!(
         req.tool_choice,
         Some(
@@ -136,19 +131,19 @@ pub(crate) fn plan_responses(
     );
     let allow_parallel_tool_calls = req.parallel_tool_calls != Some(false);
     let allowed_tools = compute_allowed_tools(req.tools.as_deref(), req.tool_choice.as_ref());
-    let fields = build_upstream_fields(&req, effective)?;
+    let fields = build_upstream_fields(&req, effective, stream)?;
     drop(req);
 
     Ok(Plan {
         route: Route::Responses,
-        stream: false,
+        stream,
         reserved,
         fields,
         shape: Shape::Responses {
             require_tool_call,
             allow_parallel_tool_calls,
         },
-        include_usage: false,
+        include_usage: true,
         allowed_tools,
     })
 }
@@ -330,6 +325,7 @@ fn validate_message_bounds(msg: &ResponsesMessageItemV1) -> Result<(usize, usize
 fn build_upstream_fields(
     req: &ResponsesRequestV1,
     effective: u64,
+    stream: bool,
 ) -> Result<Map<String, Value>, PlanRejection> {
     let mut guard = ZeroizingValue(Value::Object(Map::new()));
     let Value::Object(ref mut fields) = guard.0 else {
@@ -345,7 +341,7 @@ fn build_upstream_fields(
     }
     fields.insert("max_output_tokens".to_string(), Value::from(effective));
     fields.insert("store".to_string(), Value::Bool(false));
-    fields.insert("stream".to_string(), Value::Bool(false));
+    fields.insert("stream".to_string(), Value::Bool(stream));
     if let Some(value) = req.temperature {
         let num = serde_json::to_value(value)
             .map_err(|_| PlanRejection::Invalid("sampling value must be finite"))?;
@@ -515,14 +511,7 @@ pub(crate) fn sanitize_response(
             map.insert("output".to_string(), Value::Array(std::mem::take(items)));
         }
         if let Some(found) = usage {
-            map.insert(
-                "usage".to_string(),
-                json!({
-                    "input_tokens": found.prompt_tokens,
-                    "output_tokens": found.completion_tokens,
-                    "total_tokens": found.prompt_tokens.saturating_add(found.completion_tokens),
-                }),
-            );
+            map.insert("usage".to_string(), responses_usage_json(found));
         }
     }
     let body = serde_json::to_vec(&out.0).map_err(|_| SanitizeRejection)?;
@@ -664,7 +653,17 @@ fn sanitize_function_call_output(
     Ok(Value::Object(out))
 }
 
-fn responses_usage_from(value: Option<&Value>) -> Result<Option<UpstreamUsage>, SanitizeRejection> {
+pub(crate) fn responses_usage_json(usage: UpstreamUsage) -> Value {
+    json!({
+        "input_tokens": usage.prompt_tokens,
+        "output_tokens": usage.completion_tokens,
+        "total_tokens": usage.prompt_tokens.saturating_add(usage.completion_tokens),
+    })
+}
+
+pub(crate) fn responses_usage_from(
+    value: Option<&Value>,
+) -> Result<Option<UpstreamUsage>, SanitizeRejection> {
     let Some(raw) = value.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -746,8 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn store_false_is_forced_and_store_true_or_stream_true_are_refused() -> Result<(), PlanRejection>
-    {
+    fn store_false_is_forced_and_stream_true_is_supported() -> Result<(), PlanRejection> {
         let plan = plan_responses(request("hello"), &grant(), LIMITS)?;
         assert_eq!(plan.route, Route::Responses);
         assert_eq!(
@@ -772,7 +770,11 @@ mod tests {
 
         let mut stream_true = request("hello");
         stream_true.stream = Some(true);
-        assert!(plan_responses(stream_true, &grant(), LIMITS).is_err());
+        let stream_plan = plan_responses(stream_true, &grant(), LIMITS)?;
+        assert!(stream_plan.stream);
+        assert!(stream_plan.include_usage);
+        assert_eq!(stream_plan.fields.get("store"), Some(&Value::Bool(false)));
+        assert_eq!(stream_plan.fields.get("stream"), Some(&Value::Bool(true)));
         Ok(())
     }
 

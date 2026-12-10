@@ -43,6 +43,10 @@ pub(crate) struct ProxyMetrics {
     receipts_failed: AtomicU64,
     tokens_prompt_total: AtomicU64,
     tokens_completion_total: AtomicU64,
+    policy_generation: AtomicU64,
+    admission_paused: AtomicU64,
+    config_reloads_ok: AtomicU64,
+    config_reloads_error: AtomicU64,
 }
 
 impl ProxyMetrics {
@@ -90,6 +94,24 @@ impl ProxyMetrics {
 
     pub(crate) fn inc_receipt_failed(&self) {
         self.receipts_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_reload_ok(&self, generation: u64) {
+        self.policy_generation.store(generation, Ordering::Release);
+        self.admission_paused.store(0, Ordering::Release);
+        self.config_reloads_ok.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_reload_error(&self, generation: u64, paused: bool) {
+        self.policy_generation.store(generation, Ordering::Release);
+        self.admission_paused
+            .store(u64::from(paused), Ordering::Release);
+        self.config_reloads_error.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_reload_error_poisoned(&self) {
+        self.admission_paused.store(1, Ordering::Release);
+        self.config_reloads_error.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Renders all counters and gauges in Prometheus text exposition format 0.0.4.
@@ -219,6 +241,41 @@ impl ProxyMetrics {
             out,
             "ballast_tokens_completion_total {}",
             self.tokens_completion_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ballast_policy_generation Current active policy generation counter."
+        );
+        let _ = writeln!(out, "# TYPE ballast_policy_generation gauge");
+        let _ = writeln!(
+            out,
+            "ballast_policy_generation {}",
+            self.policy_generation.load(Ordering::Acquire)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ballast_admission_paused Whether new OAGS grant admissions are paused fail-closed (1 = paused, 0 = active)."
+        );
+        let _ = writeln!(out, "# TYPE ballast_admission_paused gauge");
+        let _ = writeln!(
+            out,
+            "ballast_admission_paused {}",
+            self.admission_paused.load(Ordering::Acquire)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ballast_config_reloads_total Total configuration reload attempts by outcome."
+        );
+        let _ = writeln!(out, "# TYPE ballast_config_reloads_total counter");
+        let _ = writeln!(
+            out,
+            "ballast_config_reloads_total{{result=\"ok\"}} {}",
+            self.config_reloads_ok.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "ballast_config_reloads_total{{result=\"error\"}} {}",
+            self.config_reloads_error.load(Ordering::Relaxed)
         );
     }
 }

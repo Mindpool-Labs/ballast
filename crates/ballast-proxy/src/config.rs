@@ -128,6 +128,16 @@ pub struct ProxyConfig {
     pub tls_cert_pem: Vec<u8>,
     /// PEM private key for the listener, held in a zeroizing buffer.
     pub tls_key_pem: SecretBytes,
+    /// Optional path to the PEM TLS certificate chain for `SIGHUP` same-key renewal.
+    pub tls_cert_path: Option<PathBuf>,
+    /// Optional path to the PEM TLS private key for `SIGHUP` same-key renewal.
+    pub tls_key_path: Option<PathBuf>,
+    /// Optional path to a `0o600` JSON multi-key OAGS issuer keyring file.
+    pub oags_issuer_keys_file: Option<PathBuf>,
+    /// Optional path to a `0o600` JSON local grant revocation file.
+    pub revoked_grants_file: Option<PathBuf>,
+    /// Pause new OAGS grant admissions (`503`) if a `SIGHUP` reload fails.
+    pub fail_closed_on_reload_error: bool,
     /// Concurrency bound for the attestation endpoint.
     pub attestation_max_concurrency: usize,
     /// Deadline for one attestation request.
@@ -190,6 +200,11 @@ impl ProxyConfig {
             require_fips: false,
             tls_cert_pem,
             tls_key_pem,
+            tls_cert_path: None,
+            tls_key_path: None,
+            oags_issuer_keys_file: None,
+            revoked_grants_file: None,
+            fail_closed_on_reload_error: false,
             attestation_max_concurrency: DEFAULT_ATTESTATION_CONCURRENCY,
             attestation_timeout: DEFAULT_ATTESTATION_TIMEOUT,
             gpu_attest_socket: None,
@@ -238,7 +253,17 @@ impl ProxyConfig {
         if self.upstream_timeout.is_zero() {
             return Err(ProxyError::Config("upstream_timeout must be non-zero"));
         }
-        if self.trusted_issuers.is_empty() {
+        if self.tls_cert_path.is_some() != self.tls_key_path.is_some() {
+            return Err(ProxyError::Config(
+                "tls_cert_path and tls_key_path must both be set or both be omitted",
+            ));
+        }
+        if self.oags_issuer_keys_file.is_some() && !self.trusted_issuers.is_empty() {
+            return Err(ProxyError::Config(
+                "oags_issuer_keys_file and trusted_issuers are mutually exclusive",
+            ));
+        }
+        if self.oags_issuer_keys_file.is_none() && self.trusted_issuers.is_empty() {
             return Err(ProxyError::Config(
                 "at least one trusted issuer is required",
             ));

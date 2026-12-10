@@ -566,6 +566,11 @@ impl Settlement {
         }
     }
 
+    /// Returns the expected model ID bound to this settlement.
+    pub(crate) fn model_id(&self) -> Option<&str> {
+        self.ctx.as_ref().map(|ctx| ctx.base.model_id.as_str())
+    }
+
     /// Returns the whole reservation after a failure before dispatch. No receipt is issued.
     pub(crate) fn refund_unused(mut self) {
         if let Some(ctx) = self.ctx.take() {

@@ -3,6 +3,7 @@
 //! OAGS grant admission: signature, audience, TTL, and effective-time window (Steps 1-4),
 //! plus the per-request model and tier checks (Step 5).
 
+use crate::ledger::LedgerKey;
 use crate::ProxyState;
 use ballast_core::schema::{parse_json_no_duplicate_keys, OagsInferenceGrantV1};
 use ballast_crypto::receipt::{verify_grant_envelope, MAX_GRANT_ENVELOPE_BYTES};
@@ -19,6 +20,8 @@ pub enum GrantRejection {
     Malformed,
     UnknownIssuer,
     BadSignature,
+    Revoked,
+    AdmissionPaused,
     AudienceMismatch,
     TtlTooLong,
     OutsideWindow,
@@ -27,25 +30,33 @@ pub enum GrantRejection {
 }
 
 impl GrantRejection {
-    /// Returns `true` for authentication failures (`401`) rather than authorization failures (`403`).
+    /// Returns `true` for authentication failures (`401`) rather than authorization failures (`403`)
+    /// or fail-closed admission pauses (`503`).
     #[must_use]
     pub const fn is_authentication_failure(self) -> bool {
-        !matches!(self, Self::ModelNotAllowed | Self::TierTooLow)
+        !matches!(
+            self,
+            Self::ModelNotAllowed | Self::TierTooLow | Self::AdmissionPaused
+        )
     }
 }
 
 /// A grant that passed Steps 1-4 at the time of admission.
 ///
-/// The window is checked again when the budget is reserved, under the ledger lock.
+/// The window, active policy generation, revocation status, and pause state are checked again
+/// atomically when the budget is reserved, under the shared coordination lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedGrant {
     pub grant: OagsInferenceGrantV1,
+    pub policy_generation: u64,
+    pub verifying_key: [u8; 32],
 }
 
-/// Verifies the `X-OAGS-Grant` envelope against the trusted issuers and this boot's audience.
+/// Verifies the `X-OAGS-Grant` envelope against the active issuer keyring, revocation set, and
+/// this boot's audience.
 ///
-/// The issuer is read from the payload only to pick a trusted key. The signature must still
-/// verify over the same bytes before any field is trusted.
+/// The issuer is read from the payload only to pick the named issuer's trusted key list. The
+/// signature must verify over the same bytes before any field is trusted.
 ///
 /// # Errors
 /// Returns the [`GrantRejection`] for the first failed check.
@@ -57,6 +68,14 @@ pub fn admit_grant(
     if envelope.len() > MAX_GRANT_ENVELOPE_BYTES {
         return Err(GrantRejection::Malformed);
     }
+    let snapshot = state
+        .ledger
+        .snapshot()
+        .map_err(|_| GrantRejection::AdmissionPaused)?;
+    if snapshot.admission_paused {
+        return Err(GrantRejection::AdmissionPaused);
+    }
+
     let payload_b64 = envelope
         .split('.')
         .next()
@@ -72,15 +91,27 @@ pub fn admit_grant(
         .validate_fields()
         .map_err(|_| GrantRejection::Malformed)?;
 
-    let issuer_key = state
-        .trusted_issuers
-        .get(&grant.issuer_id)
+    let issuer_keys = snapshot
+        .issuer_keyring
+        .keys_for(&grant.issuer_id)
         .ok_or(GrantRejection::UnknownIssuer)?;
-    let verified = Zeroizing::new(
-        verify_grant_envelope(issuer_key, envelope).map_err(|_| GrantRejection::BadSignature)?,
-    );
-    if verified.as_slice() != raw.as_slice() {
-        return Err(GrantRejection::BadSignature);
+    let mut matched_key: Option<[u8; 32]> = None;
+    for candidate in issuer_keys {
+        if let Ok(verified) = verify_grant_envelope(candidate, envelope).map(Zeroizing::new) {
+            if verified.as_slice() == raw.as_slice() {
+                matched_key = Some(*candidate);
+                break;
+            }
+        }
+    }
+    let verifying_key = matched_key.ok_or(GrantRejection::BadSignature)?;
+
+    let ledger_key = LedgerKey {
+        issuer_id: grant.issuer_id.clone(),
+        grant_id: grant.grant_id.clone(),
+    };
+    if snapshot.revoked_grants.contains(&ledger_key) {
+        return Err(GrantRejection::Revoked);
     }
 
     if grant.audience != state.audience {
@@ -97,7 +128,11 @@ pub fn admit_grant(
     if effective_now < lower || effective_now > upper {
         return Err(GrantRejection::OutsideWindow);
     }
-    Ok(AdmittedGrant { grant })
+    Ok(AdmittedGrant {
+        grant,
+        policy_generation: snapshot.generation,
+        verifying_key,
+    })
 }
 
 /// Checks the requested model and the instance assurance tier against the grant (Step 5).

@@ -2,6 +2,7 @@
 
 //! Fail-closed startup and runtime error type for the proxy perimeter.
 
+use crate::reload::ReloadError;
 use ballast_attest::AttestError;
 use ballast_core::endpoint::EndpointError;
 use ballast_core::schema::SchemaError;
@@ -36,4 +37,6 @@ pub enum ProxyError {
     Io(#[from] std::io::Error),
     #[error("JSON serialization failed")]
     Json(#[from] serde_json::Error),
+    #[error("credential reload failed: {0}")]
+    Reload(#[from] ReloadError),
 }
