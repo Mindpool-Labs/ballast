@@ -5,6 +5,12 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2]
+
+### Fixed
+- **Rust 1.100+ & MSRV 1.88 Atomic Compatibility (`ballast-proxy`):** Replaced deprecated `AtomicU64::fetch_update` in `saturating_fetch_add` with an explicit `compare_exchange_weak` loop compatible with both MSRV `1.88.0` and Rust `1.100+`.
+- **Linux UDS Adversarial Test Determinism (`ballast-gpu-collector`):** Treated `BrokenPipe` / `ConnectionReset` on fail-closed early UDS closure as silent close in `adversarial_tests::uds_server_rejects_adversarial_request_frames_fail_closed`.
+
 ## [1.0.1]
 
 ### Fixed

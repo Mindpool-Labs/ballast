@@ -57,9 +57,14 @@ struct LatencyHistogram {
 }
 
 fn saturating_fetch_add(atom: &AtomicU64, delta: u64) {
-    let _ = atom.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(delta))
-    });
+    let mut current = atom.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_add(delta);
+        match atom.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 impl LatencyHistogram {

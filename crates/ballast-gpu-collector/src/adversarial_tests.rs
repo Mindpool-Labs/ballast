@@ -205,12 +205,33 @@ fn transport_env_and_request_encoding_enforce_bounds() -> Result<(), Box<dyn Err
 
 async fn send_raw_uds_frame(sock: &Path, payload: &[u8]) -> Result<String, Box<dyn Error>> {
     let mut stream = UnixStream::connect(sock).await?;
-    stream.write_all(payload).await?;
-    stream.shutdown().await?;
+    match stream.write_all(payload).await {
+        Ok(()) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            return Ok(String::new());
+        }
+        Err(err) => return Err(Box::new(err)),
+    }
+    let _ = stream.shutdown().await;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    let _ = reader.read_line(&mut line).await?;
-    Ok(line)
+    match reader.read_line(&mut line).await {
+        Ok(_) => Ok(line),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(line)
+        }
+        Err(err) => Err(Box::new(err)),
+    }
 }
 
 #[tokio::test]
