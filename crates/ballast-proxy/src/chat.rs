@@ -1003,4 +1003,90 @@ mod tests {
         assert!(sanitize_completion(upstream, &["other_fn".to_string()]).is_err());
         Ok(())
     }
+
+    #[test]
+    fn golden_canonical_browser_tools_pass_ballast_tool_allowlist() -> Result<(), PlanRejection> {
+        use ballast_core::schema::{ToolFunctionSpecV1, ToolTypeV1};
+
+        let canonical_browser_tools: Vec<ToolDefinitionV1> = [
+            (
+                "browser_navigate",
+                "Navigate to a reviewed https:// URL (GET only)",
+                json!({ "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"], "additionalProperties": false }),
+            ),
+            (
+                "browser_snapshot",
+                "Capture bounded structured accessibility snapshot (<= 64 KiB)",
+                json!({ "type": "object", "properties": { "include_hidden_count": { "type": "boolean" } }, "additionalProperties": false }),
+            ),
+            (
+                "browser_screenshot",
+                "Capture viewport PNG stored inside customer VPC volume",
+                json!({ "type": "object", "properties": { "full_page": { "type": "boolean" } }, "additionalProperties": false }),
+            ),
+            (
+                "browser_scroll",
+                "Scroll the active viewport",
+                json!({ "type": "object", "properties": { "delta_x": { "type": "integer" }, "delta_y": { "type": "integer" } }, "required": ["delta_x", "delta_y"], "additionalProperties": false }),
+            ),
+            (
+                "browser_wait",
+                "Wait up to 15 seconds",
+                json!({ "type": "object", "properties": { "timeout_ms": { "type": "integer" } }, "required": ["timeout_ms"], "additionalProperties": false }),
+            ),
+            (
+                "browser_click",
+                "Page-local click interaction only",
+                json!({ "type": "object", "properties": { "ref_id": { "type": "string" } }, "required": ["ref_id"], "additionalProperties": false }),
+            ),
+            (
+                "browser_fill",
+                "Fill non-secret plaintext field (fails closed on password/OTP)",
+                json!({ "type": "object", "properties": { "ref_id": { "type": "string" }, "value": { "type": "string" } }, "required": ["ref_id", "value"], "additionalProperties": false }),
+            ),
+            (
+                "browser_submit",
+                "Typed mutating form/JSON submission requiring single-use hardware approval",
+                json!({ "type": "object", "properties": { "intent_id": { "type": "string" }, "ref_id": { "type": "string" }, "expected_origin": { "type": "string" }, "expected_path": { "type": "string" }, "expected_method": { "type": "string" }, "expected_content_type": { "type": "string" }, "expected_field_keys": { "type": "array", "items": { "type": "string" } } }, "required": ["intent_id", "ref_id", "expected_origin", "expected_path", "expected_method", "expected_content_type", "expected_field_keys"], "additionalProperties": false }),
+            ),
+            (
+                "browser_upload",
+                "Typed single-file upload (<= 8 MiB) requiring single-use hardware approval",
+                json!({ "type": "object", "properties": { "intent_id": { "type": "string" }, "ref_id": { "type": "string" }, "expected_origin": { "type": "string" }, "expected_path": { "type": "string" }, "file_name": { "type": "string" }, "content_type": { "type": "string" }, "file_sha256": { "type": "string" } }, "required": ["intent_id", "ref_id", "expected_origin", "expected_path", "file_name", "content_type", "file_sha256"], "additionalProperties": false }),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, desc, params)| ToolDefinitionV1 {
+            kind: ToolTypeV1::Function,
+            function: ToolFunctionSpecV1 {
+                name: name.to_owned(),
+                description: Some(desc.to_owned()),
+                parameters: Some(params),
+                strict: Some(true),
+            },
+        })
+        .collect();
+
+        assert_eq!(canonical_browser_tools.len(), 9);
+        let allowed_names: Vec<String> = canonical_browser_tools
+            .iter()
+            .map(|t| t.function.name.clone())
+            .collect();
+
+        let mut req = request("inspect tickets");
+        req.tools = Some(canonical_browser_tools);
+        req.parallel_tool_calls = Some(false);
+        let mut browser_grant = grant();
+        browser_grant.max_prompt_tokens = 4096;
+        let plan = plan_chat(req, &browser_grant, LIMITS)?;
+        assert!(plan.fields.get("tools").is_some());
+
+        // Allowed browser_submit call passes sanitizer; undeclared browser_download fails closed.
+        let ok_resp = br#"{"id":"c2","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"browser_submit","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+        assert!(sanitize_completion(ok_resp, &allowed_names).is_ok());
+
+        let forbidden_resp = br#"{"id":"c3","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_2","type":"function","function":{"name":"browser_download","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+        assert!(sanitize_completion(forbidden_resp, &allowed_names).is_err());
+        Ok(())
+    }
 }
