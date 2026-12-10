@@ -594,7 +594,8 @@ pub fn validate_measured_adapters(
 /// Returns a static diagnostic string on non-Linux hosts or when the directory is not `ramfs`.
 #[cfg(target_os = "linux")]
 pub fn verify_confidential_ramfs_dir(path: &std::path::Path) -> Result<(), &'static str> {
-    use rustix::fs::{fstatfs, open, Mode, OFlags, RAMFS_MAGIC};
+    use rustix::fs::{fstatfs, open, Mode, OFlags};
+    const RAMFS_MAGIC: i128 = 0x8584_58f6;
     let fd = open(
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,

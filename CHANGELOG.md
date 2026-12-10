@@ -5,6 +5,11 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1]
+
+### Fixed
+- **Linux `ramfs` Magic Constant (`ballast-core`, `ballast-crypto`):** Replaced the non-existent `rustix::fs::RAMFS_MAGIC` import in `verify_confidential_ramfs_dir` with the explicit `0x8584_58f6` `i128` constant and widened `verify_fd_is_ramfs` in `ballast-crypto` to `i128::from(stat.f_type)` for lossless cross-architecture Linux builds.
+
 ## [1.0.0]
 
 ### Added

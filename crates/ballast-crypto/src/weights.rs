@@ -209,9 +209,9 @@ fn verify_weights_path_inner(
 fn verify_fd_is_ramfs(file: &File) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        const RAMFS_MAGIC: i64 = 0x8584_58f6;
+        const RAMFS_MAGIC: i128 = 0x8584_58f6;
         let stat = rustix::fs::fstatfs(file).map_err(|err| CryptoError::Io(err.to_string()))?;
-        if i64::from(stat.f_type) != RAMFS_MAGIC {
+        if i128::from(stat.f_type) != RAMFS_MAGIC {
             return Err(CryptoError::Io(
                 "confidential adapter weights directory must reside on Linux ramfs".to_owned(),
             ));
