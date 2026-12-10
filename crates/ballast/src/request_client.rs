@@ -8,39 +8,49 @@
 //! and verifies the signed `InferenceReceiptV1` before writing anything to stdout.
 
 use crate::attest_client::{
-    connect_pinned, fetch_and_verify_attestation_with_timeout, load_root_store,
-    read_file_capped_zeroizing, read_reader_capped, wall_clock_unix, AttestClientError,
-    AttestVerifyOptions, MAX_CLI_FILE_BYTES,
+    connect_pinned, parse_https_url, read_file_capped, read_file_capped_zeroizing,
+    read_reader_capped, wall_clock_unix, AttestClientError, AttestVerifyOptions, ParsedHttpsUrl,
+    MAX_CLI_FILE_BYTES,
 };
-use ballast_attest::AttestError;
+use ballast_attest::pcs::parse_rfc3339_utc;
+use ballast_attest::verify::{parse_hardware_tee, parse_pem_certificates, RevocationPolicy};
+use ballast_attest::{
+    check_bundle_freshness, verify_quote_report_data, AttestError, OfflinePkiConfig,
+    OfflinePkiQuoteVerifier,
+};
 use ballast_core::schema::{
     build_hpke_request_aad, build_hpke_request_aad_v2, build_hpke_response_aad,
-    build_hpke_stream_aad_prefix, parse_json_no_duplicate_keys, AttestationBundleV1,
-    ChatCompletionRequestV1, ChatMessage, ChatMessageRole, CompletionPrompt, CompletionRequestV1,
-    EmbeddingInput, EmbeddingRequestV1, HpkeRequestEnvelopeV1, HpkeResponseEnvelopeV1,
-    HpkeStreamChunkV1, InferenceReceiptV1, OagsInferenceGrantV1, ReceiptOutcome, ResponsesInputV1,
-    ResponsesRequestV1, SchemaError, StreamOptionsV1, HPKE_MEDIA_TYPE, HPKE_SCHEMA_VERSION,
+    build_hpke_stream_aad_prefix, build_report_data_v2_transcript, parse_json_no_duplicate_keys,
+    AttestationBundleV1, ChatCompletionRequestV1, ChatMessage, ChatMessageRole, CompletionPrompt,
+    CompletionRequestV1, EmbeddingInput, EmbeddingRequestV1, HpkeRequestEnvelopeV1,
+    HpkeResponseEnvelopeV1, HpkeStreamChunkV1, InferenceReceiptV1, OagsInferenceGrantV1,
+    ReceiptOutcome, ResponsesInputV1, ResponsesRequestV1, SchemaError, StreamOptionsV1,
+    WeightVerificationMode, HPKE_MEDIA_TYPE, HPKE_SCHEMA_VERSION,
 };
-use ballast_core::AssuranceTier;
+use ballast_core::{is_valid_nonce_hex, AssuranceTier};
 use ballast_crypto::hpke::{
-    open_once, seal_once, setup_base_stream_recipient, HpkeStreamDigest, RecipientKeypair,
-    HPKE_INFO_V1,
+    open_once, seal_once, setup_base_sender, setup_base_stream_recipient, HpkeStreamDigest,
+    RecipientKeypair, HPKE_INFO_V1,
 };
 use ballast_crypto::receipt::{
-    parse_verifying_key_base64, verify_receipt, MAX_GRANT_ENVELOPE_BYTES,
+    parse_verifying_key_base64, sha512_chunks, verify_attestation, verify_receipt,
+    MAX_GRANT_ENVELOPE_BYTES,
 };
-use ballast_crypto::{fill_random, sha256_hex, CryptoError};
+use ballast_crypto::{constant_time_eq, fill_random, sha256_hex, CryptoError};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use clap::ValueEnum;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper::{header, HeaderMap, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use rustls::RootCertStore;
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 /// Maximum single SSE event frame buffered by the client before `\n\n` or `\r\n\r\n` (128 KiB).
@@ -52,6 +62,7 @@ pub(crate) const MAX_SINGLE_SHOT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum allowed `--timeout-secs` value.
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 3600;
 
+const MAX_ATTESTATION_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SSE_DELIMITER_BYTES: usize = 4;
 const ENVELOPE_TTL_SECS: u64 = 60;
 const GRANT_ENV_VAR: &str = "BALLAST_OAGS_GRANT";
@@ -134,6 +145,12 @@ pub enum RequestClientError {
     MissingReceipt,
     #[error("OAGS inference receipt verification failed: {0}")]
     ReceiptVerificationFailed(&'static str),
+    #[error("OAGS grant audience does not match attested server")]
+    GrantAudienceMismatch,
+    #[error("pre-send pinned TLS connection failed: {0}")]
+    PreSendConnect(#[source] AttestClientError),
+    #[error("attested session expired before request transmission")]
+    PreSendSessionExpired,
     #[error("inference request timed out")]
     Timeout,
 }
@@ -163,10 +180,20 @@ pub(crate) struct RequestConfig<'a> {
 }
 
 /// Bounded collection of verified zeroizing output chunks (never reallocated during streaming).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct VerifiedOutput {
     chunks: Vec<Zeroizing<Vec<u8>>>,
     total_bytes: usize,
+}
+
+impl fmt::Debug for VerifiedOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedOutput")
+            .field("chunk_count", &self.chunks.len())
+            .field("total_bytes", &self.total_bytes)
+            .field("chunks", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl VerifiedOutput {
@@ -205,6 +232,10 @@ impl VerifiedOutput {
         writer.flush()
     }
 
+    pub(crate) fn into_chunks(self) -> Vec<Zeroizing<Vec<u8>>> {
+        self.chunks
+    }
+
     #[cfg(test)]
     fn into_concatenated(self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(self.total_bytes));
@@ -213,6 +244,699 @@ impl VerifiedOutput {
         }
         out
     }
+}
+
+/// Verified attestation session bound to one immutable [`AttestationBundleV1`], its TLS roots,
+/// pinned leaf SPKI, HPKE public key, receipt verifying key, audience digest, and expiry deadline.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedAttestationSession {
+    pub(crate) base_url: String,
+    pub(crate) bundle: AttestationBundleV1,
+    pub(crate) tls_roots: RootCertStore,
+    pub(crate) server_hpke_pubkey: Option<[u8; 32]>,
+    pub(crate) receipt_verifying_key: [u8; 32],
+    pub(crate) audience_sha256: String,
+    pub(crate) expires_at_unix: u64,
+    pub(crate) expires_at: Instant,
+}
+
+impl VerifiedAttestationSession {
+    #[must_use]
+    pub(crate) fn is_fresh(&self, now_unix: u64, now_instant: Instant) -> bool {
+        now_unix < self.expires_at_unix && now_instant < self.expires_at
+    }
+}
+
+/// In-memory attestation trust-anchor and collateral bytes loaded once before attestation
+/// so `attest_server` never re-reads files from disk or opens a second TLS connection.
+#[derive(Clone)]
+pub(crate) struct AttestCollateralBytes {
+    pub ca_cert_pem: Vec<u8>,
+    pub pki_cert_pems: Vec<Vec<u8>>,
+    pub intel_tcb_info_json: Option<Vec<u8>>,
+    pub intel_qe_identity_json: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for AttestCollateralBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttestCollateralBytes")
+            .field("ca_cert_pem_len", &self.ca_cert_pem.len())
+            .field("pki_cert_pems_count", &self.pki_cert_pems.len())
+            .field(
+                "has_intel_tcb_info_json",
+                &self.intel_tcb_info_json.is_some(),
+            )
+            .field(
+                "has_intel_qe_identity_json",
+                &self.intel_qe_identity_json.is_some(),
+            )
+            .finish()
+    }
+}
+
+/// Parameters for [`attest_server`].
+#[derive(Debug, Clone)]
+pub(crate) struct AttestSessionParams<'a> {
+    pub base_url: &'a str,
+    pub nonce: Option<&'a str>,
+    pub pin_spki: Option<&'a str>,
+    pub plaintext: bool,
+    pub require_hpke_flag: bool,
+    pub min_tier_override: Option<AssuranceTier>,
+    pub attest_options: &'a AttestVerifyOptions,
+    pub refresh_ttl_secs: u64,
+    pub io_timeout: Duration,
+    pub collateral: &'a AttestCollateralBytes,
+    pub enforce_collateral_deadlines: bool,
+}
+
+/// Structured dispatch failure distinguishing pre-send errors (zero bytes transmitted)
+/// from post-send errors.
+#[derive(Debug)]
+pub(crate) struct DispatchError {
+    pub(crate) error: RequestClientError,
+    pub(crate) post_send: bool,
+}
+
+impl DispatchError {
+    const fn pre_send(error: RequestClientError) -> Self {
+        Self {
+            error,
+            post_send: false,
+        }
+    }
+
+    const fn post_send(error: RequestClientError) -> Self {
+        Self {
+            error,
+            post_send: true,
+        }
+    }
+}
+
+/// Verified inference response buffered and receipt-checked prior to release.
+#[derive(Debug)]
+pub(crate) struct VerifiedResponse {
+    pub(crate) request_id: String,
+    pub(crate) output: VerifiedOutput,
+    pub(crate) receipt: Option<InferenceReceiptV1>,
+    pub(crate) stream: bool,
+}
+
+/// Attests the remote Ballast server over a single TLS 1.3 connection, enforces confidential-tier
+/// PKI and plaintext invariants, computes `audience_sha256` and the earliest freshness deadline
+/// directly from the handshake peer certs and in-memory collateral, and returns an immutable
+/// [`VerifiedAttestationSession`].
+pub(crate) async fn attest_server(
+    params: &AttestSessionParams<'_>,
+) -> Result<VerifiedAttestationSession, RequestClientError> {
+    if params.plaintext && params.require_hpke_flag {
+        return Err(RequestClientError::InvalidArgument(
+            "--plaintext conflicts with --require-hpke",
+        ));
+    }
+
+    let (_, base_url) = validate_base_origin_url(params.base_url)?;
+    let attest_url = format!("{base_url}/.well-known/attestation");
+    let tls_roots = load_root_store_from_pem_bytes(&params.collateral.ca_cert_pem)?;
+
+    let mut attest_opts = params.attest_options.clone();
+    attest_opts.require_hpke = !params.plaintext;
+    if let Some(override_tier) = params.min_tier_override {
+        attest_opts.min_tier = Some(match attest_opts.min_tier {
+            Some(cli_tier) => cli_tier.max(override_tier),
+            None => override_tier,
+        });
+    }
+    if (attest_opts.require_pki || attest_opts.min_tier == Some(AssuranceTier::ConfidentialGpu))
+        && attest_opts.pki_config.is_none()
+    {
+        return Err(AttestError::InvalidConfig(
+            "offline PKI anchors, --policy-file, and --crl-pem (or --accept-unevaluated-revocation) are required"
+                .to_owned(),
+        )
+        .into());
+    }
+
+    let expected_nonce = resolve_attest_nonce(params.nonce)?;
+    let conn = connect_pinned(
+        &attest_url,
+        tls_roots.clone(),
+        params.pin_spki,
+        params.io_timeout,
+    )
+    .await?;
+
+    let (bundle, peer_certs_der) =
+        fetch_attestation_bundle_and_certs(conn, &expected_nonce, params.io_timeout).await?;
+
+    let verify_now_unix = wall_clock_unix()?;
+    verify_fetched_bundle(
+        &bundle,
+        &expected_nonce,
+        params.pin_spki,
+        &attest_opts,
+        verify_now_unix,
+    )?;
+
+    enforce_plaintext_policy(params.plaintext, &bundle, &attest_opts)?;
+    if bundle.assurance_tier != AssuranceTier::SovereignLocal && !attest_opts.require_pki {
+        return Err(RequestClientError::PkiRequiredForConfidentialTier(
+            bundle.assurance_tier,
+        ));
+    }
+
+    let server_hpke_pubkey = if params.plaintext {
+        None
+    } else {
+        Some(decode_bundle_hpke_key_bytes(&bundle)?)
+    };
+    let receipt_verifying_key = parse_verifying_key_base64(&bundle.receipt_verifying_key_base64)?;
+    let audience_sha256 = sha256_hex(&receipt_verifying_key);
+
+    // Sample wall clock and monotonic Instant AFTER verification finishes before publishing.
+    let now_unix = wall_clock_unix()?;
+    let now_instant = Instant::now();
+    let expires_at_unix =
+        compute_session_expiry_unix(params, &bundle, &peer_certs_der, &attest_opts, now_unix)?;
+
+    if expires_at_unix <= now_unix {
+        return Err(AttestError::InvalidQuote(
+            "attested certificate, CRL, or collateral is already expired".to_owned(),
+        )
+        .into());
+    }
+    let remaining_secs = expires_at_unix.saturating_sub(now_unix);
+    let expires_at = now_instant
+        .checked_add(Duration::from_secs(remaining_secs))
+        .ok_or_else(|| {
+            AttestError::InvalidQuote("attestation expiry duration overflow".to_owned())
+        })?;
+
+    Ok(VerifiedAttestationSession {
+        base_url,
+        bundle,
+        tls_roots,
+        server_hpke_pubkey,
+        receipt_verifying_key,
+        audience_sha256,
+        expires_at_unix,
+        expires_at,
+    })
+}
+
+fn load_root_store_from_pem_bytes(pem_bytes: &[u8]) -> Result<RootCertStore, RequestClientError> {
+    if pem_bytes.is_empty() {
+        return Err(AttestClientError::MissingCaCert.into());
+    }
+    let mut reader = pem_bytes;
+    let certs = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| AttestClientError::InvalidCaCert("malformed PEM certificate block"))?;
+    if certs.is_empty() {
+        return Err(AttestClientError::InvalidCaCert("no CA certificate found in PEM file").into());
+    }
+    let mut store = RootCertStore::empty();
+    for cert in certs {
+        store
+            .add(cert)
+            .map_err(|_| AttestClientError::InvalidCaCert("rejected CA certificate"))?;
+    }
+    Ok(store)
+}
+
+fn resolve_attest_nonce(nonce: Option<&str>) -> Result<String, RequestClientError> {
+    if let Some(supplied) = nonce {
+        if !is_valid_nonce_hex(supplied) {
+            return Err(AttestClientError::InvalidNonce.into());
+        }
+        Ok(supplied.to_owned())
+    } else {
+        let mut bytes = [0u8; 32];
+        fill_random(&mut bytes).map_err(|_| AttestClientError::RandomFailed)?;
+        Ok(hex::encode(bytes))
+    }
+}
+
+async fn fetch_attestation_bundle_and_certs(
+    conn: crate::attest_client::PinnedTlsConnection,
+    expected_nonce: &str,
+    io_timeout: Duration,
+) -> Result<(AttestationBundleV1, Vec<Vec<u8>>), RequestClientError> {
+    tokio::time::timeout(io_timeout, async {
+        let live_peer_spki_sha256 = conn.peer_spki_sha256;
+        let parsed = conn.parsed;
+        let peer_certs_der: Vec<Vec<u8>> = {
+            let (_, tls_session) = conn.stream.get_ref();
+            let certs = tls_session
+                .peer_certificates()
+                .ok_or(AttestClientError::MissingPeerCertificate)?;
+            if certs.is_empty() {
+                return Err(AttestClientError::MissingPeerCertificate.into());
+            }
+            certs.iter().map(|c| c.as_ref().to_vec()).collect()
+        };
+
+        let io = TokioIo::new(conn.stream);
+        let (mut sender, http_conn) = http1::handshake(io)
+            .await
+            .map_err(|err| AttestClientError::Http(err.to_string()))?;
+        let conn_task = tokio::spawn(async move {
+            let _ = http_conn.await;
+        });
+
+        let request_uri = format!("{}?nonce={expected_nonce}", parsed.path);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&request_uri)
+            .header(header::HOST, &parsed.host_header)
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONNECTION, "close")
+            .body(Empty::<Bytes>::new())
+            .map_err(|err| AttestClientError::Http(err.to_string()))?;
+
+        let response = sender.send_request(req).await.map_err(|err| {
+            conn_task.abort();
+            AttestClientError::Http(err.to_string())
+        })?;
+
+        let status = response.status();
+        if status.is_redirection() {
+            conn_task.abort();
+            return Err(AttestClientError::RedirectDisallowed(status).into());
+        }
+        if status != StatusCode::OK {
+            conn_task.abort();
+            return Err(AttestClientError::HttpStatus(status).into());
+        }
+
+        let body_bytes = Limited::new(response.into_body(), MAX_ATTESTATION_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|_| AttestClientError::ResponseTooLarge)?
+            .to_bytes();
+        conn_task.abort();
+
+        let bundle: AttestationBundleV1 = parse_json_no_duplicate_keys(&body_bytes)?;
+        if !constant_time_eq(
+            bundle.tls_spki_sha256.as_bytes(),
+            live_peer_spki_sha256.as_bytes(),
+        ) {
+            return Err(AttestClientError::LiveSpkiMismatch.into());
+        }
+        Ok((bundle, peer_certs_der))
+    })
+    .await
+    .map_err(|_| RequestClientError::AttestClient(AttestClientError::Timeout))?
+}
+
+fn verify_fetched_bundle(
+    bundle: &AttestationBundleV1,
+    expected_nonce: &str,
+    pin_spki: Option<&str>,
+    options: &AttestVerifyOptions,
+    now_unix: u64,
+) -> Result<(), RequestClientError> {
+    if bundle.nonce != expected_nonce {
+        return Err(AttestClientError::NonceMismatch.into());
+    }
+    if let Some(pin) = pin_spki {
+        if !constant_time_eq(bundle.tls_spki_sha256.as_bytes(), pin.as_bytes()) {
+            return Err(AttestClientError::PinSpkiMismatch.into());
+        }
+    }
+
+    let verifying_key_bytes = parse_verifying_key_base64(&bundle.receipt_verifying_key_base64)?;
+    verify_attestation(&verifying_key_bytes, bundle)?;
+    if bundle.weight_verification == WeightVerificationMode::KmsBootstrapPinned {
+        return Err(AttestClientError::BootstrapBundleRejected.into());
+    }
+    if let Some(min_tier) = options.min_tier {
+        if bundle.assurance_tier < min_tier {
+            return Err(AttestClientError::TierBelowMinimum {
+                actual: bundle.assurance_tier,
+                required: min_tier,
+            }
+            .into());
+        }
+    }
+
+    let hpke_pub = decode_optional_hpke_key(bundle, options.require_hpke)?;
+    let pki_active = options.require_pki
+        || options.pki_config.is_some()
+        || bundle.assurance_tier == AssuranceTier::ConfidentialGpu;
+
+    if pki_active {
+        verify_bundle_pki(
+            bundle,
+            expected_nonce,
+            &verifying_key_bytes,
+            hpke_pub.as_ref(),
+            options.pki_config.as_ref(),
+            now_unix,
+        )?;
+    } else if bundle.assurance_tier == AssuranceTier::ConfidentialCpu {
+        verify_confidential_tee_quote_local(
+            bundle,
+            expected_nonce,
+            &verifying_key_bytes,
+            hpke_pub.as_ref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn decode_optional_hpke_key(
+    bundle: &AttestationBundleV1,
+    require_hpke: bool,
+) -> Result<Option<[u8; 32]>, RequestClientError> {
+    if let Some(encoded) = bundle.hpke_public_key_base64.as_deref() {
+        let decoded = STANDARD
+            .decode(encoded)
+            .map_err(|_| AttestClientError::InvalidHpkeKey)?;
+        let key: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| AttestClientError::InvalidHpkeKey)?;
+        let _ = setup_base_sender(&key).map_err(|_| AttestClientError::InvalidHpkeKey)?;
+        Ok(Some(key))
+    } else {
+        if bundle.assurance_tier != AssuranceTier::SovereignLocal || require_hpke {
+            return Err(AttestClientError::MissingHpkeKey.into());
+        }
+        Ok(None)
+    }
+}
+
+fn decode_tee_quote(bundle: &AttestationBundleV1) -> Result<Vec<u8>, RequestClientError> {
+    let quote_b64 = bundle
+        .tee_quote_base64
+        .as_deref()
+        .ok_or(AttestClientError::MissingTeeQuote)?;
+    let quote_bytes = STANDARD
+        .decode(quote_b64)
+        .map_err(|_| AttestClientError::InvalidTeeQuote)?;
+    if quote_bytes.is_empty() {
+        return Err(AttestClientError::InvalidTeeQuote.into());
+    }
+    Ok(quote_bytes)
+}
+
+fn verify_confidential_tee_quote_local(
+    bundle: &AttestationBundleV1,
+    expected_nonce: &str,
+    verifying_key_bytes: &[u8; 32],
+    hpke_pub: Option<&[u8; 32]>,
+) -> Result<(), RequestClientError> {
+    let quote_bytes = decode_tee_quote(bundle)?;
+    let decoded_nonce = hex::decode(expected_nonce).map_err(|_| AttestClientError::InvalidNonce)?;
+    let transcript = build_report_data_v2_transcript(
+        &decoded_nonce,
+        &bundle.tls_spki_sha256,
+        &bundle.model_manifest_sha256,
+        verifying_key_bytes,
+        hpke_pub,
+    )?;
+    let expected_report_data = sha512_chunks(&[&transcript]);
+    verify_quote_report_data(&bundle.hardware_tee, &quote_bytes, &expected_report_data)?;
+    Ok(())
+}
+
+fn verify_bundle_pki(
+    bundle: &AttestationBundleV1,
+    expected_nonce: &str,
+    verifying_key_bytes: &[u8; 32],
+    hpke_pub: Option<&[u8; 32]>,
+    pki_config: Option<&OfflinePkiConfig>,
+    now_unix: u64,
+) -> Result<(), RequestClientError> {
+    if bundle.assurance_tier == AssuranceTier::SovereignLocal {
+        return Err(AttestError::UnsupportedTeeProvider.into());
+    }
+    let pki_cfg = pki_config
+        .ok_or_else(|| {
+            AttestError::InvalidConfig(
+                "offline PKI anchors, --policy-file, and --crl-pem (or --accept-unevaluated-revocation) are required"
+                    .to_owned(),
+            )
+        })?
+        .clone();
+    let quote_bytes = decode_tee_quote(bundle)?;
+    let decoded_nonce = hex::decode(expected_nonce).map_err(|_| AttestClientError::InvalidNonce)?;
+    let v2_transcript = build_report_data_v2_transcript(
+        &decoded_nonce,
+        &bundle.tls_spki_sha256,
+        &bundle.model_manifest_sha256,
+        verifying_key_bytes,
+        hpke_pub,
+    )?;
+
+    let (family, gpu_arch) = parse_hardware_tee(&bundle.hardware_tee)?;
+    match bundle.assurance_tier {
+        AssuranceTier::ConfidentialCpu => {
+            if gpu_arch.is_some() {
+                return Err(AttestError::UnsupportedTeeProvider.into());
+            }
+            let verifier = OfflinePkiQuoteVerifier::for_confidential_cpu(pki_cfg, family)?;
+            check_bundle_freshness(bundle.issued_at_unix, now_unix, verifier.policy())?;
+            let expected_report_data = sha512_chunks(&[&v2_transcript]);
+            verifier.verify_cpu_quote(
+                &bundle.hardware_tee,
+                &quote_bytes,
+                &expected_report_data,
+                now_unix,
+            )?;
+        }
+        AssuranceTier::ConfidentialGpu => {
+            if gpu_arch.is_none() {
+                return Err(AttestError::UnsupportedTeeProvider.into());
+            }
+            let gpu_evidence = bundle
+                .gpu_attestation
+                .as_ref()
+                .ok_or(AttestClientError::MissingGpuAttestation)?;
+            let verifier = OfflinePkiQuoteVerifier::for_confidential_gpu(pki_cfg, family)?;
+            check_bundle_freshness(bundle.issued_at_unix, now_unix, verifier.policy())?;
+            if let Some(extra) = bundle.additional_gpu_attestations.as_deref() {
+                let mut all_gpus = Vec::with_capacity(1usize.saturating_add(extra.len()));
+                all_gpus.push(gpu_evidence.clone());
+                all_gpus.extend(extra.iter().cloned());
+                verifier.verify_confidential_gpus(
+                    &bundle.hardware_tee,
+                    &v2_transcript,
+                    &quote_bytes,
+                    &all_gpus,
+                    now_unix,
+                )?;
+            } else {
+                verifier.verify_confidential_gpu(
+                    &bundle.hardware_tee,
+                    &v2_transcript,
+                    &quote_bytes,
+                    gpu_evidence,
+                    now_unix,
+                )?;
+            }
+        }
+        AssuranceTier::SovereignLocal => {
+            return Err(AttestError::UnsupportedTeeProvider.into());
+        }
+    }
+    Ok(())
+}
+
+fn compute_session_expiry_unix(
+    params: &AttestSessionParams<'_>,
+    bundle: &AttestationBundleV1,
+    peer_certs_der: &[Vec<u8>],
+    attest_opts: &AttestVerifyOptions,
+    now_unix: u64,
+) -> Result<u64, RequestClientError> {
+    let mut expires_at_unix = now_unix.saturating_add(params.refresh_ttl_secs);
+
+    if peer_certs_der.is_empty() {
+        return Err(AttestClientError::MissingPeerCertificate.into());
+    }
+    for cert_der in peer_certs_der {
+        let not_after = parse_x509_not_after_unix(cert_der).ok_or_else(|| {
+            AttestError::InvalidQuote("peer TLS certificate missing valid notAfter".to_owned())
+        })?;
+        expires_at_unix = expires_at_unix.min(not_after);
+    }
+
+    expires_at_unix = min_pem_bytes_not_after(&params.collateral.ca_cert_pem, expires_at_unix)?;
+    for pki_pem in &params.collateral.pki_cert_pems {
+        expires_at_unix = min_pem_bytes_not_after(pki_pem, expires_at_unix)?;
+    }
+
+    if let Some(ref pki_cfg) = attest_opts.pki_config {
+        let bundle_deadline = bundle
+            .issued_at_unix
+            .saturating_add(pki_cfg.policy().max_bundle_age_secs);
+        expires_at_unix = expires_at_unix.min(bundle_deadline);
+        if let RevocationPolicy::Crls(crls) = pki_cfg.revocation() {
+            for crl_der in crls {
+                let next_update = parse_crl_next_update_unix(crl_der).ok_or_else(|| {
+                    AttestError::InvalidQuote("CRL missing valid nextUpdate".to_owned())
+                })?;
+                expires_at_unix = expires_at_unix.min(next_update);
+            }
+        }
+        if pki_cfg.tcb_evaluated()
+            && params.enforce_collateral_deadlines
+            && (params.collateral.intel_tcb_info_json.is_none()
+                || params.collateral.intel_qe_identity_json.is_none())
+        {
+            return Err(AttestError::InvalidConfig(
+                "Intel PCS collateral bytes required for freshness deadline".to_owned(),
+            )
+            .into());
+        }
+    }
+
+    for (pcs_bytes, root_key) in [
+        (&params.collateral.intel_tcb_info_json, "tcbInfo"),
+        (&params.collateral.intel_qe_identity_json, "enclaveIdentity"),
+    ] {
+        if let Some(bytes) = pcs_bytes {
+            let next_update =
+                parse_pcs_next_update_unix_bytes(bytes, root_key).ok_or_else(|| {
+                    AttestError::InvalidQuote(
+                        "Intel PCS collateral missing valid nextUpdate".to_owned(),
+                    )
+                })?;
+            expires_at_unix = expires_at_unix.min(next_update);
+        }
+    }
+    Ok(expires_at_unix)
+}
+
+fn min_pem_bytes_not_after(pem: &[u8], mut current_min: u64) -> Result<u64, RequestClientError> {
+    let certs = parse_pem_certificates(pem)?;
+    for der in certs {
+        let not_after = parse_x509_not_after_unix(&der).ok_or_else(|| {
+            AttestError::InvalidQuote("certificate PEM missing valid notAfter".to_owned())
+        })?;
+        current_min = current_min.min(not_after);
+    }
+    Ok(current_min)
+}
+
+/// Dispatches one verified inference request pinned to `session` and buffers/verifies the full
+/// response and `InferenceReceiptV1` before returning.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_verified_request(
+    session: &VerifiedAttestationSession,
+    endpoint: CliEndpoint,
+    grant: &LoadedGrant,
+    requested_model: &str,
+    request_plaintext: &[u8],
+    stream: bool,
+    io_timeout: Duration,
+    verify_receipt: bool,
+) -> Result<VerifiedResponse, DispatchError> {
+    let check_now = wall_clock_unix().map_err(|err| DispatchError::pre_send(err.into()))?;
+    if !grant.is_currently_valid(check_now) {
+        return Err(DispatchError::pre_send(RequestClientError::InvalidGrant(
+            "OAGS grant is expired or not yet valid",
+        )));
+    }
+    if !constant_time_eq(
+        grant.audience.as_bytes(),
+        session.audience_sha256.as_bytes(),
+    ) {
+        return Err(DispatchError::pre_send(
+            RequestClientError::GrantAudienceMismatch,
+        ));
+    }
+    if session.bundle.assurance_tier < grant.min_assurance_tier {
+        return Err(DispatchError::pre_send(
+            AttestClientError::TierBelowMinimum {
+                actual: session.bundle.assurance_tier,
+                required: grant.min_assurance_tier,
+            }
+            .into(),
+        ));
+    }
+
+    let request_url = format!("{}{}", session.base_url, endpoint.path());
+    let conn = match connect_pinned(
+        &request_url,
+        session.tls_roots.clone(),
+        Some(&session.bundle.tls_spki_sha256),
+        io_timeout,
+    )
+    .await
+    {
+        Ok(conn) => conn,
+        Err(
+            err @ (AttestClientError::PinSpkiMismatch
+            | AttestClientError::LiveSpkiMismatch
+            | AttestClientError::TlsHandshake(_)
+            | AttestClientError::MissingPeerCertificate),
+        ) => {
+            return Err(DispatchError::pre_send(RequestClientError::PreSendConnect(
+                err,
+            )))
+        }
+        Err(err) => {
+            return Err(DispatchError::pre_send(RequestClientError::AttestClient(
+                err,
+            )))
+        }
+    };
+
+    // Re-check session freshness immediately before sending any request bytes.
+    let pre_send_unix = wall_clock_unix().map_err(|err| DispatchError::pre_send(err.into()))?;
+    let pre_send_instant = Instant::now();
+    if !session.is_fresh(pre_send_unix, pre_send_instant) {
+        return Err(DispatchError::pre_send(
+            RequestClientError::PreSendSessionExpired,
+        ));
+    }
+
+    let request_id = generate_request_id().map_err(DispatchError::pre_send)?;
+    let expires_at_unix = pre_send_unix.saturating_add(ENVELOPE_TTL_SECS);
+    let prepared = prepare_request_body(
+        endpoint,
+        &request_id,
+        &grant.grant_id,
+        session.bundle.assurance_tier,
+        expires_at_unix,
+        request_plaintext,
+        session.server_hpke_pubkey.as_ref(),
+    )
+    .map_err(DispatchError::pre_send)?;
+
+    let ctx = RequestVerificationContext {
+        request_id: &request_id,
+        grant_id: &grant.grant_id,
+        expected_model: requested_model,
+        bundle: &session.bundle,
+        verifying_key: &session.receipt_verifying_key,
+        verify_receipt,
+    };
+
+    let (output, receipt) = tokio::time::timeout(
+        io_timeout,
+        send_and_verify_response(
+            conn,
+            &grant.token,
+            prepared.content_type,
+            prepared.body_bytes,
+            stream,
+            prepared.hpke_session,
+            &ctx,
+        ),
+    )
+    .await
+    .map_err(|_| DispatchError::post_send(RequestClientError::Timeout))??;
+
+    Ok(VerifiedResponse {
+        request_id,
+        output,
+        receipt,
+        stream,
+    })
 }
 
 /// Executes the end-to-end attested inference request and returns verified output chunks
@@ -233,87 +957,48 @@ pub(crate) async fn execute_request_chunks(
         ));
     }
 
-    let (attest_url, request_url) = build_service_urls(cfg.url, cfg.endpoint)?;
-    let (request_plaintext, stream) = build_request_payload(cfg, stdin_override)?;
+    let (_, base_url) = validate_base_origin_url(cfg.url)?;
+    let built = build_request_payload(cfg, stdin_override)?;
     let loaded_grant = load_grant(cfg.grant_file, grant_env_override)?;
-
     let ca_path = cfg.ca_cert.ok_or(AttestClientError::MissingCaCert)?;
-    let inference_roots = load_root_store(ca_path)?;
+    let ca_cert_pem = read_file_capped(ca_path, MAX_CLI_FILE_BYTES)
+        .map_err(|err| AttestClientError::CaCertIo(err.to_string()))?;
+    let collateral = AttestCollateralBytes {
+        ca_cert_pem,
+        pki_cert_pems: Vec::new(),
+        intel_tcb_info_json: None,
+        intel_qe_identity_json: None,
+    };
 
     let io_timeout = Duration::from_secs(cfg.timeout_secs);
-    let mut attest_opts = cfg.attest_options.clone();
-    attest_opts.require_hpke = !cfg.plaintext;
-    let effective_min_tier = match attest_opts.min_tier {
-        Some(cli_tier) => cli_tier.max(loaded_grant.min_assurance_tier),
-        None => loaded_grant.min_assurance_tier,
-    };
-    attest_opts.min_tier = Some(effective_min_tier);
-
-    let bundle = fetch_and_verify_attestation_with_timeout(
-        &attest_url,
-        cfg.nonce,
-        Some(ca_path),
-        cfg.pin_spki,
-        &attest_opts,
+    let session = attest_server(&AttestSessionParams {
+        base_url: &base_url,
+        nonce: cfg.nonce,
+        pin_spki: cfg.pin_spki,
+        plaintext: cfg.plaintext,
+        require_hpke_flag: cfg.require_hpke_flag,
+        min_tier_override: Some(loaded_grant.min_assurance_tier),
+        attest_options: &cfg.attest_options,
+        refresh_ttl_secs: cfg.timeout_secs.max(30),
         io_timeout,
-    )
+        collateral: &collateral,
+        enforce_collateral_deadlines: false,
+    })
     .await?;
 
-    enforce_plaintext_policy(cfg.plaintext, &bundle, &attest_opts)?;
-    if bundle.assurance_tier != AssuranceTier::SovereignLocal && !attest_opts.require_pki {
-        return Err(RequestClientError::PkiRequiredForConfidentialTier(
-            bundle.assurance_tier,
-        ));
-    }
-    let server_hpke_pubkey = if cfg.plaintext {
-        None
-    } else {
-        Some(decode_bundle_hpke_key_bytes(&bundle)?)
-    };
-    let receipt_verifying_key = parse_verifying_key_base64(&bundle.receipt_verifying_key_base64)?;
-
-    let conn = connect_pinned(
-        &request_url,
-        inference_roots,
-        Some(&bundle.tls_spki_sha256),
-        io_timeout,
-    )
-    .await?;
-
-    let request_id = generate_request_id()?;
-    let expires_at_unix = wall_clock_unix()?.saturating_add(ENVELOPE_TTL_SECS);
-    let prepared = prepare_request_body(
+    let verified = dispatch_verified_request(
+        &session,
         cfg.endpoint,
-        &request_id,
-        &loaded_grant.grant_id,
-        bundle.assurance_tier,
-        expires_at_unix,
-        request_plaintext,
-        server_hpke_pubkey.as_ref(),
-    )?;
-
-    let ctx = RequestVerificationContext {
-        request_id: &request_id,
-        grant_id: &loaded_grant.grant_id,
-        bundle: &bundle,
-        verifying_key: &receipt_verifying_key,
-        verify_receipt: cfg.verify_receipt,
-    };
-
-    tokio::time::timeout(
+        &loaded_grant,
+        &built.model,
+        &built.body,
+        built.stream,
         io_timeout,
-        send_and_verify_response(
-            conn,
-            &loaded_grant.token,
-            prepared.content_type,
-            prepared.body_bytes,
-            stream,
-            prepared.hpke_session,
-            &ctx,
-        ),
+        cfg.verify_receipt,
     )
     .await
-    .map_err(|_| RequestClientError::Timeout)?
+    .map_err(|d| d.error)?;
+    Ok(verified.output)
 }
 
 #[cfg(test)]
@@ -363,13 +1048,13 @@ fn prepare_request_body(
     grant_id: &str,
     assurance_tier: AssuranceTier,
     expires_at_unix: u64,
-    request_plaintext: Zeroizing<Vec<u8>>,
+    request_plaintext: &[u8],
     server_hpke_pubkey: Option<&[u8; 32]>,
 ) -> Result<PreparedRequestBody, RequestClientError> {
     let Some(server_pk) = server_hpke_pubkey else {
         return Ok(PreparedRequestBody {
             content_type: "application/json",
-            body_bytes: request_plaintext,
+            body_bytes: Zeroizing::new(request_plaintext.to_vec()),
             hpke_session: None,
         });
     };
@@ -395,7 +1080,7 @@ fn prepare_request_body(
             )?
         }
     };
-    let (req_enc_vec, ciphertext) = seal_once(server_pk, HPKE_INFO_V1, &aad, &request_plaintext)?;
+    let (req_enc_vec, ciphertext) = seal_once(server_pk, HPKE_INFO_V1, &aad, request_plaintext)?;
     let request_enc: [u8; 32] = req_enc_vec
         .try_into()
         .map_err(|_| CryptoError::Hpke("unexpected request enc length"))?;
@@ -437,9 +1122,18 @@ struct HpkeClientSession {
 struct RequestVerificationContext<'a> {
     request_id: &'a str,
     grant_id: &'a str,
+    expected_model: &'a str,
     bundle: &'a AttestationBundleV1,
     verifying_key: &'a [u8; 32],
     verify_receipt: bool,
+}
+
+pub(crate) struct ZeroizingBytesOwner(pub(crate) Zeroizing<Vec<u8>>);
+
+impl AsRef<[u8]> for ZeroizingBytesOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 async fn send_and_verify_response(
@@ -450,12 +1144,12 @@ async fn send_and_verify_response(
     stream: bool,
     hpke_session: Option<HpkeClientSession>,
     ctx: &RequestVerificationContext<'_>,
-) -> Result<VerifiedOutput, RequestClientError> {
+) -> Result<(VerifiedOutput, Option<InferenceReceiptV1>), DispatchError> {
     let parsed = conn.parsed;
     let io = TokioIo::new(conn.stream);
     let (mut sender, http_conn) = http1::handshake(io)
         .await
-        .map_err(|err| RequestClientError::Http(err.to_string()))?;
+        .map_err(|err| DispatchError::pre_send(RequestClientError::Http(err.to_string())))?;
     let conn_task = tokio::spawn(async move {
         let _ = http_conn.await;
     });
@@ -468,23 +1162,31 @@ async fn send_and_verify_response(
         .header(GRANT_HEADER, grant_token)
         .header(REQUEST_ID_HEADER, ctx.request_id)
         .header(header::CONNECTION, "close")
-        .body(Full::new(Bytes::copy_from_slice(&body_bytes)))
-        .map_err(|err| RequestClientError::Http(err.to_string()))?;
-    drop(body_bytes);
+        .body(Full::new(Bytes::from_owner(ZeroizingBytesOwner(
+            body_bytes,
+        ))))
+        .map_err(|err| {
+            conn_task.abort();
+            DispatchError::pre_send(RequestClientError::Http(err.to_string()))
+        })?;
 
     let response = sender.send_request(req).await.map_err(|err| {
         conn_task.abort();
-        RequestClientError::Http(err.to_string())
+        DispatchError::post_send(RequestClientError::Http(err.to_string()))
     })?;
 
     let status = response.status();
     if status.is_redirection() {
         conn_task.abort();
-        return Err(RequestClientError::RedirectDisallowed(status));
+        return Err(DispatchError::post_send(
+            RequestClientError::RedirectDisallowed(status),
+        ));
     }
     if status != StatusCode::OK {
         conn_task.abort();
-        return Err(RequestClientError::HttpStatus(status));
+        return Err(DispatchError::post_send(RequestClientError::HttpStatus(
+            status,
+        )));
     }
 
     let result = match (hpke_session, stream) {
@@ -494,14 +1196,14 @@ async fn send_and_verify_response(
         (None, true) => handle_plaintext_stream(response, ctx).await,
     };
     conn_task.abort();
-    result
+    result.map_err(DispatchError::post_send)
 }
 
 async fn handle_hpke_single_shot(
     response: hyper::Response<hyper::body::Incoming>,
     session: &HpkeClientSession,
     ctx: &RequestVerificationContext<'_>,
-) -> Result<VerifiedOutput, RequestClientError> {
+) -> Result<(VerifiedOutput, Option<InferenceReceiptV1>), RequestClientError> {
     let headers = response.headers().clone();
     if header_media_type(&headers).as_deref() != Some(HPKE_MEDIA_TYPE) {
         return Err(RequestClientError::ModeMismatch(
@@ -563,18 +1265,19 @@ async fn handle_hpke_single_shot(
             ctx.verifying_key,
             ctx.request_id,
             ctx.grant_id,
+            ctx.expected_model,
             ctx.bundle,
             Some(&expected_digest),
         )?;
     }
 
-    Ok(VerifiedOutput::from_single(plaintext))
+    Ok((VerifiedOutput::from_single(plaintext), receipt))
 }
 
 async fn handle_plaintext_single_shot(
     response: hyper::Response<hyper::body::Incoming>,
     ctx: &RequestVerificationContext<'_>,
-) -> Result<VerifiedOutput, RequestClientError> {
+) -> Result<(VerifiedOutput, Option<InferenceReceiptV1>), RequestClientError> {
     let headers = response.headers().clone();
     if header_media_type(&headers).as_deref() != Some("application/json") {
         return Err(RequestClientError::ModeMismatch(
@@ -600,19 +1303,20 @@ async fn handle_plaintext_single_shot(
             ctx.verifying_key,
             ctx.request_id,
             ctx.grant_id,
+            ctx.expected_model,
             ctx.bundle,
             None,
         )?;
     }
 
-    Ok(VerifiedOutput::from_single(body_buf))
+    Ok((VerifiedOutput::from_single(body_buf), receipt))
 }
 
 async fn handle_hpke_stream(
     response: hyper::Response<hyper::body::Incoming>,
     session: &HpkeClientSession,
     ctx: &RequestVerificationContext<'_>,
-) -> Result<VerifiedOutput, RequestClientError> {
+) -> Result<(VerifiedOutput, Option<InferenceReceiptV1>), RequestClientError> {
     let headers = response.headers().clone();
     if header_media_type(&headers).as_deref() != Some("text/event-stream") {
         return Err(RequestClientError::ModeMismatch(
@@ -689,12 +1393,13 @@ async fn handle_hpke_stream(
             ctx.verifying_key,
             ctx.request_id,
             ctx.grant_id,
+            ctx.expected_model,
             ctx.bundle,
             Some(&expected_digest),
         )?;
     }
 
-    Ok(output)
+    Ok((output, Some(receipt)))
 }
 
 fn process_hpke_sse_event(
@@ -813,7 +1518,7 @@ fn validate_non_final_hpke_frame(stripped: &[u8]) -> Result<(), RequestClientErr
 async fn handle_plaintext_stream(
     response: hyper::Response<hyper::body::Incoming>,
     ctx: &RequestVerificationContext<'_>,
-) -> Result<VerifiedOutput, RequestClientError> {
+) -> Result<(VerifiedOutput, Option<InferenceReceiptV1>), RequestClientError> {
     let headers = response.headers().clone();
     if header_media_type(&headers).as_deref() != Some("text/event-stream") {
         return Err(RequestClientError::ModeMismatch(
@@ -857,12 +1562,13 @@ async fn handle_plaintext_stream(
             ctx.verifying_key,
             ctx.request_id,
             ctx.grant_id,
+            ctx.expected_model,
             ctx.bundle,
             None,
         )?;
     }
 
-    Ok(output)
+    Ok((output, Some(receipt)))
 }
 
 fn process_plaintext_sse_event(
@@ -1071,6 +1777,7 @@ pub(crate) fn verify_receipt_checks(
     verifying_key: &[u8; 32],
     expected_request_id: &str,
     expected_grant_id: &str,
+    expected_model: &str,
     bundle: &AttestationBundleV1,
     expected_envelope_sha256: Option<&str>,
 ) -> Result<(), RequestClientError> {
@@ -1084,6 +1791,16 @@ pub(crate) fn verify_receipt_checks(
     if receipt.grant_id != expected_grant_id {
         return Err(RequestClientError::ReceiptVerificationFailed(
             "receipt grant_id does not match OAGS grant",
+        ));
+    }
+    if receipt.model_id != expected_model {
+        return Err(RequestClientError::ReceiptVerificationFailed(
+            "receipt model_id does not match requested model",
+        ));
+    }
+    if receipt.model_id != bundle.model_id {
+        return Err(RequestClientError::ReceiptVerificationFailed(
+            "receipt model_id does not match attestation bundle model_id",
         ));
     }
     if receipt.assurance_tier != bundle.assurance_tier {
@@ -1123,7 +1840,19 @@ fn parse_receipt_header(headers: &HeaderMap) -> Result<InferenceReceiptV1, Reque
     let raw = headers
         .get(RECEIPT_HEADER)
         .ok_or(RequestClientError::MissingReceipt)?;
-    let receipt: InferenceReceiptV1 = parse_json_no_duplicate_keys(raw.as_bytes())?;
+    let raw_str = raw
+        .to_str()
+        .map_err(|_| RequestClientError::InvalidResponseHeader(RECEIPT_HEADER))?
+        .trim();
+    if raw_str.starts_with('{') {
+        let receipt: InferenceReceiptV1 = parse_json_no_duplicate_keys(raw_str.as_bytes())?;
+        return Ok(receipt);
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(raw_str)
+        .or_else(|_| STANDARD.decode(raw_str))
+        .map_err(|_| RequestClientError::InvalidResponseHeader(RECEIPT_HEADER))?;
+    let receipt: InferenceReceiptV1 = parse_json_no_duplicate_keys(&decoded)?;
     Ok(receipt)
 }
 
@@ -1133,47 +1862,67 @@ fn header_media_type(headers: &HeaderMap) -> Option<String> {
     Some(essence.trim().to_ascii_lowercase())
 }
 
-fn build_service_urls(
+pub(crate) fn validate_base_origin_url(
     raw_url: &str,
-    endpoint: CliEndpoint,
-) -> Result<(String, String), RequestClientError> {
-    let parsed = crate::attest_client::parse_https_url(raw_url)?;
-    if parsed.path != "/.well-known/attestation" {
-        return Err(RequestClientError::InvalidArgument(
-            "--url must be a base https://host[:port] URL without a path",
-        ));
-    }
-    let attest_url = format!("https://{}/.well-known/attestation", parsed.host_header);
-    let request_url = format!("https://{}{}", parsed.host_header, endpoint.path());
-    Ok((attest_url, request_url))
-}
-
-struct LoadedGrant {
-    token: Zeroizing<String>,
-    grant_id: String,
-    min_assurance_tier: AssuranceTier,
-}
-
-fn load_grant(
-    grant_file: Option<&Path>,
-    env_override: Option<&str>,
-) -> Result<LoadedGrant, RequestClientError> {
-    let token = match grant_file {
-        Some(path) => {
-            let bytes = read_file_capped_zeroizing(path, MAX_CLI_FILE_BYTES)?;
-            let raw = std::str::from_utf8(&bytes)
-                .map_err(|_| RequestClientError::InvalidGrant("grant file is not valid UTF-8"))?;
-            Zeroizing::new(raw.trim().to_owned())
+) -> Result<(ParsedHttpsUrl, String), RequestClientError> {
+    let parsed = parse_https_url(raw_url)?;
+    let rest = raw_url
+        .strip_prefix("https://")
+        .ok_or(AttestClientError::NonHttpsUrl)?;
+    if let Some((_, tail)) = rest.split_once('/') {
+        if !tail.is_empty() {
+            return Err(RequestClientError::InvalidArgument(
+                "--url must be a base https://host[:port] URL without a path",
+            ));
         }
-        None => match env_override {
-            Some(val) => Zeroizing::new(val.trim().to_owned()),
-            None => match std::env::var(GRANT_ENV_VAR) {
-                Ok(val) => Zeroizing::new(val.trim().to_owned()),
-                Err(_) => return Err(RequestClientError::MissingGrant),
-            },
-        },
-    };
+    }
+    let origin = format!("https://{}", parsed.host_header);
+    Ok((parsed, origin))
+}
 
+pub(crate) struct LoadedGrant {
+    pub(crate) token: Zeroizing<String>,
+    pub(crate) grant_id: String,
+    pub(crate) audience: String,
+    pub(crate) allowed_models: Vec<String>,
+    pub(crate) min_assurance_tier: AssuranceTier,
+    pub(crate) not_before_unix: u64,
+    pub(crate) expires_at_unix: u64,
+}
+
+impl LoadedGrant {
+    #[must_use]
+    pub(crate) const fn is_currently_valid(&self, now_unix: u64) -> bool {
+        now_unix >= self.not_before_unix && now_unix <= self.expires_at_unix
+    }
+}
+
+impl fmt::Debug for LoadedGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedGrant")
+            .field("token", &"[REDACTED]")
+            .field("grant_id", &self.grant_id)
+            .field("audience", &self.audience)
+            .field("allowed_models", &self.allowed_models)
+            .field("min_assurance_tier", &self.min_assurance_tier)
+            .field("not_before_unix", &self.not_before_unix)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
+}
+
+pub(crate) fn trim_zeroizing_string(raw: Zeroizing<String>) -> Zeroizing<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == raw.len() {
+        raw
+    } else {
+        Zeroizing::new(trimmed.to_owned())
+    }
+}
+
+pub(crate) fn parse_grant_token(
+    token: Zeroizing<String>,
+) -> Result<LoadedGrant, RequestClientError> {
     if token.is_empty() {
         return Err(RequestClientError::InvalidGrant("grant token is empty"));
     }
@@ -1207,8 +1956,34 @@ fn load_grant(
     Ok(LoadedGrant {
         token,
         grant_id: grant.grant_id,
+        audience: grant.audience,
+        allowed_models: grant.allowed_models,
         min_assurance_tier: grant.min_assurance_tier,
+        not_before_unix: grant.not_before_unix,
+        expires_at_unix: grant.expires_at_unix,
     })
+}
+
+fn load_grant(
+    grant_file: Option<&Path>,
+    env_override: Option<&str>,
+) -> Result<LoadedGrant, RequestClientError> {
+    let token = match grant_file {
+        Some(path) => {
+            let bytes = read_file_capped_zeroizing(path, MAX_CLI_FILE_BYTES)?;
+            let raw = std::str::from_utf8(&bytes)
+                .map_err(|_| RequestClientError::InvalidGrant("grant file is not valid UTF-8"))?;
+            Zeroizing::new(raw.trim().to_owned())
+        }
+        None => match env_override {
+            Some(val) => Zeroizing::new(val.trim().to_owned()),
+            None => match std::env::var(GRANT_ENV_VAR) {
+                Ok(val) => trim_zeroizing_string(Zeroizing::new(val)),
+                Err(_) => return Err(RequestClientError::MissingGrant),
+            },
+        },
+    };
+    parse_grant_token(token)
 }
 
 fn read_utf8_capped(path: &Path) -> Result<Zeroizing<String>, RequestClientError> {
@@ -1274,10 +2049,16 @@ fn validate_endpoint_flags(cfg: &RequestConfig<'_>) -> Result<(), RequestClientE
     Ok(())
 }
 
+struct BuiltRequestPayload {
+    body: Zeroizing<Vec<u8>>,
+    model: String,
+    stream: bool,
+}
+
 fn build_request_payload(
     cfg: &RequestConfig<'_>,
     stdin_override: Option<&[u8]>,
-) -> Result<(Zeroizing<Vec<u8>>, bool), RequestClientError> {
+) -> Result<BuiltRequestPayload, RequestClientError> {
     validate_endpoint_flags(cfg)?;
 
     let source_count = [
@@ -1343,11 +2124,12 @@ fn serialize_prompt_request(
     system_prompt: Option<&str>,
     max_tokens: Option<u32>,
     stream: bool,
-) -> Result<(Zeroizing<Vec<u8>>, bool), RequestClientError> {
+) -> Result<BuiltRequestPayload, RequestClientError> {
     let stream_options = stream.then_some(StreamOptionsV1 {
         include_usage: Some(true),
     });
     let max_tokens = max_tokens.map(u64::from);
+    let model_for_payload = model.clone();
 
     let serialized = match endpoint {
         CliEndpoint::Chat => {
@@ -1369,7 +2151,7 @@ fn serialize_prompt_request(
                 name: None,
             });
             let req = ChatCompletionRequestV1 {
-                model,
+                model: model_for_payload,
                 messages,
                 max_tokens,
                 max_completion_tokens: None,
@@ -1389,7 +2171,7 @@ fn serialize_prompt_request(
         }
         CliEndpoint::Completions => {
             let req = CompletionRequestV1 {
-                model,
+                model: model_for_payload,
                 prompt: CompletionPrompt::Single(prompt.to_owned()),
                 max_tokens,
                 stream: stream.then_some(true),
@@ -1402,7 +2184,7 @@ fn serialize_prompt_request(
         }
         CliEndpoint::Embeddings => {
             let req = EmbeddingRequestV1 {
-                model,
+                model: model_for_payload,
                 input: EmbeddingInput::Single(prompt.to_owned()),
                 encoding_format: None,
                 dimensions: None,
@@ -1411,7 +2193,7 @@ fn serialize_prompt_request(
         }
         CliEndpoint::Responses => {
             let req = ResponsesRequestV1 {
-                model,
+                model: model_for_payload,
                 input: ResponsesInputV1::Text(prompt.to_owned()),
                 instructions: system_prompt.map(ToOwned::to_owned),
                 max_output_tokens: max_tokens.and_then(|v| u32::try_from(v).ok()),
@@ -1428,13 +2210,17 @@ fn serialize_prompt_request(
         }
     };
 
-    Ok((Zeroizing::new(serialized), stream))
+    Ok(BuiltRequestPayload {
+        body: Zeroizing::new(serialized),
+        model,
+        stream,
+    })
 }
 
 fn build_body_file_payload(
     cfg: &RequestConfig<'_>,
     body_path: &Path,
-) -> Result<(Zeroizing<Vec<u8>>, bool), RequestClientError> {
+) -> Result<BuiltRequestPayload, RequestClientError> {
     let raw = read_file_capped_zeroizing(body_path, MAX_CLI_FILE_BYTES)?;
     match cfg.endpoint {
         CliEndpoint::Chat => {
@@ -1464,9 +2250,14 @@ fn build_body_file_payload(
                 req.stream = Some(true);
             }
             let stream = req.stream.unwrap_or(false);
+            let model = req.model.clone();
             let out = serde_json::to_vec(&req)
                 .map_err(|err| RequestClientError::Http(err.to_string()))?;
-            Ok((Zeroizing::new(out), stream))
+            Ok(BuiltRequestPayload {
+                body: Zeroizing::new(out),
+                model,
+                stream,
+            })
         }
         CliEndpoint::Completions => {
             let mut req: CompletionRequestV1 = parse_json_no_duplicate_keys(&raw)?;
@@ -1495,9 +2286,14 @@ fn build_body_file_payload(
                 req.stream = Some(true);
             }
             let stream = req.stream.unwrap_or(false);
+            let model = req.model.clone();
             let out = serde_json::to_vec(&req)
                 .map_err(|err| RequestClientError::Http(err.to_string()))?;
-            Ok((Zeroizing::new(out), stream))
+            Ok(BuiltRequestPayload {
+                body: Zeroizing::new(out),
+                model,
+                stream,
+            })
         }
         CliEndpoint::Embeddings => {
             let req: EmbeddingRequestV1 = parse_json_no_duplicate_keys(&raw)?;
@@ -1508,9 +2304,14 @@ fn build_body_file_payload(
                     ));
                 }
             }
+            let model = req.model.clone();
             let out = serde_json::to_vec(&req)
                 .map_err(|err| RequestClientError::Http(err.to_string()))?;
-            Ok((Zeroizing::new(out), false))
+            Ok(BuiltRequestPayload {
+                body: Zeroizing::new(out),
+                model,
+                stream: false,
+            })
         }
         CliEndpoint::Responses => build_responses_body_file_payload(cfg, &raw),
     }
@@ -1519,7 +2320,7 @@ fn build_body_file_payload(
 fn build_responses_body_file_payload(
     cfg: &RequestConfig<'_>,
     raw: &[u8],
-) -> Result<(Zeroizing<Vec<u8>>, bool), RequestClientError> {
+) -> Result<BuiltRequestPayload, RequestClientError> {
     let mut req: ResponsesRequestV1 = parse_json_no_duplicate_keys(raw)?;
     if let Some(model) = cfg.model {
         if req.model != model {
@@ -1546,8 +2347,182 @@ fn build_responses_body_file_payload(
         }
         req.max_output_tokens = Some(mt);
     }
+    let model = req.model.clone();
     let out = serde_json::to_vec(&req).map_err(|err| RequestClientError::Http(err.to_string()))?;
-    Ok((Zeroizing::new(out), false))
+    Ok(BuiltRequestPayload {
+        body: Zeroizing::new(out),
+        model,
+        stream: false,
+    })
+}
+
+struct DerReader<'a>(&'a [u8]);
+
+impl<'a> DerReader<'a> {
+    fn read_tlv(&mut self) -> Option<(u8, &'a [u8])> {
+        let &tag = self.0.first()?;
+        let &len_byte = self.0.get(1)?;
+        let (header_len, content_len) = if len_byte < 0x80 {
+            (2usize, usize::from(len_byte))
+        } else {
+            let n = usize::from(len_byte & 0x7f);
+            if n == 0 || n > 4 {
+                return None;
+            }
+            let len_end = 2usize.checked_add(n)?;
+            let len_slice = self.0.get(2..len_end)?;
+            let mut len = 0usize;
+            for &b in len_slice {
+                len = len.checked_shl(8)?.checked_add(usize::from(b))?;
+            }
+            (len_end, len)
+        };
+        let end = header_len.checked_add(content_len)?;
+        let content = self.0.get(header_len..end)?;
+        self.0 = self.0.get(end..)?;
+        Some((tag, content))
+    }
+}
+
+fn parse_two_digits(bytes: &[u8]) -> Option<u8> {
+    let &a = bytes.first()?;
+    let &b = bytes.get(1)?;
+    if !a.is_ascii_digit() || !b.is_ascii_digit() {
+        return None;
+    }
+    Some(
+        a.saturating_sub(b'0')
+            .saturating_mul(10)
+            .saturating_add(b.saturating_sub(b'0')),
+    )
+}
+
+fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> Option<u64> {
+    let (year, rest) = match tag {
+        0x17 => {
+            if bytes.len() != 13 || bytes.get(12) != Some(&b'Z') {
+                return None;
+            }
+            let yy = parse_two_digits(bytes.get(0..2)?)?;
+            let year = if yy >= 50 {
+                1900_i64.checked_add(i64::from(yy))?
+            } else {
+                2000_i64.checked_add(i64::from(yy))?
+            };
+            (year, bytes.get(2..12)?)
+        }
+        0x18 => {
+            if bytes.len() != 15 || bytes.get(14) != Some(&b'Z') {
+                return None;
+            }
+            let cc = parse_two_digits(bytes.get(0..2)?)?;
+            let yy = parse_two_digits(bytes.get(2..4)?)?;
+            let year = i64::from(cc).checked_mul(100)?.checked_add(i64::from(yy))?;
+            (year, bytes.get(4..14)?)
+        }
+        _ => return None,
+    };
+
+    let month = parse_two_digits(rest.get(0..2)?)?;
+    let day = parse_two_digits(rest.get(2..4)?)?;
+    let hour = parse_two_digits(rest.get(4..6)?)?;
+    let min = parse_two_digits(rest.get(6..8)?)?;
+    let sec = parse_two_digits(rest.get(8..10)?)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+
+    let y = if month <= 2 {
+        year.checked_sub(1)?
+    } else {
+        year
+    };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let m_adj = if m > 2 {
+        m.checked_sub(3)?
+    } else {
+        m.checked_add(9)?
+    };
+    let day_of_year = 153_i64
+        .checked_mul(m_adj)?
+        .checked_add(2)?
+        .div_euclid(5)
+        .checked_add(d)?
+        .checked_sub(1)?;
+    let doe = yoe
+        .checked_mul(365)?
+        .checked_add(yoe.div_euclid(4))?
+        .checked_sub(yoe.div_euclid(100))?
+        .checked_add(day_of_year)?;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)?;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour).checked_mul(3600)?)?
+        .checked_add(i64::from(min).checked_mul(60)?)?
+        .checked_add(i64::from(sec))?;
+    u64::try_from(secs).ok()
+}
+
+pub(crate) fn parse_x509_not_after_unix(der: &[u8]) -> Option<u64> {
+    let mut outer = DerReader(der);
+    let (0x30, cert_seq) = outer.read_tlv()? else {
+        return None;
+    };
+    let mut cert_reader = DerReader(cert_seq);
+    let (0x30, tbs_seq) = cert_reader.read_tlv()? else {
+        return None;
+    };
+    let mut tbs = DerReader(tbs_seq);
+    let (first_tag, _) = tbs.read_tlv()?;
+    if first_tag == 0xA0 {
+        // v3 explicit [0] version tag present; serialNumber follows next.
+        let _serial = tbs.read_tlv()?;
+    }
+    // signature, issuer, validity
+    let _sig = tbs.read_tlv()?;
+    let _issuer = tbs.read_tlv()?;
+    let (0x30, validity_seq) = tbs.read_tlv()? else {
+        return None;
+    };
+    let mut validity = DerReader(validity_seq);
+    let _not_before = validity.read_tlv()?;
+    let (not_after_tag, not_after_bytes) = validity.read_tlv()?;
+    parse_asn1_time_unix(not_after_tag, not_after_bytes)
+}
+
+pub(crate) fn parse_crl_next_update_unix(der: &[u8]) -> Option<u64> {
+    let mut outer = DerReader(der);
+    let (0x30, crl_seq) = outer.read_tlv()? else {
+        return None;
+    };
+    let mut crl_reader = DerReader(crl_seq);
+    let (0x30, tbs_seq) = crl_reader.read_tlv()? else {
+        return None;
+    };
+    let mut tbs = DerReader(tbs_seq);
+    let (first_tag, _) = tbs.read_tlv()?;
+    if first_tag == 0x02 {
+        // Optional version INTEGER present; signature follows next.
+        let _sig = tbs.read_tlv()?;
+    }
+    // issuer, thisUpdate
+    let _issuer = tbs.read_tlv()?;
+    let _this_update = tbs.read_tlv()?;
+    let (next_tag, next_bytes) = tbs.read_tlv()?;
+    parse_asn1_time_unix(next_tag, next_bytes)
+}
+
+fn parse_pcs_next_update_unix_bytes(bytes: &[u8], root_key: &str) -> Option<u64> {
+    let value: serde_json::Value = parse_json_no_duplicate_keys(bytes).ok()?;
+    let next_str = value.get(root_key)?.get("nextUpdate")?.as_str()?;
+    let ts = parse_rfc3339_utc(next_str).ok()?;
+    u64::try_from(ts).ok()
 }
 
 fn decode_bundle_hpke_key_bytes(
@@ -1756,9 +2731,10 @@ mod tests {
 
         cfg.prompt_file = None;
         cfg.system_file = Some(&sys_path);
-        let (bytes, stream) = build_request_payload(&cfg, Some(b"from stdin"))?;
-        assert!(!stream);
-        let parsed: ChatCompletionRequestV1 = parse_json_no_duplicate_keys(&bytes)?;
+        let built = build_request_payload(&cfg, Some(b"from stdin"))?;
+        assert!(!built.stream);
+        assert_eq!(built.model, "meta-llama-3-8b");
+        let parsed: ChatCompletionRequestV1 = parse_json_no_duplicate_keys(&built.body)?;
         assert_eq!(parsed.messages.len(), 2);
 
         cfg.prompt_stdin = false;
@@ -1770,17 +2746,18 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn verify_receipt_checks_rejects_mismatches_and_error_outcomes() -> Result<(), Box<dyn Error>> {
-        let kp = Ed25519Keypair::generate()?;
-        let now = wall_clock_unix()?;
+    fn make_test_bundle(
+        kp: &Ed25519Keypair,
+        model_id: &str,
+        now: u64,
+    ) -> Result<AttestationBundleV1, Box<dyn Error>> {
         let bundle_payload = AttestationBundlePayloadV1 {
             schema_version: ATTESTATION_SCHEMA_VERSION.to_owned(),
             assurance_tier: AssuranceTier::SovereignLocal,
             hardware_tee: "none".to_owned(),
             fips_mode: false,
             weight_verification: WeightVerificationMode::MeasuredLocalDir,
-            model_id: "meta-llama-3-8b".to_owned(),
+            model_id: model_id.to_owned(),
             image_digest: None,
             model_manifest_sha256: "b".repeat(64),
             tls_spki_sha256: "c".repeat(64),
@@ -1792,11 +2769,17 @@ mod tests {
             gpu_attestation: None,
             additional_gpu_attestations: None,
         };
-        let b_sig = sign_attestation(&kp, &bundle_payload)?;
-        let bundle = bundle_payload.into_signed(b_sig);
+        let b_sig = sign_attestation(kp, &bundle_payload)?;
+        Ok(bundle_payload.into_signed(b_sig))
+    }
+
+    #[test]
+    fn verify_receipt_checks_rejects_mismatches_and_error_outcomes() -> Result<(), Box<dyn Error>> {
+        let kp = Ed25519Keypair::generate()?;
+        let now = wall_clock_unix()?;
+        let bundle = make_test_bundle(&kp, "meta-llama-3-8b", now)?;
         let vk = kp.verifying_key_bytes();
         let digest = "d".repeat(64);
-
         let valid = make_receipt(
             &kp,
             "req_1",
@@ -1806,7 +2789,10 @@ mod tests {
             Some(digest.clone()),
             now,
         )?;
-        verify_receipt_checks(&valid, &vk, "req_1", "grt_1", &bundle, Some(&digest))?;
+        let check = |r: &InferenceReceiptV1, req_id: &str, d: &str| {
+            verify_receipt_checks(r, &vk, req_id, "grt_1", "meta-llama-3-8b", &bundle, Some(d))
+        };
+        check(&valid, "req_1", &digest)?;
 
         let usage_unknown = make_receipt(
             &kp,
@@ -1817,14 +2803,7 @@ mod tests {
             Some(digest.clone()),
             now,
         )?;
-        verify_receipt_checks(
-            &usage_unknown,
-            &vk,
-            "req_1",
-            "grt_1",
-            &bundle,
-            Some(&digest),
-        )?;
+        check(&usage_unknown, "req_1", &digest)?;
 
         let err_outcome = make_receipt(
             &kp,
@@ -1836,27 +2815,88 @@ mod tests {
             now,
         )?;
         assert!(matches!(
-            verify_receipt_checks(&err_outcome, &vk, "req_1", "grt_1", &bundle, Some(&digest)),
+            check(&err_outcome, "req_1", &digest),
             Err(RequestClientError::ReceiptVerificationFailed(_))
         ));
 
         let wrong_digest = "e".repeat(64);
         assert!(matches!(
-            verify_receipt_checks(&valid, &vk, "req_1", "grt_1", &bundle, Some(&wrong_digest)),
+            check(&valid, "req_1", &wrong_digest),
             Err(RequestClientError::ReceiptVerificationFailed(_))
         ));
-
         assert!(matches!(
-            verify_receipt_checks(&valid, &vk, "req_other", "grt_1", &bundle, Some(&digest)),
+            check(&valid, "req_other", &digest),
             Err(RequestClientError::ReceiptVerificationFailed(_))
         ));
 
         let mut tampered = valid;
         tampered.prompt_tokens = Some(999);
         assert!(matches!(
-            verify_receipt_checks(&tampered, &vk, "req_1", "grt_1", &bundle, Some(&digest)),
+            check(&tampered, "req_1", &digest),
             Err(RequestClientError::Crypto(CryptoError::SignatureInvalid))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_receipt_checks_rejects_model_id_mismatches() -> Result<(), Box<dyn Error>> {
+        let kp = Ed25519Keypair::generate()?;
+        let now = wall_clock_unix()?;
+        let bundle = make_test_bundle(&kp, "meta-llama-3-8b", now)?;
+        let vk = kp.verifying_key_bytes();
+        let digest = "d".repeat(64);
+        let valid = make_receipt(
+            &kp,
+            "req_1",
+            "grt_1",
+            &bundle,
+            ReceiptOutcome::Succeeded,
+            Some(digest.clone()),
+            now,
+        )?;
+
+        assert!(matches!(
+            verify_receipt_checks(
+                &valid,
+                &vk,
+                "req_1",
+                "grt_1",
+                "other-model",
+                &bundle,
+                Some(&digest)
+            ),
+            Err(RequestClientError::ReceiptVerificationFailed(_))
+        ));
+
+        let other_bundle = make_test_bundle(&kp, "other-model", now)?;
+        assert!(matches!(
+            verify_receipt_checks(
+                &valid,
+                &vk,
+                "req_1",
+                "grt_1",
+                "meta-llama-3-8b",
+                &other_bundle,
+                Some(&digest)
+            ),
+            Err(RequestClientError::ReceiptVerificationFailed(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn x509_and_crl_expiry_parsers_extract_valid_timestamps() -> Result<(), Box<dyn Error>> {
+        let certs = parse_pem_certificates(CA_PEM)?;
+        let ca_der = certs.first().ok_or("missing CA cert")?;
+        let not_after = parse_x509_not_after_unix(ca_der).ok_or("missing notAfter")?;
+        // test-ca-cert.pem expires in 2126 (> 2030).
+        assert!(not_after > 1_893_456_000);
+
+        let crl_pem = include_bytes!("../../ballast-attest/tests/fixtures/amd-ark.crl.pem");
+        let crls = ballast_attest::verify::parse_pem_crls(crl_pem)?;
+        let crl_der = crls.first().ok_or("missing CRL")?;
+        let next_update = parse_crl_next_update_unix(crl_der).ok_or("missing nextUpdate")?;
+        assert!(next_update > 1_700_000_000);
         Ok(())
     }
 

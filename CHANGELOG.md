@@ -5,6 +5,17 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0]
+
+### Added
+- **Local Attested Client Sidecar (`ballast client-proxy`):**
+  - Loopback-only (`127.0.0.1` / `::1`) local HTTP proxy enabling unmodified OpenAI-compatible SDKs to connect to remote `sovereign-local`, `confidential-cpu`, and `confidential-gpu` Ballast servers with remote attestation verification (PKI/CRL/`TeePolicy`), TLS 1.3 SPKI pinning, RFC 9180 HPKE request/response encryption, `X-OAGS-Grant` injection, and strict Ed25519 receipt verification before releasing any response byte.
+  - Enforces mandatory `0o600` `--client-auth-token-file` (constant-time bearer auth on all routes except `GET /healthz`), strict local HTTP boundary checks (`Host` bound-address verification, `Origin`/`CONNECT`/absolute-URI/caller-`X-OAGS-Grant` rejection), bounded connections and header timeouts, delivery-held concurrency permits, single-handshake expiry clamping, serialized re-attestation on grant-audience or pre-send TLS SPKI mismatch, and zeroized I/O buffers.
+  - Refactored `request_client` into reusable `attest_server` and `dispatch_verified_request` primitives and extended `verify_receipt_checks` to verify `receipt.model_id`.
+- **Durable Receipt Ledger Segment Rotation & Multi-Segment Evidence:**
+  - Added `--receipt-segment-max-bytes` (`1 MiB..=60 MiB`, default `32 MiB`) to `ballast serve` with crash-safe atomic `.tmp` + `linkat` rollover, FD-pinned directory operations (`PinnedLedgerDir` via `rustix` `openat`/`linkat`/`unlinkat`/`fsync`), and poison-on-error durability.
+  - Added multi-segment verification (`verify_receipt_ledger_segments_with_checkpoint`) and zero-schema-break multi-segment evidence (`export_evidence_bundle_segments`, `verify_evidence_bundle_segments`) with repeatable `--ledger` flags on `ballast verify-ledger`, `ballast export-evidence`, and `ballast verify-evidence`.
+
 ## [0.8.1]
 
 ### Fixed

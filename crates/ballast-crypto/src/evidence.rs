@@ -17,8 +17,8 @@ use ballast_core::{is_valid_sha256_hex, AssuranceTier};
 use serde::{Deserialize, Serialize};
 
 use crate::ledger::{
-    verify_receipt_ledger_reader_with_checkpoint, LedgerCheckpoint, VerifiedLedgerSummary,
-    MAX_LEDGER_FILE_BYTES, MAX_LEDGER_LINE_BYTES,
+    reject_reserved_ledger_temp_path, LedgerChainVerifier, LedgerCheckpoint, VerifiedLedgerSummary,
+    MAX_LEDGER_FILE_BYTES, MAX_LEDGER_LINE_BYTES, MAX_LEDGER_SEGMENTS,
 };
 use crate::receipt::{parse_verifying_key_base64, verify_attestation};
 use crate::weights::{collect_files, display, open_regular_file, ManifestFolder};
@@ -234,9 +234,28 @@ pub fn export_evidence_bundle(
     checkpoint: &LedgerCheckpoint,
     out_path: &Path,
 ) -> Result<EvidenceBundleV1> {
+    export_evidence_bundle_segments(&[ledger_path], pubkey_base64, checkpoint, out_path)
+}
+
+/// Verifies an ordered multi-segment durable receipt ledger (`0..=N`) once per segment (with zero
+/// TOCTOU) and exports a signed-attestation [`EvidenceBundleV1`] JSON file to `out_path`.
+///
+/// Computes `ledger_sha256` as the streaming SHA-256 over the ordered segment byte streams
+/// concatenated (`sha256(seg0 || seg1 || ... || segN)`), matching [`export_evidence_bundle`]
+/// byte-for-byte for a single-segment ledger.
+///
+/// # Errors
+/// Returns [`CryptoError`] if opening or verifying any segment fails, checkpoint invariants fail,
+/// `model_id` violates public-identifier hygiene, serialization fails, or writing `out_path` fails.
+pub fn export_evidence_bundle_segments(
+    ledger_paths: &[&Path],
+    pubkey_base64: &str,
+    checkpoint: &LedgerCheckpoint,
+    out_path: &Path,
+) -> Result<EvidenceBundleV1> {
     let verifying_key = parse_verifying_key_base64(pubkey_base64)?;
     let (ledger_sha256, ledger_summary, boot_attestation) =
-        verify_and_hash_ledger(ledger_path, pubkey_base64, checkpoint)?;
+        verify_and_hash_ledger_segments(ledger_paths, pubkey_base64, checkpoint)?;
 
     validate_public_model_id(&boot_attestation.model_id)?;
 
@@ -282,17 +301,38 @@ pub fn export_evidence_bundle(
 /// and authenticates all ledger summary, digest, and boot attestation claims against `ledger_path`
 /// and `checkpoint`.
 ///
-/// Opens both files without following symlinks, enforces bounded reads, rejects duplicate JSON keys
-/// and unknown fields, checks `bundle_sha256` in constant time, verifies the verifying key and
-/// `audience_sha256`, re-verifies `boot_attestation`, and streams `ledger_path` through full
-/// hash-chain and Ed25519 receipt verification.
-///
 /// # Errors
 /// Returns [`CryptoError`] on any file, structural, digest, key-binding, signature, or ledger
 /// verification failure.
 pub fn verify_evidence_bundle_file(
     bundle_path: &Path,
     ledger_path: &Path,
+    expected_pubkey_base64: &str,
+    checkpoint: &LedgerCheckpoint,
+) -> Result<EvidenceBundleV1> {
+    verify_evidence_bundle_segments(
+        bundle_path,
+        &[ledger_path],
+        expected_pubkey_base64,
+        checkpoint,
+    )
+}
+
+/// Reads and verifies an exported [`EvidenceBundleV1`] JSON file against `expected_pubkey_base64`,
+/// and authenticates all ledger summary, concatenated segment digest, and boot attestation claims
+/// against ordered `ledger_paths` and `checkpoint`.
+///
+/// Opens the bundle and each segment once without following symlinks, enforces bounded reads,
+/// rejects duplicate JSON keys and unknown fields, checks `bundle_sha256` in constant time,
+/// verifies the verifying key and `audience_sha256`, re-verifies `boot_attestation`, and streams
+/// `ledger_paths` through full multi-segment hash-chain and Ed25519 receipt verification.
+///
+/// # Errors
+/// Returns [`CryptoError`] on any file, structural, digest, key-binding, signature, or ledger
+/// verification failure.
+pub fn verify_evidence_bundle_segments(
+    bundle_path: &Path,
+    ledger_paths: &[&Path],
     expected_pubkey_base64: &str,
     checkpoint: &LedgerCheckpoint,
 ) -> Result<EvidenceBundleV1> {
@@ -379,7 +419,7 @@ pub fn verify_evidence_bundle_file(
     verify_attestation(&expected_vk, &bundle.boot_attestation)?;
 
     let (computed_ledger_sha256, computed_summary, ledger_boot_attestation) =
-        verify_and_hash_ledger(ledger_path, expected_pubkey_base64, checkpoint)?;
+        verify_and_hash_ledger_segments(ledger_paths, expected_pubkey_base64, checkpoint)?;
 
     if !constant_time_eq(
         computed_ledger_sha256.as_bytes(),
@@ -403,26 +443,42 @@ pub fn verify_evidence_bundle_file(
     Ok(bundle)
 }
 
-fn verify_and_hash_ledger(
-    ledger_path: &Path,
+fn verify_and_hash_ledger_segments(
+    ledger_paths: &[&Path],
     pubkey_base64: &str,
     checkpoint: &LedgerCheckpoint,
 ) -> Result<(String, EvidenceLedgerSummaryV1, AttestationBundleV1)> {
-    let ledger_file = open_regular_readonly(ledger_path, MAX_LEDGER_FILE_BYTES)?;
-    let mut tee = HashingLine1TeeReader::new(ledger_file);
-
-    let summary =
-        verify_receipt_ledger_reader_with_checkpoint(&mut tee, pubkey_base64, checkpoint)?;
-
-    if tee.first_line_overflow || !tee.saw_first_newline {
-        return Err(CryptoError::Ledger(
-            "line 1 boot attestation bundle exceeds bounds or lacks newline",
-        ));
+    if ledger_paths.is_empty() {
+        return Err(CryptoError::Ledger("no ledger segments provided"));
+    }
+    if ledger_paths.len() > MAX_LEDGER_SEGMENTS {
+        return Err(CryptoError::Ledger("too many ledger segments"));
     }
 
-    let boot_attestation: AttestationBundleV1 = parse_json_no_duplicate_keys(&tee.first_line)
+    let mut verifier = LedgerChainVerifier::new(pubkey_base64)?;
+    let mut hasher = Context::new(&SHA256);
+    let mut first_line: Option<Vec<u8>> = None;
+
+    for (idx, path) in ledger_paths.iter().enumerate() {
+        reject_reserved_ledger_temp_path(path)?;
+        let ledger_file = open_regular_readonly(path, MAX_LEDGER_FILE_BYTES)?;
+        let mut tee = HashingSegmentTeeReader::new(ledger_file, &mut hasher, idx == 0);
+        verifier.verify_segment(&mut tee)?;
+        if idx == 0 {
+            if tee.first_line_overflow || !tee.saw_first_newline {
+                return Err(CryptoError::Ledger(
+                    "line 1 boot attestation bundle exceeds bounds or lacks newline",
+                ));
+            }
+            first_line = Some(tee.first_line);
+        }
+    }
+
+    let summary = verifier.finish(checkpoint)?;
+    let boot_line = first_line.ok_or(CryptoError::Ledger("ledger is empty"))?;
+    let boot_attestation: AttestationBundleV1 = parse_json_no_duplicate_keys(&boot_line)
         .map_err(|_| CryptoError::Ledger("line 1 is not a valid boot attestation bundle"))?;
-    let ledger_sha256 = tee.finish_sha256_hex();
+    let ledger_sha256 = hex::encode(fixed::<32>(hasher.finish().as_ref()));
 
     Ok((
         ledger_sha256,
@@ -623,32 +679,30 @@ fn write_exclusive_0600(out_path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Streams a ledger file once while computing its SHA-256 and capturing line 1.
-struct HashingLine1TeeReader<R> {
+/// Streams one ledger segment while updating a shared SHA-256 context and optionally capturing line 1.
+struct HashingSegmentTeeReader<'a, R> {
     inner: R,
-    hasher: Context,
+    hasher: &'a mut Context,
+    capture_first_line: bool,
     first_line: Vec<u8>,
     saw_first_newline: bool,
     first_line_overflow: bool,
 }
 
-impl<R: Read> HashingLine1TeeReader<R> {
-    fn new(inner: R) -> Self {
+impl<'a, R: Read> HashingSegmentTeeReader<'a, R> {
+    fn new(inner: R, hasher: &'a mut Context, capture_first_line: bool) -> Self {
         Self {
             inner,
-            hasher: Context::new(&SHA256),
+            hasher,
+            capture_first_line,
             first_line: Vec::new(),
             saw_first_newline: false,
             first_line_overflow: false,
         }
     }
-
-    fn finish_sha256_hex(self) -> String {
-        hex::encode(fixed::<32>(self.hasher.finish().as_ref()))
-    }
 }
 
-impl<R: Read> Read for HashingLine1TeeReader<R> {
+impl<R: Read> Read for HashingSegmentTeeReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n == 0 {
@@ -659,7 +713,7 @@ impl<R: Read> Read for HashingLine1TeeReader<R> {
             .ok_or_else(|| std::io::Error::other("short read slice"))?;
         self.hasher.update(slice);
 
-        if !self.saw_first_newline && !self.first_line_overflow {
+        if self.capture_first_line && !self.saw_first_newline && !self.first_line_overflow {
             if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
                 let head = slice
                     .get(..pos)
@@ -1582,6 +1636,206 @@ mod tests {
         assert_eq!(
             compute_weight_manifest_with_cap(&weights_dir, 12)?.total_bytes,
             12
+        );
+        Ok(())
+    }
+
+    struct MultiSegmentFixture {
+        seg_paths: Vec<std::path::PathBuf>,
+        concatenated: Vec<u8>,
+        head: Option<String>,
+        boot: AttestationBundleV1,
+        boot_line: Vec<u8>,
+    }
+
+    fn write_three_segment_ledger_fixture(
+        dir: &Path,
+        kp: &Ed25519Keypair,
+    ) -> std::result::Result<MultiSegmentFixture, Box<dyn Error>> {
+        let boot = sample_boot_bundle(kp)?;
+        let boot_line = serde_json::to_vec(&boot)?;
+
+        let mut prev: Option<String> = None;
+        let mut seg_paths = Vec::new();
+        let mut concatenated = Vec::new();
+        for seg_idx in 0usize..3usize {
+            let mut segment_bytes = Vec::new();
+            segment_bytes.extend_from_slice(&boot_line);
+            segment_bytes.push(b'\n');
+            for offset in 1u64..=2u64 {
+                let seq = u64::try_from(seg_idx)?
+                    .saturating_mul(2)
+                    .saturating_add(offset);
+                let receipt = sample_receipt(kp, seq, prev.clone())?;
+                let line = serde_json::to_vec(&receipt)?;
+                prev = Some(sha256_hex(&line));
+                segment_bytes.extend_from_slice(&line);
+                segment_bytes.push(b'\n');
+            }
+            concatenated.extend_from_slice(&segment_bytes);
+            let path = if seg_idx == 0 {
+                dir.join("receipts.jsonl")
+            } else {
+                dir.join(format!("receipts.seg-{seg_idx:06}.jsonl"))
+            };
+            fs::write(&path, &segment_bytes)?;
+            seg_paths.push(path);
+        }
+        Ok(MultiSegmentFixture {
+            seg_paths,
+            concatenated,
+            head: prev,
+            boot,
+            boot_line,
+        })
+    }
+
+    #[test]
+    fn multi_segment_evidence_roundtrips_and_rejects_tampering(
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let kp = Ed25519Keypair::generate()?;
+        let pubkey = kp.verifying_key_base64();
+        let fixture = write_three_segment_ledger_fixture(tmp.path(), &kp)?;
+
+        let seg0 = fixture.seg_paths.first().ok_or("seg0")?.as_path();
+        let seg1 = fixture.seg_paths.get(1).ok_or("seg1")?.as_path();
+        let seg2 = fixture.seg_paths.get(2).ok_or("seg2")?.as_path();
+
+        let checkpoint = LedgerCheckpoint {
+            expected_min_seq: Some(6),
+            expected_head_sha256: fixture.head.clone(),
+        };
+        let out_path = tmp.path().join("multi-evidence.json");
+        let exported =
+            export_evidence_bundle_segments(&[seg0, seg1, seg2], &pubkey, &checkpoint, &out_path)?;
+
+        assert_eq!(exported.ledger_sha256, sha256_hex(&fixture.concatenated));
+        assert_eq!(exported.ledger_summary.receipt_count, 6);
+        assert_eq!(exported.ledger_summary.last_seq, 6);
+        assert_eq!(exported.ledger_summary.head_sha256, fixture.head);
+        assert_no_temp_files(tmp.path())?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&out_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let verified =
+            verify_evidence_bundle_segments(&out_path, &[seg0, seg1, seg2], &pubkey, &checkpoint)?;
+        assert_eq!(verified, exported);
+
+        // Missing middle, removed final (with/without checkpoint), and swapped order fail closed.
+        for bad_order in [
+            &[seg0, seg2][..],
+            &[seg0, seg1][..],
+            &[seg0, seg2, seg1][..],
+        ] {
+            assert!(verify_evidence_bundle_segments(
+                &out_path,
+                bad_order,
+                &pubkey,
+                &LedgerCheckpoint::default(),
+            )
+            .is_err());
+        }
+        assert!(
+            verify_evidence_bundle_segments(&out_path, &[seg0, seg1], &pubkey, &checkpoint)
+                .is_err()
+        );
+
+        // Forged segment-1 boot line fails closed on both export and verify.
+        let mut forged_boot_payload = fixture.boot.payload();
+        forged_boot_payload.nonce = "e".repeat(32);
+        let forged_sig = sign_attestation(&kp, &forged_boot_payload)?;
+        let forged_boot = forged_boot_payload.into_signed(forged_sig);
+        let seg1_raw = fs::read(seg1)?;
+        let seg1_rest = seg1_raw
+            .get(fixture.boot_line.len().saturating_add(1)..)
+            .ok_or("seg1 body")?;
+        let mut forged_seg1 = serde_json::to_vec(&forged_boot)?;
+        forged_seg1.push(b'\n');
+        forged_seg1.extend_from_slice(seg1_rest);
+        let forged_seg1_path = tmp.path().join("forged.seg-000001.jsonl");
+        fs::write(&forged_seg1_path, forged_seg1)?;
+
+        let forged_out = tmp.path().join("forged-evidence.json");
+        assert!(export_evidence_bundle_segments(
+            &[seg0, &forged_seg1_path, seg2],
+            &pubkey,
+            &LedgerCheckpoint::default(),
+            &forged_out,
+        )
+        .is_err());
+        assert!(!forged_out.exists());
+        assert!(verify_evidence_bundle_segments(
+            &out_path,
+            &[seg0, &forged_seg1_path, seg2],
+            &pubkey,
+            &checkpoint,
+        )
+        .is_err());
+
+        // Empty segment list fails closed.
+        let empty_out = tmp.path().join("empty-evidence.json");
+        assert!(export_evidence_bundle_segments(
+            &[],
+            &pubkey,
+            &LedgerCheckpoint::default(),
+            &empty_out,
+        )
+        .is_err());
+        assert!(!empty_out.exists());
+
+        assert_no_temp_files(tmp.path())?;
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_rejects_complete_signed_reserved_tmp_segment(
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let kp = Ed25519Keypair::generate()?;
+        let pubkey = kp.verifying_key_base64();
+        let fixture = write_three_segment_ledger_fixture(tmp.path(), &kp)?;
+
+        let seg0 = fixture.seg_paths.first().ok_or("seg0")?.as_path();
+        let seg1 = fixture.seg_paths.get(1).ok_or("seg1")?.as_path();
+        let seg2 = fixture.seg_paths.get(2).ok_or("seg2")?.as_path();
+
+        let cp = LedgerCheckpoint {
+            expected_min_seq: Some(6),
+            expected_head_sha256: fixture.head.clone(),
+        };
+        let valid_out = tmp.path().join("valid-evidence.json");
+        export_evidence_bundle_segments(&[seg0, seg1, seg2], &pubkey, &cp, &valid_out)?;
+
+        let reserved_tmp = tmp
+            .path()
+            .join(".receipts-1700000000-0123456789abcdef.seg-000001.tmp");
+        fs::copy(seg1, &reserved_tmp)?;
+
+        let tmp_export_out = tmp.path().join("tmp-evidence.json");
+        assert_eq!(
+            export_evidence_bundle_segments(
+                &[seg0, &reserved_tmp, seg2],
+                &pubkey,
+                &cp,
+                &tmp_export_out,
+            ),
+            Err(CryptoError::Ledger(
+                "refusing reserved rollover temporary file as ledger segment"
+            ))
+        );
+        assert!(!tmp_export_out.exists());
+
+        assert_eq!(
+            verify_evidence_bundle_segments(&valid_out, &[seg0, &reserved_tmp, seg2], &pubkey, &cp),
+            Err(CryptoError::Ledger(
+                "refusing reserved rollover temporary file as ledger segment"
+            ))
         );
         Ok(())
     }

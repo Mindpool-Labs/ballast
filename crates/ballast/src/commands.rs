@@ -6,11 +6,15 @@ use crate::attest_client::{
     fetch_and_verify_attestation_with_options, load_offline_pki_config, read_file_capped,
     AttestClientError, AttestVerifyOptions, PkiCliInputs, MAX_CLI_FILE_BYTES,
 };
-use crate::request_client::{execute_request, CliEndpoint, RequestClientError, RequestConfig};
+use crate::client_proxy::{ClientProxyConfig, ClientProxyError};
+use crate::request_client::{
+    execute_request, AttestCollateralBytes, CliEndpoint, RequestClientError, RequestConfig,
+};
 #[cfg(unix)]
 use crate::supervisor::{self, ShutdownSignals, SpawnPlan};
 use ballast_attest::{
-    AttestError, OfflinePkiConfig, RevocationPolicy, TcbCollateralPolicy, DEFAULT_MAX_CONCURRENCY,
+    AttestError, OfflinePkiConfig, PcsInputs, PemInputs, RevocationPolicy, TcbCollateralPolicy,
+    TeePolicy, DEFAULT_MAX_CONCURRENCY,
 };
 use ballast_core::endpoint::{BackendEndpoint, EndpointError};
 use ballast_core::schema::{
@@ -20,9 +24,9 @@ use ballast_core::schema::{
 use ballast_core::secrets::SecretBytes;
 use ballast_core::{AssuranceTier, BackendKind};
 use ballast_crypto::evidence::{
-    compute_weight_manifest, export_evidence_bundle, verify_evidence_bundle_file,
+    compute_weight_manifest, export_evidence_bundle_segments, verify_evidence_bundle_segments,
 };
-use ballast_crypto::ledger::{verify_receipt_ledger_file_with_checkpoint, LedgerCheckpoint};
+use ballast_crypto::ledger::{verify_receipt_ledger_segments_with_checkpoint, LedgerCheckpoint};
 use ballast_crypto::receipt::{parse_verifying_key_base64, verify_receipt, Ed25519Keypair};
 use ballast_crypto::weights::verify_weights_path;
 use ballast_crypto::CryptoError;
@@ -155,9 +159,11 @@ pub struct VerifyReceiptArgs {
 /// Arguments for `ballast verify-ledger`.
 #[derive(Debug, Args)]
 pub struct VerifyLedgerArgs {
-    /// Path to durable JSONL receipt ledger (`receipts-<boot>-<key>.jsonl`).
-    #[arg(long)]
-    pub ledger: PathBuf,
+    /// Ordered path(s) to durable JSONL receipt ledger segment(s) (`segment 0`, `segment 1`, ...).
+    /// Repeat `--ledger` for rotated segments. Without `--expected-min-seq` or
+    /// `--expected-head-sha256`, verification proves a valid prefix only.
+    #[arg(long = "ledger", required = true)]
+    pub ledger: Vec<PathBuf>,
     /// Standard base64-encoded 32-byte `Ed25519` verifying key.
     #[arg(long)]
     pub pubkey: String,
@@ -172,9 +178,11 @@ pub struct VerifyLedgerArgs {
 /// Arguments for `ballast export-evidence`.
 #[derive(Debug, Args)]
 pub struct ExportEvidenceArgs {
-    /// Path to durable JSONL receipt ledger (`receipts-<boot>-<key>.jsonl`).
-    #[arg(long)]
-    pub ledger: PathBuf,
+    /// Ordered path(s) to durable JSONL receipt ledger segment(s) (`segment 0`, `segment 1`, ...).
+    /// Repeat `--ledger` for rotated segments. Without `--expected-min-seq` or
+    /// `--expected-head-sha256`, verification proves a valid prefix only.
+    #[arg(long = "ledger", required = true)]
+    pub ledger: Vec<PathBuf>,
     /// Standard base64-encoded 32-byte `Ed25519` verifying key.
     #[arg(long)]
     pub pubkey: String,
@@ -195,9 +203,11 @@ pub struct VerifyEvidenceArgs {
     /// Path to compliance evidence bundle JSON (`ballast.evidence-bundle.v1`).
     #[arg(long)]
     pub bundle: PathBuf,
-    /// Path to the original durable JSONL receipt ledger (`receipts-<boot>-<key>.jsonl`) to re-verify.
-    #[arg(long)]
-    pub ledger: PathBuf,
+    /// Ordered path(s) to the original durable JSONL receipt ledger segment(s) to re-verify.
+    /// Repeat `--ledger` for rotated segments. Without `--expected-min-seq` or
+    /// `--expected-head-sha256`, verification proves a valid prefix only.
+    #[arg(long = "ledger", required = true)]
+    pub ledger: Vec<PathBuf>,
     /// Standard base64-encoded 32-byte `Ed25519` verifying key.
     #[arg(long)]
     pub pubkey: String,
@@ -337,6 +347,37 @@ pub struct ChatArgs {
     pub common: RequestCommonArgs,
 }
 
+/// Arguments for `ballast client-proxy`.
+#[derive(Debug, Args)]
+pub struct ClientProxyArgs {
+    /// Loopback socket address for the local HTTP proxy (`127.0.0.1:<port>` or `[::1]:<port>`).
+    #[arg(long)]
+    pub listen: SocketAddr,
+    /// Base `https://` origin of the remote Ballast server (no userinfo, query, fragment, or subpath).
+    #[arg(long)]
+    pub upstream_url: String,
+    /// Path to a `0o600` regular file owned by effective UID containing the 32-256 byte local bearer token.
+    #[arg(long)]
+    pub client_auth_token_file: PathBuf,
+    /// Optional path to a `0o600` regular file containing the `X-OAGS-Grant` envelope (falls back to `BALLAST_OAGS_GRANT`).
+    #[arg(long)]
+    pub grant_file: Option<PathBuf>,
+    /// Explicitly opt into plaintext HTTP body mode (permitted ONLY on `sovereign-local`).
+    #[arg(long, default_value_t = false)]
+    pub plaintext: bool,
+    /// Request and response timeout in seconds (1..=3600, default 600).
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub timeout_secs: u64,
+    /// Attestation cache refresh interval in seconds (30..=900, default 300).
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(30..=900))]
+    pub attest_refresh_secs: u64,
+    /// Maximum concurrent in-flight inference requests (1..=256, default 32).
+    #[arg(long, default_value_t = 32)]
+    pub max_concurrency: usize,
+    #[command(flatten)]
+    pub verify: AttestVerificationFlags,
+}
+
 /// Arguments for `ballast serve`.
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
@@ -418,6 +459,9 @@ pub struct ServeArgs {
     /// Optional directory for durable fsynced JSONL receipt logs.
     #[arg(long)]
     pub receipt_log_dir: Option<PathBuf>,
+    /// Maximum byte size per receipt ledger segment before atomic rollover (`1 MiB..=60 MiB`).
+    #[arg(long, default_value_t = ProxyConfig::DEFAULT_RECEIPT_SEGMENT_MAX_BYTES)]
+    pub receipt_segment_max_bytes: u64,
     /// Optional `https://` URL for content-free OIPS locality signal export.
     #[arg(long)]
     pub oips_export_url: Option<String>,
@@ -514,6 +558,8 @@ pub enum CliError {
     AttestClient(#[from] AttestClientError),
     #[error("request client error: {0}")]
     RequestClient(#[from] RequestClientError),
+    #[error("client-proxy error: {0}")]
+    ClientProxy(#[from] ClientProxyError),
     #[error("proxy error: {0}")]
     Proxy(#[from] ProxyError),
     #[cfg(unix)]
@@ -678,8 +724,12 @@ pub fn run_verify_ledger(args: &VerifyLedgerArgs) -> Result<(), CliError> {
         expected_min_seq: args.expected_min_seq,
         expected_head_sha256: args.expected_head_sha256.clone(),
     };
-    let summary =
-        verify_receipt_ledger_file_with_checkpoint(&args.ledger, args.pubkey.trim(), &checkpoint)?;
+    let ledger_paths: Vec<&Path> = args.ledger.iter().map(PathBuf::as_path).collect();
+    let summary = verify_receipt_ledger_segments_with_checkpoint(
+        &ledger_paths,
+        args.pubkey.trim(),
+        &checkpoint,
+    )?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
@@ -694,7 +744,9 @@ pub fn run_export_evidence(args: &ExportEvidenceArgs) -> Result<(), CliError> {
         expected_min_seq: args.expected_min_seq,
         expected_head_sha256: args.expected_head_sha256.clone(),
     };
-    let bundle = export_evidence_bundle(&args.ledger, args.pubkey.trim(), &checkpoint, &args.out)?;
+    let ledger_paths: Vec<&Path> = args.ledger.iter().map(PathBuf::as_path).collect();
+    let bundle =
+        export_evidence_bundle_segments(&ledger_paths, args.pubkey.trim(), &checkpoint, &args.out)?;
     println!("{}", serde_json::to_string_pretty(&bundle)?);
     Ok(())
 }
@@ -709,8 +761,13 @@ pub fn run_verify_evidence(args: &VerifyEvidenceArgs) -> Result<(), CliError> {
         expected_min_seq: args.expected_min_seq,
         expected_head_sha256: args.expected_head_sha256.clone(),
     };
-    let bundle =
-        verify_evidence_bundle_file(&args.bundle, &args.ledger, args.pubkey.trim(), &checkpoint)?;
+    let ledger_paths: Vec<&Path> = args.ledger.iter().map(PathBuf::as_path).collect();
+    let bundle = verify_evidence_bundle_segments(
+        &args.bundle,
+        &ledger_paths,
+        args.pubkey.trim(),
+        &checkpoint,
+    )?;
     println!("{}", serde_json::to_string_pretty(&bundle)?);
     Ok(())
 }
@@ -851,6 +908,170 @@ async fn run_request_common(
     };
     execute_request(&cfg).await?;
     Ok(())
+}
+
+/// Runs `ballast client-proxy`: attests the remote Ballast server, binds a loopback-only
+/// OpenAI-compatible HTTP sidecar, and serves until Ctrl-C (SIGINT) or SIGTERM.
+///
+/// # Errors
+/// Returns [`CliError`] if startup validation, initial attestation, listener bind, or runtime fails.
+pub async fn run_client_proxy(args: &ClientProxyArgs) -> Result<(), CliError> {
+    let mut signals = ShutdownSignals::register()?;
+    let (attest_options, collateral, revocation_unevaluated, tcb_unevaluated) =
+        load_client_proxy_attest_inputs(&args.verify, !args.plaintext)?;
+    if revocation_unevaluated {
+        tracing::warn!("revocation: unevaluated");
+        eprintln!("revocation: unevaluated");
+    }
+    if tcb_unevaluated {
+        tracing::warn!("tcb: unevaluated");
+        eprintln!("tcb: unevaluated");
+    }
+    let cfg = ClientProxyConfig {
+        listen: args.listen,
+        upstream_url: args.upstream_url.clone(),
+        client_auth_token_file: args.client_auth_token_file.clone(),
+        grant_file: args.grant_file.clone(),
+        grant_env_override: None,
+        plaintext: args.plaintext,
+        timeout_secs: args.timeout_secs,
+        attest_refresh_secs: args.attest_refresh_secs,
+        max_concurrency: args.max_concurrency,
+        nonce: args.verify.nonce.clone(),
+        pin_spki: args.verify.pin_spki.clone(),
+        require_hpke_flag: args.verify.require_hpke,
+        attest_options,
+        collateral,
+    };
+    crate::client_proxy::run_client_proxy(cfg, async move { signals.recv().await }).await?;
+    Ok(())
+}
+
+fn read_optional_attest_bytes(path: Option<&Path>) -> Result<Option<Vec<u8>>, CliError> {
+    match path {
+        Some(p) => read_file_capped(p, MAX_CLI_FILE_BYTES)
+            .map(Some)
+            .map_err(|err| AttestClientError::PkiInputIo(err.to_string()).into()),
+        None => Ok(None),
+    }
+}
+
+fn validate_pki_flag_conflicts(flags: &AttestVerificationFlags) -> Result<bool, CliError> {
+    if flags.crl_pem.is_some() && flags.accept_unevaluated_revocation {
+        return Err(AttestError::InvalidConfig(
+            "--accept-unevaluated-revocation conflicts with --crl-pem".to_owned(),
+        )
+        .into());
+    }
+    let pcs_count = [
+        flags.intel_tcb_info_json.is_some(),
+        flags.intel_qe_identity_json.is_some(),
+        flags.intel_tcb_signing_chain_pem.is_some(),
+    ]
+    .into_iter()
+    .filter(|set| *set)
+    .count();
+    if pcs_count > 0 && flags.accept_unevaluated_tcb {
+        return Err(AttestError::InvalidConfig(
+            "--accept-unevaluated-tcb conflicts with the Intel PCS collateral files".to_owned(),
+        )
+        .into());
+    }
+    if pcs_count == 1 || pcs_count == 2 {
+        return Err(AttestError::InvalidConfig(
+            "Intel PCS collateral is partial: provide all three of --intel-tcb-info-json, --intel-qe-identity-json, and --intel-tcb-signing-chain-pem".to_owned(),
+        )
+        .into());
+    }
+    Ok(flags.amd_ark_pem.is_some()
+        || flags.cpu_cert_chain_pem.is_some()
+        || flags.intel_root_pem.is_some()
+        || flags.gpu_root_pem.is_some()
+        || flags.crl_pem.is_some()
+        || pcs_count > 0
+        || flags.policy_file.is_some()
+        || flags.accept_unevaluated_revocation
+        || flags.accept_unevaluated_tcb)
+}
+
+fn load_client_proxy_attest_inputs(
+    flags: &AttestVerificationFlags,
+    require_hpke: bool,
+) -> Result<(AttestVerifyOptions, AttestCollateralBytes, bool, bool), CliError> {
+    let ca_path = flags
+        .ca_cert
+        .as_deref()
+        .ok_or(AttestClientError::MissingCaCert)?;
+    let ca_cert_pem = read_file_capped(ca_path, MAX_CLI_FILE_BYTES)
+        .map_err(|err| AttestClientError::CaCertIo(err.to_string()))?;
+    let any_pki = validate_pki_flag_conflicts(flags)?;
+
+    let (pki_config, pki_cert_pems, tcb_info, qe_identity) = if any_pki {
+        let policy_path = flags.policy_file.as_deref().ok_or_else(|| {
+            AttestError::InvalidConfig(
+                "--policy-file is required when PKI verification is enabled".to_owned(),
+            )
+        })?;
+        let policy_bytes = read_file_capped(policy_path, MAX_CLI_FILE_BYTES)
+            .map_err(|err| AttestClientError::PkiInputIo(err.to_string()))?;
+        let policy: TeePolicy = parse_json_no_duplicate_keys(&policy_bytes)?;
+        let amd_ark = read_optional_attest_bytes(flags.amd_ark_pem.as_deref())?;
+        let cpu_chain = read_optional_attest_bytes(flags.cpu_cert_chain_pem.as_deref())?;
+        let intel_root = read_optional_attest_bytes(flags.intel_root_pem.as_deref())?;
+        let gpu_root = read_optional_attest_bytes(flags.gpu_root_pem.as_deref())?;
+        let crl = read_optional_attest_bytes(flags.crl_pem.as_deref())?;
+        let tcb_info = read_optional_attest_bytes(flags.intel_tcb_info_json.as_deref())?;
+        let qe_identity = read_optional_attest_bytes(flags.intel_qe_identity_json.as_deref())?;
+        let tcb_signing_chain =
+            read_optional_attest_bytes(flags.intel_tcb_signing_chain_pem.as_deref())?;
+
+        let pki = OfflinePkiConfig::from_pem_with_pcs(
+            PemInputs {
+                amd_ark_pem: amd_ark.as_deref(),
+                amd_cpu_chain_pem: cpu_chain.as_deref(),
+                intel_root_pem: intel_root.as_deref(),
+                gpu_root_pem: gpu_root.as_deref(),
+                crl_pem: crl.as_deref(),
+                accept_unevaluated_revocation: flags.accept_unevaluated_revocation,
+            },
+            PcsInputs {
+                tcb_info_json: tcb_info.as_deref(),
+                qe_identity_json: qe_identity.as_deref(),
+                tcb_signing_chain_pem: tcb_signing_chain.as_deref(),
+                accept_unevaluated_tcb: flags.accept_unevaluated_tcb,
+            },
+            policy,
+        )?;
+        let cert_pems = [amd_ark, cpu_chain, intel_root, gpu_root, tcb_signing_chain]
+            .into_iter()
+            .flatten()
+            .collect();
+        (Some(pki), cert_pems, tcb_info, qe_identity)
+    } else {
+        (None, Vec::new(), None, None)
+    };
+
+    let revocation_unevaluated = matches!(
+        pki_config.as_ref().map(OfflinePkiConfig::revocation),
+        Some(RevocationPolicy::Unevaluated)
+    );
+    let tcb_unevaluated = matches!(
+        pki_config.as_ref().and_then(OfflinePkiConfig::tcb),
+        Some(TcbCollateralPolicy::AcceptUnevaluated)
+    );
+    let options = AttestVerifyOptions {
+        require_hpke,
+        require_pki: flags.require_pki,
+        min_tier: flags.min_tier.map(Into::into),
+        pki_config,
+    };
+    let collateral = AttestCollateralBytes {
+        ca_cert_pem,
+        pki_cert_pems,
+        intel_tcb_info_json: tcb_info,
+        intel_qe_identity_json: qe_identity,
+    };
+    Ok((options, collateral, revocation_unevaluated, tcb_unevaluated))
 }
 
 fn build_weight_source(
@@ -1058,6 +1279,7 @@ pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliErr
     proxy_cfg.require_fips = require_fips;
     proxy_cfg.max_concurrency = args.max_concurrency;
     proxy_cfg.receipt_log_dir.clone_from(&args.receipt_log_dir);
+    proxy_cfg.receipt_segment_max_bytes = args.receipt_segment_max_bytes;
     proxy_cfg.oips_export = oips_export;
     proxy_cfg.oags_receipt_export = oags_receipt_export;
     proxy_cfg.embeddings_enabled = args.enable_embeddings;
@@ -1319,6 +1541,7 @@ pub(crate) fn sovereign_local_test_args(
         oags_issuer_pubkey: issuer.verifying_key_base64(),
         max_concurrency: DEFAULT_MAX_CONCURRENCY,
         receipt_log_dir: None,
+        receipt_segment_max_bytes: ProxyConfig::DEFAULT_RECEIPT_SEGMENT_MAX_BYTES,
         oips_export_url: None,
         oips_ca_cert: None,
         oips_pin_spki: None,
@@ -1541,6 +1764,7 @@ mod tests {
             oags_issuer_pubkey: issuer.verifying_key_base64(),
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             receipt_log_dir: None,
+            receipt_segment_max_bytes: ProxyConfig::DEFAULT_RECEIPT_SEGMENT_MAX_BYTES,
             oips_export_url: None,
             oips_ca_cert: None,
             oips_pin_spki: None,
@@ -1675,6 +1899,7 @@ mod tests {
             oags_issuer_pubkey: issuer.verifying_key_base64(),
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             receipt_log_dir: None,
+            receipt_segment_max_bytes: ProxyConfig::DEFAULT_RECEIPT_SEGMENT_MAX_BYTES,
             oips_export_url: None,
             oips_ca_cert: None,
             oips_pin_spki: None,
@@ -1766,6 +1991,7 @@ mod tests {
             oags_issuer_pubkey: issuer_pubkey,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             receipt_log_dir: None,
+            receipt_segment_max_bytes: ProxyConfig::DEFAULT_RECEIPT_SEGMENT_MAX_BYTES,
             oips_export_url: None,
             oips_ca_cert: None,
             oips_pin_spki: None,

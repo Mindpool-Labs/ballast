@@ -11,8 +11,11 @@ use ballast_core::schema::{
     InferenceReceiptPayloadV1, InferenceReceiptV1, ReceiptOutcome, RECEIPT_SCHEMA_VERSION,
 };
 use ballast_crypto::keys::derive_tenant_hmac;
+#[cfg(unix)]
+use ballast_crypto::ledger::PinnedLedgerDir as LedgerDirHandle;
+use ballast_crypto::ledger::{MAX_LEDGER_FILE_BYTES, MAX_LEDGER_LINE_BYTES, MAX_LEDGER_SEGMENTS};
 use ballast_crypto::receipt::sign_receipt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,64 +23,227 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
 use tokio_rustls::rustls::{CipherSuite, SupportedCipherSuite};
 
-/// Append-only receipt file. Every line is fsynced before the response is released.
-///
-/// After any failed write or sync the log is poisoned. A poisoned log refuses every later append,
-/// so a receipt sequence number is never reused on a file of uncertain content.
+#[cfg(not(unix))]
 #[derive(Debug)]
-pub(crate) struct ReceiptLog {
-    file: File,
-    poisoned: bool,
+struct LedgerDirHandle {
+    dir: std::path::PathBuf,
 }
 
-impl ReceiptLog {
-    /// Creates `<dir>/receipts-<boot_unix>-<key_prefix>.jsonl` with mode `0o600`, fsyncs the
-    /// directory so the new name is durable, and writes the boot attestation bundle as line 1.
-    pub(crate) fn create(
-        dir: &Path,
-        boot_unix: u64,
-        audience: &str,
-        boot_bundle_json: &[u8],
-    ) -> Result<Self, ProxyError> {
+#[cfg(not(unix))]
+impl LedgerDirHandle {
+    fn open(dir: &Path) -> Result<Self, ProxyError> {
         let meta = std::fs::symlink_metadata(dir)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(ProxyError::ReceiptLog(
                 "receipt log directory must be a real directory",
             ));
         }
-        let key_prefix = audience.get(..16).unwrap_or(audience);
-        let path = dir.join(format!("receipts-{boot_unix}-{key_prefix}.jsonl"));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(path)?;
-        File::open(dir)?
-            .sync_all()
-            .map_err(|_| ProxyError::ReceiptLog("directory fsync failed"))?;
-        let mut log = Self {
-            file,
-            poisoned: false,
-        };
-        log.append(boot_bundle_json)?;
-        Ok(log)
+        Ok(Self {
+            dir: dir.to_path_buf(),
+        })
     }
 
-    /// Appends one JSON line and calls `sync_data` before returning.
+    fn create_file_0600(&self, name: &str) -> Result<File, std::io::Error> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.dir.join(name))
+    }
+
+    fn exists_nofollow(&self, name: &str) -> Result<bool, std::io::Error> {
+        match std::fs::symlink_metadata(self.dir.join(name)) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn link_at(&self, src_name: &str, dst_name: &str) -> Result<(), std::io::Error> {
+        std::fs::hard_link(self.dir.join(src_name), self.dir.join(dst_name))
+    }
+
+    fn unlink_at(&self, name: &str) -> Result<(), std::io::Error> {
+        std::fs::remove_file(self.dir.join(name))
+    }
+
+    fn fsync(&self) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+}
+
+/// Append-only, segment-rotating receipt log. Every line is fsynced before the response is
+/// released, and segment rollover publishes via an exclusive `0o600` temp file + `linkat`
+/// relative to an FD-pinned directory descriptor (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+/// O_CLOEXEC`).
+///
+/// After any failed write, sync, or rollover the log is poisoned. A poisoned log refuses every
+/// later append, so a receipt sequence number is never reused on a file of uncertain content.
+#[derive(Debug)]
+pub(crate) struct ReceiptLog {
+    dir_fd: LedgerDirHandle,
+    boot_unix: u64,
+    key_prefix: String,
+    boot_bundle_line: Vec<u8>,
+    segment_max_bytes: u64,
+    segment_index: usize,
+    bytes_written: u64,
+    receipts_in_segment: u64,
+    file: File,
+    poisoned: bool,
+}
+
+impl ReceiptLog {
+    /// Creates `<dir>/receipts-<boot_unix>-<key_prefix>.jsonl` with mode `0o600` via an
+    /// FD-pinned directory handle, fsyncs the directory so the new name is durable, and writes
+    /// the boot attestation bundle as line 1.
+    ///
+    /// Enforces `segment_max_bytes >= (boot_bundle_json.len() + 1) + (MAX_LEDGER_LINE_BYTES + 1)`
+    /// and `<= MAX_LEDGER_FILE_BYTES` so every segment can hold line 1 plus at least one
+    /// maximum-sized receipt line including its trailing newline.
+    pub(crate) fn create(
+        dir: &Path,
+        boot_unix: u64,
+        audience: &str,
+        boot_bundle_json: &[u8],
+        segment_max_bytes: u64,
+    ) -> Result<Self, ProxyError> {
+        let boot_line_len = u64::try_from(boot_bundle_json.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(ProxyError::ReceiptLog("boot bundle line length overflow"))?;
+        let max_receipt_line = u64::try_from(MAX_LEDGER_LINE_BYTES)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(ProxyError::ReceiptLog("max ledger line constant overflow"))?;
+        let min_segment_bytes = boot_line_len
+            .checked_add(max_receipt_line)
+            .ok_or(ProxyError::ReceiptLog("segment bound overflow"))?;
+        if segment_max_bytes < min_segment_bytes || segment_max_bytes > MAX_LEDGER_FILE_BYTES {
+            return Err(ProxyError::ReceiptLog(
+                "receipt_segment_max_bytes is smaller than boot bundle plus one max receipt line",
+            ));
+        }
+        Self::create_inner(
+            dir,
+            boot_unix,
+            audience,
+            boot_bundle_json,
+            segment_max_bytes,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_with_small_limit_for_test(
+        dir: &Path,
+        boot_unix: u64,
+        audience: &str,
+        boot_bundle_json: &[u8],
+        segment_max_bytes: u64,
+    ) -> Result<Self, ProxyError> {
+        Self::create_inner(
+            dir,
+            boot_unix,
+            audience,
+            boot_bundle_json,
+            segment_max_bytes,
+        )
+    }
+
+    fn create_inner(
+        dir: &Path,
+        boot_unix: u64,
+        audience: &str,
+        boot_bundle_json: &[u8],
+        segment_max_bytes: u64,
+    ) -> Result<Self, ProxyError> {
+        if boot_bundle_json.is_empty()
+            || boot_bundle_json.len() > MAX_LEDGER_LINE_BYTES
+            || boot_bundle_json.contains(&b'\n')
+            || boot_bundle_json.contains(&b'\r')
+        {
+            return Err(ProxyError::ReceiptLog("boot bundle line is invalid"));
+        }
+        let dir_fd = LedgerDirHandle::open(dir)?;
+        let key_prefix = audience.get(..16).unwrap_or(audience).to_string();
+        let seg0_name = format!("receipts-{boot_unix}-{key_prefix}.jsonl");
+        let mut file = dir_fd.create_file_0600(&seg0_name)?;
+        dir_fd
+            .fsync()
+            .map_err(|_| ProxyError::ReceiptLog("directory fsync failed"))?;
+
+        let cap = boot_bundle_json
+            .len()
+            .checked_add(1)
+            .ok_or(ProxyError::ReceiptLog("boot bundle line length overflow"))?;
+        let mut boot_bundle_line = Vec::with_capacity(cap);
+        boot_bundle_line.extend_from_slice(boot_bundle_json);
+        boot_bundle_line.push(b'\n');
+        let boot_line_len = u64::try_from(boot_bundle_line.len())
+            .map_err(|_| ProxyError::ReceiptLog("boot bundle line length overflow"))?;
+
+        file.write_all(&boot_bundle_line)
+            .map_err(|_| ProxyError::ReceiptLog("boot bundle write failed"))?;
+        file.sync_data()
+            .map_err(|_| ProxyError::ReceiptLog("boot bundle fsync failed"))?;
+
+        Ok(Self {
+            dir_fd,
+            boot_unix,
+            key_prefix,
+            boot_bundle_line,
+            segment_max_bytes,
+            segment_index: 0,
+            bytes_written: boot_line_len,
+            receipts_in_segment: 0,
+            file,
+            poisoned: false,
+        })
+    }
+
+    /// Appends one signed receipt JSON line, rotating atomically to `.seg-<N:06>.jsonl` when
+    /// adding this line would exceed `segment_max_bytes` and the active segment already holds at
+    /// least one receipt.
+    ///
+    /// Note on post-publication errors: if `linkat` succeeds and the subsequent `unlinkat` or
+    /// `dir_fd` `fsync` fails, this returns an error and permanently poisons the log, while the
+    /// newly published segment containing that receipt may already exist on disk.
     ///
     /// # Errors
-    /// Returns [`ProxyError::ReceiptLog`] when the log is already poisoned, or when this write
-    /// or its sync fails. A failure poisons the log.
-    pub(crate) fn append(&mut self, json: &[u8]) -> Result<(), ProxyError> {
+    /// Returns [`ProxyError::ReceiptLog`] when the log is already poisoned, the line is invalid,
+    /// the segment limit is reached, or any write, sync, or rollover step fails. Any failure
+    /// poisons the log.
+    pub(crate) fn append_receipt(&mut self, json: &[u8]) -> Result<(), ProxyError> {
         if self.poisoned {
             return Err(ProxyError::ReceiptLog("receipt log is poisoned"));
         }
-        let mut line = Vec::with_capacity(json.len().saturating_add(1));
+        if json.is_empty()
+            || json.len() > MAX_LEDGER_LINE_BYTES
+            || json.contains(&b'\n')
+            || json.contains(&b'\r')
+        {
+            self.poisoned = true;
+            return Err(ProxyError::ReceiptLog("receipt line is invalid"));
+        }
+        let line_cap = json
+            .len()
+            .checked_add(1)
+            .ok_or(ProxyError::ReceiptLog("receipt line length overflow"))?;
+        let line_len = u64::try_from(line_cap)
+            .map_err(|_| ProxyError::ReceiptLog("receipt line length overflow"))?;
+        let mut line = Vec::with_capacity(line_cap);
         line.extend_from_slice(json);
         line.push(b'\n');
+
+        if self.receipts_in_segment > 0
+            && self.bytes_written.saturating_add(line_len) > self.segment_max_bytes
+        {
+            if let Err(err) = self.rollover_inner(&line, line_len) {
+                self.poisoned = true;
+                return Err(err);
+            }
+            return Ok(());
+        }
+
         let result = self
             .file
             .write_all(&line)
@@ -87,10 +253,113 @@ impl ReceiptLog {
                     .sync_data()
                     .map_err(|_| ProxyError::ReceiptLog("fsync failed"))
             });
-        if result.is_err() {
+        if let Err(err) = result {
             self.poisoned = true;
+            return Err(err);
         }
-        result
+        self.bytes_written = self.bytes_written.saturating_add(line_len);
+        self.receipts_in_segment = self.receipts_in_segment.saturating_add(1);
+        Ok(())
+    }
+
+    /// Performs crash-safe segment rollover relative to the FD-pinned directory handle.
+    ///
+    /// If `link_at` succeeds, `dir_fd.fsync()` is always executed even if `unlink_at` fails. A
+    /// post-publication failure (`unlink_at` or `dir_fd.fsync`) returns an error (and callers
+    /// poison the log), meaning the published segment containing `line` may already exist on disk.
+    fn rollover_inner(&mut self, line: &[u8], line_len: u64) -> Result<(), ProxyError> {
+        self.file
+            .sync_all()
+            .map_err(|_| ProxyError::ReceiptLog("segment fsync failed"))?;
+        let next_index = self
+            .segment_index
+            .checked_add(1)
+            .filter(|&idx| idx < MAX_LEDGER_SEGMENTS)
+            .ok_or(ProxyError::ReceiptLog(
+                "maximum ledger segment count reached",
+            ))?;
+
+        let tmp_name = format!(
+            ".receipts-{}-{}.seg-{next_index:06}.tmp",
+            self.boot_unix, self.key_prefix
+        );
+        let final_name = format!(
+            "receipts-{}-{}.seg-{next_index:06}.jsonl",
+            self.boot_unix, self.key_prefix
+        );
+        match self.dir_fd.exists_nofollow(&final_name) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(ProxyError::ReceiptLog(
+                    "rotated segment destination already exists",
+                ));
+            }
+            Err(_) => {
+                return Err(ProxyError::ReceiptLog(
+                    "rotated segment destination check failed",
+                ));
+            }
+        }
+
+        let mut tmp_file = self
+            .dir_fd
+            .create_file_0600(&tmp_name)
+            .map_err(|_| ProxyError::ReceiptLog("create rotated segment temp file failed"))?;
+
+        if tmp_file
+            .write_all(&self.boot_bundle_line)
+            .and_then(|()| tmp_file.write_all(line))
+            .and_then(|()| tmp_file.sync_all())
+            .is_err()
+        {
+            drop(tmp_file);
+            let _ = self.dir_fd.unlink_at(&tmp_name);
+            return Err(ProxyError::ReceiptLog(
+                "write or fsync rotated segment temp file failed",
+            ));
+        }
+
+        if self.dir_fd.link_at(&tmp_name, &final_name).is_err() {
+            drop(tmp_file);
+            let _ = self.dir_fd.unlink_at(&tmp_name);
+            return Err(ProxyError::ReceiptLog("publish rotated segment failed"));
+        }
+
+        // Once linkat has published final_name, always fsync the directory even if unlinkat fails.
+        let unlink_res = self.dir_fd.unlink_at(&tmp_name);
+        let dir_sync_res = self.dir_fd.fsync();
+        if unlink_res.is_err() {
+            return Err(ProxyError::ReceiptLog(
+                "remove rotated segment temp file failed",
+            ));
+        }
+        if dir_sync_res.is_err() {
+            return Err(ProxyError::ReceiptLog("directory fsync failed"));
+        }
+
+        let boot_len = u64::try_from(self.boot_bundle_line.len())
+            .map_err(|_| ProxyError::ReceiptLog("boot bundle line length overflow"))?;
+        let new_bytes = boot_len
+            .checked_add(line_len)
+            .ok_or(ProxyError::ReceiptLog("segment byte count overflow"))?;
+
+        self.file = tmp_file;
+        self.segment_index = next_index;
+        self.bytes_written = new_bytes;
+        self.receipts_in_segment = 1;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn segment_filename(&self, index: usize) -> String {
+        if index == 0 {
+            format!("receipts-{}-{}.jsonl", self.boot_unix, self.key_prefix)
+        } else {
+            format!(
+                "receipts-{}-{}.seg-{index:06}.jsonl",
+                self.boot_unix, self.key_prefix
+            )
+        }
     }
 }
 
@@ -196,7 +465,7 @@ impl ProxyState {
             }
         };
         if let Some(log) = chain.log.as_mut() {
-            if let Err(err) = log.append(&line) {
+            if let Err(err) = log.append_receipt(&line) {
                 self.metrics.inc_receipt_failed();
                 return Err(err);
             }
@@ -219,6 +488,18 @@ impl ProxyState {
         let mut chain = lock(&self.receipts)?;
         if let Some(log) = chain.log.as_mut() {
             log.poisoned = true;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_receipt_segment_max_bytes_for_test(
+        &self,
+        max_bytes: u64,
+    ) -> Result<(), ProxyError> {
+        let mut chain = lock(&self.receipts)?;
+        if let Some(log) = chain.log.as_mut() {
+            log.segment_max_bytes = max_bytes;
         }
         Ok(())
     }
@@ -540,19 +821,327 @@ mod tests {
         Ok(())
     }
 
+    fn assert_no_tmp_files(dir: &Path) -> Result<(), Box<dyn Error>> {
+        for entry in std::fs::read_dir(dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            assert!(
+                !Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp")),
+                "unexpected leftover temp file: {name}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn failed_append_poisons_the_log_and_later_appends_fail_closed() -> Result<(), Box<dyn Error>> {
         let log_dir = tempfile::tempdir()?;
         let path = log_dir.path().join("readonly.jsonl");
         std::fs::write(&path, b"")?;
         let mut log = ReceiptLog {
+            dir_fd: LedgerDirHandle::open(log_dir.path())?,
+            boot_unix: 1_700_000_000,
+            key_prefix: "0123456789abcdef".to_string(),
+            boot_bundle_line: b"{}\n".to_vec(),
+            segment_max_bytes: 1024,
+            segment_index: 0,
+            bytes_written: 3,
+            receipts_in_segment: 0,
             file: File::open(&path)?,
             poisoned: false,
         };
-        assert!(log.append(b"{\"seq\":1}").is_err());
+        assert!(log.append_receipt(b"{\"seq\":1}").is_err());
         assert!(log.poisoned);
-        assert!(log.append(b"{\"seq\":1}").is_err());
+        assert!(log.append_receipt(b"{\"seq\":1}").is_err());
         assert_eq!(std::fs::read(&path)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_segment_max_bytes_lower_bound_is_enforced() -> Result<(), Box<dyn Error>> {
+        let log_dir = tempfile::tempdir()?;
+        let boot_json = br#"{"boot":"bundle"}"#;
+        let boot_line_len = u64::try_from(boot_json.len())?
+            .checked_add(1)
+            .ok_or("overflow")?;
+        let max_receipt_line_len = u64::try_from(MAX_LEDGER_LINE_BYTES)?
+            .checked_add(1)
+            .ok_or("overflow")?;
+        let min_bytes = boot_line_len
+            .checked_add(max_receipt_line_len)
+            .ok_or("overflow")?;
+
+        let too_small = ReceiptLog::create(
+            log_dir.path(),
+            1_700_000_001,
+            "0123456789abcdef0123456789abcdef",
+            boot_json,
+            min_bytes.saturating_sub(1),
+        );
+        assert!(matches!(too_small, Err(ProxyError::ReceiptLog(_))));
+
+        let exact = ReceiptLog::create(
+            log_dir.path(),
+            1_700_000_002,
+            "0123456789abcdef0123456789abcdef",
+            boot_json,
+            min_bytes,
+        )?;
+        assert_eq!(exact.bytes_written, boot_line_len);
+        assert_no_tmp_files(log_dir.path())?;
+        Ok(())
+    }
+
+    #[test]
+    fn rotates_across_three_or_more_segments_and_verifies_end_to_end() -> Result<(), Box<dyn Error>>
+    {
+        let log_dir = tempfile::tempdir()?;
+        let dir_path = log_dir.path().to_path_buf();
+        let (state, _issuer, _w) = offline_state(BackendKind::Vllm, move |c| {
+            c.receipt_log_dir = Some(dir_path);
+        })?;
+
+        // Issue receipt 1 first to measure exact serialized line sizes, then set a tight segment
+        // cap so every 2 receipts trigger atomic rollover.
+        let r1 = state.issue_receipt(&base(), 10, None, ReceiptOutcome::UsageUnknown, None)?;
+        let r1_len = serde_json::to_vec(&r1)?.len().saturating_add(1);
+        let seg0_path = {
+            let chain = lock(&state.receipts)?;
+            log_dir.path().join(
+                chain
+                    .log
+                    .as_ref()
+                    .ok_or("missing receipt log")?
+                    .segment_filename(0),
+            )
+        };
+        let seg0_boot_len = std::fs::read(&seg0_path)?.len().saturating_sub(r1_len);
+        let tight_cap = u64::try_from(seg0_boot_len.saturating_add(r1_len.saturating_mul(2)))?;
+        state.set_receipt_segment_max_bytes_for_test(tight_cap)?;
+
+        let mut last = r1;
+        for _ in 2..=6 {
+            last = state.issue_receipt(&base(), 10, None, ReceiptOutcome::UsageUnknown, None)?;
+        }
+        assert_eq!(last.seq, 6);
+
+        let (seg_paths, seg_index) = {
+            let chain = lock(&state.receipts)?;
+            let log = chain.log.as_ref().ok_or("missing receipt log")?;
+            let paths = (0..=log.segment_index)
+                .map(|idx| log_dir.path().join(log.segment_filename(idx)))
+                .collect::<Vec<_>>();
+            (paths, log.segment_index)
+        };
+        assert!(seg_index >= 2, "expected >= 3 segments, got {seg_index}");
+        assert_no_tmp_files(log_dir.path())?;
+
+        let seg0_first_line = std::fs::read_to_string(seg_paths.first().ok_or("seg0")?)?
+            .lines()
+            .next()
+            .ok_or("missing seg0 line 1")?
+            .to_string();
+        for p in &seg_paths {
+            let content = std::fs::read_to_string(p)?;
+            assert_eq!(
+                content.lines().next().ok_or("missing line 1")?,
+                seg0_first_line
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(p)?.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+
+        let path_refs = seg_paths
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .collect::<Vec<_>>();
+        let pubkey = state.instance_key.verifying_key_base64();
+        let last_bytes = serde_json::to_vec(&last)?;
+        let expected_head = sha256_hex(&last_bytes)?;
+        let checkpoint = ballast_crypto::ledger::LedgerCheckpoint {
+            expected_min_seq: Some(6),
+            expected_head_sha256: Some(expected_head),
+        };
+        let summary = ballast_crypto::ledger::verify_receipt_ledger_segments_with_checkpoint(
+            &path_refs,
+            &pubkey,
+            &checkpoint,
+        )?;
+        assert_eq!(summary.receipt_count, 6);
+        assert_eq!(summary.last_seq, 6);
+
+        let evidence_out = log_dir.path().join("evidence.json");
+        let exported = ballast_crypto::evidence::export_evidence_bundle_segments(
+            &path_refs,
+            &pubkey,
+            &checkpoint,
+            &evidence_out,
+        )?;
+        let verified = ballast_crypto::evidence::verify_evidence_bundle_segments(
+            &evidence_out,
+            &path_refs,
+            &pubkey,
+            &checkpoint,
+        )?;
+        assert_eq!(verified, exported);
+        assert_no_tmp_files(log_dir.path())?;
+        Ok(())
+    }
+
+    #[test]
+    fn rollover_failure_poisons_log_and_preserves_existing_files() -> Result<(), Box<dyn Error>> {
+        // Case 1: pre-existing destination segment blocks hard_link/linkat publication.
+        let dir1 = tempfile::tempdir()?;
+        let boot = br#"{"boot":"bundle-1"}"#;
+        let receipt = br#"{"seq":1,"data":"aaaaaaaaaaaaaaaaaaaa"}"#;
+        let cap = u64::try_from(
+            boot.len()
+                .saturating_add(1)
+                .saturating_add(receipt.len())
+                .saturating_add(1),
+        )?;
+        let mut log1 = ReceiptLog::create_with_small_limit_for_test(
+            dir1.path(),
+            1_700_000_010,
+            "abcdef0123456789abcdef0123456789",
+            boot,
+            cap,
+        )?;
+        log1.append_receipt(receipt)?;
+        let conflict_seg1 = dir1.path().join(log1.segment_filename(1));
+        std::fs::write(&conflict_seg1, b"existing-seg1")?;
+        assert!(matches!(
+            log1.append_receipt(receipt),
+            Err(ProxyError::ReceiptLog(_))
+        ));
+        assert!(log1.poisoned);
+        assert_eq!(std::fs::read(&conflict_seg1)?, b"existing-seg1");
+        assert_no_tmp_files(dir1.path())?;
+        assert!(matches!(
+            log1.append_receipt(receipt),
+            Err(ProxyError::ReceiptLog("receipt log is poisoned"))
+        ));
+
+        // Case 2: pre-existing leftover .tmp file blocks O_CREAT | O_EXCL temp creation.
+        let dir2 = tempfile::tempdir()?;
+        let mut log2 = ReceiptLog::create_with_small_limit_for_test(
+            dir2.path(),
+            1_700_000_011,
+            "abcdef0123456789abcdef0123456789",
+            boot,
+            cap,
+        )?;
+        log2.append_receipt(receipt)?;
+        let leftover_tmp = dir2
+            .path()
+            .join(".receipts-1700000011-abcdef0123456789.seg-000001.tmp");
+        std::fs::write(&leftover_tmp, b"leftover-tmp")?;
+        assert!(matches!(
+            log2.append_receipt(receipt),
+            Err(ProxyError::ReceiptLog(_))
+        ));
+        assert!(log2.poisoned);
+        assert_eq!(std::fs::read(&leftover_tmp)?, b"leftover-tmp");
+        assert!(!dir2.path().join(log2.segment_filename(1)).exists());
+        assert!(matches!(
+            log2.append_receipt(receipt),
+            Err(ProxyError::ReceiptLog("receipt log is poisoned"))
+        ));
+
+        // Case 3: segment limit reached poisons log.
+        let dir3 = tempfile::tempdir()?;
+        let mut log3 = ReceiptLog::create_with_small_limit_for_test(
+            dir3.path(),
+            1_700_000_012,
+            "abcdef0123456789abcdef0123456789",
+            boot,
+            cap,
+        )?;
+        log3.append_receipt(receipt)?;
+        log3.segment_index = MAX_LEDGER_SEGMENTS.saturating_sub(1);
+        assert!(matches!(
+            log3.append_receipt(receipt),
+            Err(ProxyError::ReceiptLog(
+                "maximum ledger segment count reached"
+            ))
+        ));
+        assert!(log3.poisoned);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollover_survives_directory_rename_via_pinned_dir_fd_and_rejects_writable_dir(
+    ) -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let bad_dir = tmp.path().join("group-writable");
+        std::fs::create_dir(&bad_dir)?;
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o770))?;
+        assert!(ReceiptLog::create_with_small_limit_for_test(
+            &bad_dir,
+            1_700_000_020,
+            "abcdef0123456789abcdef0123456789",
+            br#"{"boot":"bundle"}"#,
+            1024,
+        )
+        .is_err());
+
+        let live_dir = tmp.path().join("live-dir");
+        std::fs::create_dir(&live_dir)?;
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700))?;
+        let dir_for_state = live_dir.clone();
+        let (state, _issuer, _w) = offline_state(BackendKind::Vllm, move |c| {
+            c.receipt_log_dir = Some(dir_for_state);
+        })?;
+
+        let r1 = state.issue_receipt(&base(), 10, None, ReceiptOutcome::UsageUnknown, None)?;
+        let r1_len = serde_json::to_vec(&r1)?.len().saturating_add(1);
+        let (seg0_name, seg1_name, seg0_len) = {
+            let chain = lock(&state.receipts)?;
+            let log = chain.log.as_ref().ok_or("missing receipt log")?;
+            let seg0_name = log.segment_filename(0);
+            let seg1_name = log.segment_filename(1);
+            let len = std::fs::read(live_dir.join(&seg0_name))?.len();
+            (seg0_name, seg1_name, len)
+        };
+        let tight_cap = u64::try_from(seg0_len.saturating_add(r1_len.saturating_sub(1)))?;
+        state.set_receipt_segment_max_bytes_for_test(tight_cap)?;
+
+        // Rename the directory and replace the old path with a decoy directory before rollover.
+        let renamed_dir = tmp.path().join("renamed-dir");
+        std::fs::rename(&live_dir, &renamed_dir)?;
+        std::fs::create_dir(&live_dir)?;
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700))?;
+
+        let r2 = state.issue_receipt(&base(), 10, None, ReceiptOutcome::UsageUnknown, None)?;
+        assert_eq!(r2.seq, 2);
+
+        let renamed_seg0 = renamed_dir.join(&seg0_name);
+        let renamed_seg1 = renamed_dir.join(&seg1_name);
+        assert!(renamed_seg1.exists());
+        assert!(!live_dir.join(&seg1_name).exists());
+        assert_no_tmp_files(&renamed_dir)?;
+
+        let pubkey = state.instance_key.verifying_key_base64();
+        let expected_head = sha256_hex(&serde_json::to_vec(&r2)?)?;
+        let cp = ballast_crypto::ledger::LedgerCheckpoint {
+            expected_min_seq: Some(2),
+            expected_head_sha256: Some(expected_head),
+        };
+        let summary = ballast_crypto::ledger::verify_receipt_ledger_segments_with_checkpoint(
+            &[&renamed_seg0, &renamed_seg1],
+            &pubkey,
+            &cp,
+        )?;
+        assert_eq!(summary.receipt_count, 2);
+        assert_eq!(summary.last_seq, 2);
         Ok(())
     }
 }

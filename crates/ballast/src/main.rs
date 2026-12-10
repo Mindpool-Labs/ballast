@@ -3,6 +3,7 @@
 //! Ballast CLI entrypoint.
 
 mod attest_client;
+mod client_proxy;
 mod commands;
 mod request_client;
 #[cfg(unix)]
@@ -10,11 +11,11 @@ mod supervisor;
 
 use clap::{Parser, Subcommand};
 use commands::{
-    run_attest, run_chat, run_export_evidence, run_hash_weights, run_info, run_keygen, run_request,
-    run_seal_weights, run_serve, run_verify_evidence, run_verify_ledger, run_verify_receipt,
-    run_verify_weights, AttestArgs, ChatArgs, CliError, ExportEvidenceArgs, HashWeightsArgs,
-    KeygenArgs, RequestArgs, SealWeightsArgs, ServeArgs, VerifyEvidenceArgs, VerifyLedgerArgs,
-    VerifyReceiptArgs, VerifyWeightsArgs,
+    run_attest, run_chat, run_client_proxy, run_export_evidence, run_hash_weights, run_info,
+    run_keygen, run_request, run_seal_weights, run_serve, run_verify_evidence, run_verify_ledger,
+    run_verify_receipt, run_verify_weights, AttestArgs, ChatArgs, CliError, ClientProxyArgs,
+    ExportEvidenceArgs, HashWeightsArgs, KeygenArgs, RequestArgs, SealWeightsArgs, ServeArgs,
+    VerifyEvidenceArgs, VerifyLedgerArgs, VerifyReceiptArgs, VerifyWeightsArgs,
 };
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
@@ -56,6 +57,8 @@ enum Commands {
     Request(Box<RequestArgs>),
     /// Convenience alias for `ballast request --endpoint chat`.
     Chat(Box<ChatArgs>),
+    /// Run a loopback-only OpenAI-compatible HTTP sidecar backed by attested TLS 1.3 and HPKE.
+    ClientProxy(Box<ClientProxyArgs>),
     /// Validate startup posture and run the Ballast TLS 1.3 inference proxy.
     Serve(Box<ServeArgs>),
 }
@@ -95,6 +98,7 @@ async fn dispatch(command: Commands) -> Result<(), CliError> {
         Commands::Attest(args) => run_attest(&args).await,
         Commands::Request(args) => run_request(&args).await,
         Commands::Chat(args) => run_chat(&args).await,
+        Commands::ClientProxy(args) => Box::pin(run_client_proxy(&args)).await,
         Commands::Serve(args) => Box::pin(run_serve(&args)).await,
     }
 }

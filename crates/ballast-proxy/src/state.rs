@@ -278,7 +278,13 @@ impl ProxyState {
                 // The boot record is bound to this instance key, so its nonce is the audience.
                 let boot_bundle = attestation.build_bundle(&audience, boot_unix)?;
                 let line = serde_json::to_vec(&boot_bundle)?;
-                Some(ReceiptLog::create(dir, boot_unix, &audience, &line)?)
+                Some(ReceiptLog::create(
+                    dir,
+                    boot_unix,
+                    &audience,
+                    &line,
+                    config.receipt_segment_max_bytes,
+                )?)
             }
             None => None,
         };

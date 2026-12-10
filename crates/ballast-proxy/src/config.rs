@@ -30,6 +30,12 @@ pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_ATTESTATION_CONCURRENCY: usize = 16;
 /// Default deadline for one attestation request.
 pub const DEFAULT_ATTESTATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default maximum byte size of one durable receipt ledger segment (32 MiB).
+pub const DEFAULT_RECEIPT_SEGMENT_MAX_BYTES: u64 = 33_554_432;
+/// Minimum configurable durable receipt ledger segment size (1 MiB).
+pub const MIN_RECEIPT_SEGMENT_MAX_BYTES: u64 = 1_048_576;
+/// Maximum configurable durable receipt ledger segment size (60 MiB, strictly below 64 MiB).
+pub const MAX_RECEIPT_SEGMENT_MAX_BYTES: u64 = 62_914_560;
 
 const MAX_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MODEL_ID_BYTES: usize = 256;
@@ -103,6 +109,8 @@ pub struct ProxyConfig {
     pub upstream_timeout: Duration,
     /// Directory for the durable, fsynced receipt log. `None` disables it.
     pub receipt_log_dir: Option<PathBuf>,
+    /// Maximum byte size per durable receipt ledger segment before atomic rollover.
+    pub receipt_segment_max_bytes: u64,
     /// Local weight directory measured at startup. Used when `weight_source` is `None`.
     pub weights_dir: PathBuf,
     /// Optional expected weight manifest digest (64 lowercase hex). Used when `weight_source` is `None`.
@@ -141,6 +149,13 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
+    /// Default maximum byte size of one durable receipt ledger segment (32 MiB).
+    pub const DEFAULT_RECEIPT_SEGMENT_MAX_BYTES: u64 = DEFAULT_RECEIPT_SEGMENT_MAX_BYTES;
+    /// Minimum configurable durable receipt ledger segment size (1 MiB).
+    pub const MIN_RECEIPT_SEGMENT_MAX_BYTES: u64 = MIN_RECEIPT_SEGMENT_MAX_BYTES;
+    /// Maximum configurable durable receipt ledger segment size (60 MiB).
+    pub const MAX_RECEIPT_SEGMENT_MAX_BYTES: u64 = MAX_RECEIPT_SEGMENT_MAX_BYTES;
+
     /// Builds a `sovereign-local` configuration with the documented defaults.
     #[must_use]
     pub fn sovereign_local(
@@ -166,6 +181,7 @@ impl ProxyConfig {
             template_overhead_fixed: DEFAULT_TEMPLATE_OVERHEAD_FIXED,
             upstream_timeout: DEFAULT_UPSTREAM_TIMEOUT,
             receipt_log_dir: None,
+            receipt_segment_max_bytes: DEFAULT_RECEIPT_SEGMENT_MAX_BYTES,
             weights_dir,
             expected_weights_sha256: None,
             weight_source: None,
@@ -203,6 +219,13 @@ impl ProxyConfig {
         }
         if self.max_grant_ttl_secs == 0 {
             return Err(ProxyError::Config("max_grant_ttl_secs must be non-zero"));
+        }
+        if self.receipt_segment_max_bytes < MIN_RECEIPT_SEGMENT_MAX_BYTES
+            || self.receipt_segment_max_bytes > MAX_RECEIPT_SEGMENT_MAX_BYTES
+        {
+            return Err(ProxyError::Config(
+                "receipt_segment_max_bytes is out of bounds",
+            ));
         }
         if let Some(token) = self.metrics_bearer_token.as_ref() {
             let bytes = token.as_slice();
@@ -555,5 +578,27 @@ mod tests {
             false,
         ));
         assert!(conf_oags_no_fips.validate().is_err());
+    }
+
+    #[test]
+    fn receipt_segment_max_bytes_bounds_are_enforced() {
+        let mut cfg = config(AssuranceTier::SovereignLocal, loopback());
+        assert_eq!(
+            cfg.receipt_segment_max_bytes,
+            DEFAULT_RECEIPT_SEGMENT_MAX_BYTES
+        );
+        assert!(cfg.validate().is_ok());
+
+        cfg.receipt_segment_max_bytes = MIN_RECEIPT_SEGMENT_MAX_BYTES;
+        assert!(cfg.validate().is_ok());
+
+        cfg.receipt_segment_max_bytes = MAX_RECEIPT_SEGMENT_MAX_BYTES;
+        assert!(cfg.validate().is_ok());
+
+        cfg.receipt_segment_max_bytes = MIN_RECEIPT_SEGMENT_MAX_BYTES.saturating_sub(1);
+        assert!(matches!(cfg.validate(), Err(ProxyError::Config(_))));
+
+        cfg.receipt_segment_max_bytes = MAX_RECEIPT_SEGMENT_MAX_BYTES.saturating_add(1);
+        assert!(matches!(cfg.validate(), Err(ProxyError::Config(_))));
     }
 }
