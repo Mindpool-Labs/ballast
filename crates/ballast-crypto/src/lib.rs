@@ -6,6 +6,7 @@
 pub mod error;
 pub mod evidence;
 pub mod hpke;
+pub mod hpke_pq;
 pub mod keys;
 pub mod ledger;
 pub mod receipt;
@@ -22,7 +23,8 @@ mod golden_vectors_tests;
 pub use error::CryptoError;
 pub use tls::{
     read_private_0600_file_zeroizing, read_regular_file_zeroizing, server_config_with_resolver,
-    ReloadableCertResolver, StagedTlsCert, MAX_TLS_PEM_BYTES,
+    server_config_with_resolver_with_pq_policy, tls_kex_summary, PqTlsPolicy,
+    ReloadableCertResolver, StagedTlsCert, TlsKexSummary, MAX_TLS_PEM_BYTES,
 };
 
 /// The 8 small-order torsion points on Ed25519 (weak keys rejected by `is_weak`).

@@ -7,11 +7,11 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::ServerConfig;
+use rustls::{NamedGroup, ServerConfig};
 use zeroize::Zeroizing;
 
 use crate::{constant_time_eq, sha256, CryptoError, Result};
@@ -30,6 +30,67 @@ impl VerifiedFips {
     /// Creates the token after rustls confirmed FIPS mode.
     pub(crate) const fn new() -> Self {
         Self(())
+    }
+}
+
+/// Post-quantum key exchange policy for the TLS 1.3 server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PqTlsPolicy {
+    /// Keep the provider's key exchange groups and offer `X25519MLKEM768` first when present.
+    #[default]
+    PreferPq,
+    /// Accept only `X25519MLKEM768`. Session resumption, tickets, and early data are off.
+    RequirePq,
+}
+
+/// Key exchange group negotiated on a TLS connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsKexSummary {
+    /// IANA TLS group name as spelled by rustls, for example `X25519MLKEM768`.
+    pub group_name: &'static str,
+    /// `true` when the group includes an ML-KEM component.
+    pub is_post_quantum: bool,
+}
+
+/// Returns the negotiated key exchange group, or `None` before the server selects one.
+#[must_use]
+pub fn tls_kex_summary(conn: &rustls::ServerConnection) -> Option<TlsKexSummary> {
+    let group = conn.negotiated_key_exchange_group()?.name();
+    Some(TlsKexSummary {
+        group_name: group.as_str().unwrap_or("unknown"),
+        is_post_quantum: is_post_quantum_group(group),
+    })
+}
+
+const fn is_post_quantum_group(group: NamedGroup) -> bool {
+    matches!(
+        group,
+        NamedGroup::X25519MLKEM768
+            | NamedGroup::secp256r1MLKEM768
+            | NamedGroup::MLKEM512
+            | NamedGroup::MLKEM768
+            | NamedGroup::MLKEM1024
+    )
+}
+
+/// Returns the key exchange groups that `policy` allows from `provider`.
+fn kx_groups_for_policy(
+    provider: &CryptoProvider,
+    policy: PqTlsPolicy,
+) -> Vec<&'static dyn SupportedKxGroup> {
+    match policy {
+        PqTlsPolicy::PreferPq => {
+            let mut groups = provider.kx_groups.clone();
+            if let Some(position) = groups
+                .iter()
+                .position(|group| group.name() == NamedGroup::X25519MLKEM768)
+            {
+                let hybrid = groups.remove(position);
+                groups.insert(0, hybrid);
+            }
+            groups
+        }
+        PqTlsPolicy::RequirePq => vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
     }
 }
 
@@ -219,6 +280,7 @@ pub struct TlsServerConfig {
     fips: Option<VerifiedFips>,
     tls_spki_sha256: String,
     resolver: Arc<ReloadableCertResolver>,
+    pq_policy: PqTlsPolicy,
 }
 
 impl TlsServerConfig {
@@ -251,6 +313,12 @@ impl TlsServerConfig {
     pub fn resolver(&self) -> &Arc<ReloadableCertResolver> {
         &self.resolver
     }
+
+    /// Returns the post-quantum key exchange policy applied to [`Self::config`].
+    #[must_use]
+    pub const fn pq_policy(&self) -> PqTlsPolicy {
+        self.pq_policy
+    }
 }
 
 impl fmt::Debug for TlsServerConfig {
@@ -258,11 +326,13 @@ impl fmt::Debug for TlsServerConfig {
         f.debug_struct("TlsServerConfig")
             .field("fips", &self.fips)
             .field("tls_spki_sha256", &self.tls_spki_sha256)
+            .field("pq_policy", &self.pq_policy)
             .finish_non_exhaustive()
     }
 }
 
-/// Builds a TLS 1.3-only server configuration backed by [`ReloadableCertResolver`].
+/// Builds a TLS 1.3-only server configuration backed by [`ReloadableCertResolver`] under
+/// [`PqTlsPolicy::PreferPq`].
 ///
 /// When `require_fips` is `true`, the call fails unless `ServerConfig::fips()`
 /// reports FIPS mode on the built config.
@@ -274,14 +344,38 @@ pub fn server_config_with_resolver(
     resolver: Arc<ReloadableCertResolver>,
     require_fips: bool,
 ) -> Result<TlsServerConfig> {
-    let provider = Arc::clone(&resolver.provider);
+    server_config_with_resolver_with_pq_policy(resolver, require_fips, PqTlsPolicy::PreferPq)
+}
+
+/// Builds a TLS 1.3-only server configuration backed by [`ReloadableCertResolver`] under
+/// `pq_policy`.
+///
+/// The FIPS check runs on the final config, after key exchange group selection, so a policy
+/// that leaves only non-approved groups cannot pass `require_fips`.
+///
+/// # Errors
+/// Returns [`CryptoError`] when rustls rejects the configuration or `require_fips` is set and
+/// rustls reports FIPS mode inactive.
+pub fn server_config_with_resolver_with_pq_policy(
+    resolver: Arc<ReloadableCertResolver>,
+    require_fips: bool,
+    pq_policy: PqTlsPolicy,
+) -> Result<TlsServerConfig> {
+    let mut provider = (*resolver.provider).clone();
+    provider.kx_groups = kx_groups_for_policy(&provider, pq_policy);
     let cert_resolver: Arc<dyn ResolvesServerCert> =
         Arc::<ReloadableCertResolver>::clone(&resolver);
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| CryptoError::TlsConfig(err.to_string()))?
         .with_no_client_auth()
         .with_cert_resolver(cert_resolver);
+    if pq_policy == PqTlsPolicy::RequirePq {
+        // A resumed session would bypass a fresh hybrid key exchange.
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        config.max_early_data_size = 0;
+    }
 
     let fips = config.fips().then(VerifiedFips::new);
     if require_fips && fips.is_none() {
@@ -293,6 +387,7 @@ pub fn server_config_with_resolver(
         fips,
         tls_spki_sha256,
         resolver,
+        pq_policy,
     })
 }
 
@@ -309,11 +404,26 @@ pub fn build_tls_server_config(
     key_pem: &[u8],
     require_fips: bool,
 ) -> Result<TlsServerConfig> {
+    build_tls_server_config_with_pq_policy(cert_pem, key_pem, require_fips, PqTlsPolicy::PreferPq)
+}
+
+/// Builds a TLS 1.3-only server configuration from PEM certificate chain and key under
+/// `pq_policy`.
+///
+/// # Errors
+/// Returns [`CryptoError`] when PEM parsing fails, rustls rejects the material,
+/// or `require_fips` is set and rustls reports FIPS mode inactive on the final config.
+pub fn build_tls_server_config_with_pq_policy(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    require_fips: bool,
+    pq_policy: PqTlsPolicy,
+) -> Result<TlsServerConfig> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let resolver = Arc::new(ReloadableCertResolver::from_pem(
         cert_pem, key_pem, provider,
     )?);
-    server_config_with_resolver(resolver, require_fips)
+    server_config_with_resolver_with_pq_policy(resolver, require_fips, pq_policy)
 }
 
 /// Reads a regular, non-symlink file capped at `max_bytes` into a zeroizing buffer via a single
@@ -569,6 +679,216 @@ mod tests {
         let mut client = ClientConnection::new(client_cfg, ServerName::try_from("localhost")?)?;
         let mut server = ServerConnection::new(Arc::clone(server_cfg.config()))?;
         assert!(pump_handshake(&mut client, &mut server).is_err());
+        Ok(())
+    }
+
+    fn client_config_with_groups(
+        groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> std::result::Result<Arc<ClientConfig>, Box<dyn Error>> {
+        let mut roots = RootCertStore::empty();
+        for ca in parse_certificates(CA_PEM)? {
+            roots.add(ca)?;
+        }
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = groups;
+        let cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(cfg))
+    }
+
+    /// Runs one full in-memory handshake, including post-handshake tickets.
+    fn connect(
+        client_cfg: &Arc<ClientConfig>,
+        server_cfg: &TlsServerConfig,
+    ) -> std::result::Result<(ClientConnection, ServerConnection), Box<dyn Error>> {
+        let mut client =
+            ClientConnection::new(Arc::clone(client_cfg), ServerName::try_from("localhost")?)?;
+        let mut server = ServerConnection::new(Arc::clone(server_cfg.config()))?;
+        pump_handshake(&mut client, &mut server)?;
+        Ok((client, server))
+    }
+
+    #[test]
+    fn prefer_pq_negotiates_x25519mlkem768_with_default_client(
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        let server_cfg = build_tls_server_config(LEAF_PEM, LEAF_KEY_PEM, false)?;
+        assert_eq!(server_cfg.pq_policy(), PqTlsPolicy::PreferPq);
+        let groups = &server_cfg.config().crypto_provider().kx_groups;
+        assert_eq!(
+            groups.first().map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768)
+        );
+        let (_, server) = connect(&client_config(&[&rustls::version::TLS13])?, &server_cfg)?;
+        assert_eq!(
+            tls_kex_summary(&server),
+            Some(TlsKexSummary {
+                group_name: "X25519MLKEM768",
+                is_post_quantum: true,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prefer_pq_keeps_provider_groups_and_accepts_classical_client(
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        let server_cfg = build_tls_server_config_with_pq_policy(
+            LEAF_PEM,
+            LEAF_KEY_PEM,
+            false,
+            PqTlsPolicy::PreferPq,
+        )?;
+        let mut expected: Vec<NamedGroup> = rustls::crypto::aws_lc_rs::default_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        expected.sort_by_key(|group| u16::from(*group));
+        let mut actual: Vec<NamedGroup> = server_cfg
+            .config()
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        actual.sort_by_key(|group| u16::from(*group));
+        assert_eq!(actual, expected);
+
+        let classical =
+            client_config_with_groups(vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1])?;
+        let (_, server) = connect(&classical, &server_cfg)?;
+        assert_eq!(
+            tls_kex_summary(&server),
+            Some(TlsKexSummary {
+                group_name: "secp256r1",
+                is_post_quantum: false,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn require_pq_accepts_hybrid_client_and_rejects_classical_client(
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        use rustls::crypto::aws_lc_rs::kx_group;
+
+        let server_cfg = build_tls_server_config_with_pq_policy(
+            LEAF_PEM,
+            LEAF_KEY_PEM,
+            false,
+            PqTlsPolicy::RequirePq,
+        )?;
+        let groups: Vec<NamedGroup> = server_cfg
+            .config()
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(groups, vec![NamedGroup::X25519MLKEM768]);
+
+        let hybrid = client_config_with_groups(vec![kx_group::X25519MLKEM768])?;
+        let (client, server) = connect(&hybrid, &server_cfg)?;
+        assert_eq!(
+            client.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            tls_kex_summary(&server),
+            Some(TlsKexSummary {
+                group_name: "X25519MLKEM768",
+                is_post_quantum: true,
+            })
+        );
+
+        // A client that offers X25519 first still lands on the hybrid group.
+        let mixed = client_config_with_groups(vec![kx_group::X25519, kx_group::X25519MLKEM768])?;
+        let (_, server) = connect(&mixed, &server_cfg)?;
+        assert_eq!(
+            tls_kex_summary(&server).map(|summary| summary.is_post_quantum),
+            Some(true)
+        );
+
+        for classical in [
+            vec![kx_group::X25519],
+            vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ] {
+            let client_cfg = client_config_with_groups(classical)?;
+            assert!(connect(&client_cfg, &server_cfg).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn require_pq_sends_no_tickets_and_refuses_resumption(
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        let client_cfg = client_config(&[&rustls::version::TLS13])?;
+
+        // Control: the default policy issues tickets and resumes, so the probe can see both.
+        let prefer = build_tls_server_config(LEAF_PEM, LEAF_KEY_PEM, false)?;
+        let (first, _) = connect(&client_cfg, &prefer)?;
+        assert!(first.tls13_tickets_received() > 0);
+        let (second, _) = connect(&client_cfg, &prefer)?;
+        assert_eq!(
+            second.handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed)
+        );
+
+        let require = build_tls_server_config_with_pq_policy(
+            LEAF_PEM,
+            LEAF_KEY_PEM,
+            false,
+            PqTlsPolicy::RequirePq,
+        )?;
+        assert_eq!(require.config().send_tls13_tickets, 0);
+        assert_eq!(require.config().max_early_data_size, 0);
+        let fresh_client = client_config(&[&rustls::version::TLS13])?;
+        let (first, _) = connect(&fresh_client, &require)?;
+        assert_eq!(first.tls13_tickets_received(), 0);
+        let (second, _) = connect(&fresh_client, &require)?;
+        assert_eq!(second.handshake_kind(), Some(rustls::HandshakeKind::Full));
+
+        // A ticket from a PreferPq server does not resume on a RequirePq server.
+        let (resumed_attempt, _) = connect(&client_cfg, &require)?;
+        assert_eq!(
+            resumed_attempt.handshake_kind(),
+            Some(rustls::HandshakeKind::Full)
+        );
+        Ok(())
+    }
+
+    #[cfg(not(feature = "fips"))]
+    #[test]
+    fn require_pq_with_fips_required_fails_closed_without_fips_feature() {
+        let result = build_tls_server_config_with_pq_policy(
+            LEAF_PEM,
+            LEAF_KEY_PEM,
+            true,
+            PqTlsPolicy::RequirePq,
+        );
+        assert_eq!(result.err(), Some(CryptoError::FipsNotActive));
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn require_pq_config_reports_fips_after_group_selection(
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        let built = build_tls_server_config_with_pq_policy(
+            LEAF_PEM,
+            LEAF_KEY_PEM,
+            true,
+            PqTlsPolicy::RequirePq,
+        )?;
+        assert!(built.config().fips());
+        let prefer = build_tls_server_config_with_pq_policy(
+            LEAF_PEM,
+            LEAF_KEY_PEM,
+            true,
+            PqTlsPolicy::PreferPq,
+        )?;
+        assert!(prefer.config().fips());
         Ok(())
     }
 

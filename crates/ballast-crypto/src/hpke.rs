@@ -465,7 +465,7 @@ impl HpkeStreamDigest {
 }
 
 /// Multi-message RFC 9180 §5.2 AEAD state with monotonic `u64` sequence and explicit terminal state.
-struct StreamAeadContext {
+pub(crate) struct StreamAeadContext {
     key: [u8; KEY_LEN],
     base_nonce: [u8; NONCE_LEN],
     next_seq: u64,
@@ -473,7 +473,7 @@ struct StreamAeadContext {
 }
 
 impl StreamAeadContext {
-    const fn from_keys(key: [u8; KEY_LEN], base_nonce: [u8; NONCE_LEN]) -> Self {
+    pub(crate) const fn from_keys(key: [u8; KEY_LEN], base_nonce: [u8; NONCE_LEN]) -> Self {
         Self {
             key,
             base_nonce,
@@ -507,7 +507,15 @@ impl StreamAeadContext {
         aad
     }
 
-    fn seal_chunk(
+    pub(crate) const fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub(crate) const fn status(&self) -> StreamStatus {
+        self.status
+    }
+
+    pub(crate) fn seal_chunk(
         &mut self,
         aad_prefix: &[u8],
         plaintext: &[u8],
@@ -550,7 +558,7 @@ impl StreamAeadContext {
         Ok((seq, std::mem::take(&mut *buffer)))
     }
 
-    fn open_chunk(
+    pub(crate) fn open_chunk(
         &mut self,
         aad_prefix: &[u8],
         ciphertext: &[u8],
@@ -606,13 +614,22 @@ impl Drop for StreamAeadContext {
 ///
 /// No public `Zeroize` impl exists. A public reset would clear `used` and reopen the
 /// context for reuse. [`AeadContext::wipe`] keeps `used` set.
-struct AeadContext {
+pub(crate) struct AeadContext {
     key: [u8; KEY_LEN],
     base_nonce: [u8; NONCE_LEN],
     used: bool,
 }
 
 impl AeadContext {
+    /// Starts an unused single-message context from a derived key and base nonce.
+    pub(crate) const fn new(key: [u8; KEY_LEN], base_nonce: [u8; NONCE_LEN]) -> Self {
+        Self {
+            key,
+            base_nonce,
+            used: false,
+        }
+    }
+
     /// Zeroizes the key and nonce and keeps `used` set, so a wiped context stays spent.
     fn wipe(&mut self) {
         self.key.zeroize();
@@ -628,7 +645,7 @@ impl AeadContext {
         Ok(self.base_nonce)
     }
 
-    fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
         let nonce = self.take_nonce()?;
         let key = aead_key(&self.key)?;
         let mut buffer = Zeroizing::new(plaintext.to_vec());
@@ -641,7 +658,7 @@ impl AeadContext {
         Ok(std::mem::take(&mut *buffer))
     }
 
-    fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    pub(crate) fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let nonce = self.take_nonce()?;
         let key = aead_key(&self.key)?;
         let mut buffer = Zeroizing::new(ciphertext.to_vec());
@@ -758,7 +775,7 @@ fn key_schedule(shared_secret: &[u8], info: &[u8]) -> Result<AeadContext> {
 }
 
 /// `LabeledExtract(salt, label, ikm)` with the `HPKE-v1` prefix and the given suite id.
-fn labeled_extract(
+pub(crate) fn labeled_extract(
     salt: &[u8],
     suite_id: &[u8],
     label: &[u8],
@@ -779,7 +796,7 @@ fn labeled_extract(
 }
 
 /// `LabeledExpand(prk, label, info, L)` with `L = out.len()`.
-fn labeled_expand(
+pub(crate) fn labeled_expand(
     prk: &[u8],
     suite_id: &[u8],
     label: &[u8],
