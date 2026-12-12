@@ -32,6 +32,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rustls-pemfile.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 tracing-subscriber.workspace = true

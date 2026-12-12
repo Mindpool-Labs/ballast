@@ -284,6 +284,23 @@ pub struct TlsServerConfig {
 }
 
 impl TlsServerConfig {
+    /// Enables HTTP/2 negotiation with HTTP/1.1 fallback on the inference listener.
+    #[must_use]
+    pub fn with_http2(mut self, enabled: bool) -> Self {
+        Arc::make_mut(&mut self.config).alpn_protocols = if enabled {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        } else {
+            Vec::new()
+        };
+        self
+    }
+
+    /// Reports whether the listener advertises HTTP/2.
+    #[must_use]
+    pub fn http2_enabled(&self) -> bool {
+        self.config.alpn_protocols.iter().any(|p| p == b"h2")
+    }
+
     /// Returns the shared rustls configuration that allows only TLS 1.3.
     #[must_use]
     pub fn config(&self) -> &Arc<ServerConfig> {

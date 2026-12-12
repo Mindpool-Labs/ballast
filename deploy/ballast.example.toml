@@ -1,0 +1,20 @@
+# ballast serve --config ballast.toml
+# Use one flat table. Explicit command options override these settings.
+listen = "0.0.0.0:8443"
+probe_listen = "127.0.0.1:8080"
+tls_cert = "/run/ballast/tls.crt"
+tls_key = "/run/ballast/tls.key"
+http2 = true
+backend = "vllm"
+upstream_uds = "/run/ballast/backend.sock"
+model_id = "example-model"
+weights_path = "/models/weights"
+oags_issuer_keys_file = "/run/ballast/issuers.json"
+metrics_token_file = "/run/ballast/metrics.token"
+
+max_concurrency = 32
+tenant_max_concurrency = 8
+tenant_rpm = 120
+tenant_tpm = 60000
+upstream_cb_failures = 3
+upstream_cb_cooldown_secs = 15

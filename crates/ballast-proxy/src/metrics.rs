@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Content-free lock-free operational metrics rendered in Prometheus text exposition format.
+//! Content-free operational metrics rendered in Prometheus text exposition format.
 //!
 //! No prompt content, response text, tenant identifier, grant identifier, or model weight path
 //! ever appears in a metric name or label.
@@ -224,6 +224,7 @@ pub(crate) const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; cha
 /// Lock-free per-boot operational counters.
 #[derive(Debug, Default)]
 pub(crate) struct ProxyMetrics {
+    rejected: AtomicU64,
     grants_rejected: AtomicU64,
     requests_chat_hpke: AtomicU64,
     requests_chat_plaintext: AtomicU64,
@@ -250,6 +251,26 @@ pub(crate) struct ProxyMetrics {
 }
 
 impl ProxyMetrics {
+    pub fn reject_limit(&self) {
+        saturating_fetch_add(&self.rejected, 1);
+    }
+    pub fn write_limits(&self, out: &mut String, circuit: &crate::circuit::Circuit) {
+        let (phase, trips) = circuit.snapshot();
+        let _ = writeln!(
+            out,
+            "# TYPE ballast_upstream_circuit_state gauge\nballast_upstream_circuit_state {}",
+            phase as u8
+        );
+        let _ = writeln!(out, "# TYPE ballast_upstream_circuit_trips_total counter");
+        let _ = writeln!(out, "ballast_upstream_circuit_trips_total {trips}");
+        let _ = writeln!(out, "# TYPE ballast_rate_limit_rejected_total counter");
+        let _ = writeln!(
+            out,
+            "ballast_rate_limit_rejected_total {}",
+            self.rejected.load(Ordering::Relaxed)
+        );
+    }
+
     pub(crate) fn inc_grant_rejected(&self) {
         self.grants_rejected.fetch_add(1, Ordering::Relaxed);
     }

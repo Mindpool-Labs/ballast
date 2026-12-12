@@ -144,6 +144,7 @@ pub struct MockRequest {
     pub path: String,
     pub body: Vec<u8>,
     pub header_names: Vec<String>,
+    pub traceparent: Option<String>,
 }
 
 /// Reply from a mock handler.
@@ -211,6 +212,11 @@ impl Mock {
                 path: path.clone(),
                 body: bytes.to_vec(),
                 header_names,
+                traceparent: parts
+                    .headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
             });
         }
         let reply = (self.handler)(&path, &bytes);

@@ -105,6 +105,18 @@ pub struct ProxyConfig {
     pub hpke_policy: Option<ballast_crypto::hpke_pq::HpkePolicy>,
     pub shutdown_drain_secs: u64,
     pub upstream_health_grace_secs: u64,
+    /// Advertise HTTP/2 over TLS with HTTP/1.1 fallback.
+    pub http2: bool,
+    /// Consecutive failed monitor probes that open the circuit. Zero disables it.
+    pub upstream_cb_failures: u32,
+    /// Delay before the next recovery probe, in seconds.
+    pub upstream_cb_cooldown_secs: u64,
+    /// Per-tenant request bucket capacity per minute. Zero disables it.
+    pub tenant_rpm: u32,
+    /// Per-tenant token bucket capacity per minute. Zero disables it.
+    pub tenant_tpm: u64,
+    /// Concurrent inferences per verified tenant. Zero disables this cap.
+    pub tenant_max_concurrency: usize,
     /// Declared assurance tier. Phase 1 accepts `sovereign-local` only.
     pub assurance_tier: AssuranceTier,
     /// Backend kind, which selects the cache isolation strategy.
@@ -227,6 +239,12 @@ impl ProxyConfig {
             hpke_policy: None,
             shutdown_drain_secs: 60,
             upstream_health_grace_secs: 15,
+            http2: false,
+            upstream_cb_failures: 0,
+            upstream_cb_cooldown_secs: 15,
+            tenant_rpm: 0,
+            tenant_tpm: 0,
+            tenant_max_concurrency: 0,
             hpke_mode: HpkeMode::Disabled,
             kv_offload: KvOffloadMode::Disabled,
             require_fips: false,
@@ -288,6 +306,14 @@ impl ProxyConfig {
 
         if self.model_id.is_empty() || self.model_id.len() > MAX_MODEL_ID_BYTES {
             return Err(ProxyError::Config("model_id must be 1-256 bytes"));
+        }
+        if !(1..=3600).contains(&self.upstream_cb_cooldown_secs) {
+            return Err(ProxyError::Config("invalid circuit cooldown"));
+        }
+        if self.tenant_max_concurrency > self.max_concurrency {
+            return Err(ProxyError::Config(
+                "tenant concurrency exceeds global concurrency",
+            ));
         }
         if self.max_concurrency == 0 || self.max_concurrency > Semaphore::MAX_PERMITS {
             return Err(ProxyError::Config("max_concurrency is out of bounds"));
@@ -547,6 +573,27 @@ mod tests {
 
     fn loopback() -> BackendEndpoint {
         BackendEndpoint::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], 8000)))
+    }
+
+    #[test]
+    fn circuit_bounds_and_tenant_enforcement() {
+        let mut cfg = config(AssuranceTier::SovereignLocal, uds());
+        for secs in [0, 1, 3600, 3601] {
+            cfg.upstream_cb_cooldown_secs = secs;
+            assert_eq!(cfg.validate().is_ok(), (1..=3600).contains(&secs));
+        }
+        cfg.upstream_cb_cooldown_secs = 15;
+        cfg.tenant_max_concurrency = cfg.max_concurrency.saturating_add(1);
+        assert!(cfg.validate().is_err());
+        cfg.tenant_max_concurrency = cfg.max_concurrency;
+        assert!(cfg.validate().is_ok());
+        cfg.trusted_issuers.clear();
+        for (rpm, tpm, concurrency) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            cfg.tenant_rpm = rpm;
+            cfg.tenant_tpm = tpm;
+            cfg.tenant_max_concurrency = concurrency;
+            assert!(cfg.validate().is_err());
+        }
     }
 
     #[test]

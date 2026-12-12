@@ -835,6 +835,12 @@ async fn upstream_request_headers_are_allowlisted() -> TestResult {
             ("x-oags-grant", &envelope),
             ("authorization", "Bearer should-not-forward"),
             ("x-custom-debug", "1"),
+            (
+                "traceparent",
+                "00-0123456789abcdef0123456789abcdef-abcdef0123456789-ff",
+            ),
+            ("tracestate", "a=1"),
+            ("baggage", "a=1"),
         ],
         serde_json::to_vec(&chat_body())?,
     )
@@ -846,7 +852,18 @@ async fn upstream_request_headers_are_allowlisted() -> TestResult {
         .into_iter()
         .find(|r| r.path == "/v1/chat/completions")
         .ok_or("no upstream call")?;
-    for forbidden in ["authorization", "x-oags-grant", "x-custom-debug"] {
+    assert!(!reply.headers.contains_key("traceparent"));
+    let parent = upstream.traceparent.ok_or("missing traceparent")?;
+    assert!(parent.starts_with("00-0123456789abcdef0123456789abcdef-"));
+    assert!(parent.ends_with("-01"));
+    assert!(!parent.contains("-abcdef0123456789-"));
+    for forbidden in [
+        "authorization",
+        "x-oags-grant",
+        "x-custom-debug",
+        "tracestate",
+        "baggage",
+    ] {
         assert!(
             !upstream.header_names.iter().any(|h| h == forbidden),
             "{forbidden} forwarded"
@@ -885,5 +902,126 @@ async fn models_listing_requires_grant() -> TestResult {
     )
     .await?;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn monitor_opens_and_recovers_independently_of_request_failures() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let healthy = Arc::new(AtomicBool::new(true));
+    let flag = healthy.clone();
+    let mock = Mock::new(move |path, body| {
+        if path == "/v1/models" && flag.load(Ordering::Acquire) {
+            common::standard_handler()(path, body)
+        } else {
+            MockReply::json(502, &json!({}))
+        }
+    });
+    let booted = boot(BackendKind::Vllm, Transport::Loopback, mock, |cfg| {
+        cfg.upstream_cb_failures = 1;
+        cfg.upstream_health_grace_secs = 1;
+        cfg.upstream_cb_cooldown_secs = 1;
+    })
+    .await?;
+    let grant = booted.grant("tenant-circuit")?;
+    for _ in 0..2 {
+        assert_eq!(
+            chat(&booted, &grant, &chat_body()).await?.status,
+            StatusCode::BAD_GATEWAY
+        );
+    }
+    healthy.store(false, Ordering::Release);
+    for expected in [true, false] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let reply = https(
+                    booted.addr,
+                    &booted.ca_der,
+                    Method::GET,
+                    "/readyz",
+                    &[],
+                    vec![],
+                )
+                .await?;
+                if expected
+                    && reply.status == 503
+                    && json_body(&reply)?.get("upstream_circuit_open") == Some(&Value::Bool(true))
+                {
+                    break;
+                }
+                if !expected && reply.status == 200 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok::<_, BoxError>(())
+        })
+        .await??;
+        if expected {
+            let r = chat(&booted, &grant, &chat_body()).await?;
+            assert_eq!(r.status, 503);
+            assert_eq!(r.headers.get("retry-after").ok_or("missing retry")?, "1");
+            assert_eq!(json_body(&r)?["error"]["type"], "upstream_circuit_open");
+            healthy.store(true, Ordering::Release);
+        }
+    }
+    assert_eq!(
+        booted
+            .mock
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tenant_limits_settle_and_isolate_verified_grants() -> TestResult {
+    let booted = boot(
+        BackendKind::Vllm,
+        Transport::Loopback,
+        Mock::new(common::standard_handler()),
+        |cfg| {
+            cfg.tenant_tpm = 175;
+            cfg.tenant_rpm = 4;
+            cfg.tenant_max_concurrency = 1;
+        },
+    )
+    .await?;
+    let grant = booted.grant("tenant-first")?;
+    let mut large = chat_body();
+    large["max_tokens"] = json!(128);
+    let r = chat(&booted, &grant, &large).await?;
+    assert_eq!(r.status, 429);
+    assert_eq!(
+        json_body(&r)?["error"]["type"],
+        "tenant_tpm_request_exceeds_limit"
+    );
+    assert!(!r.headers.contains_key("retry-after"));
+    for _ in 0..2 {
+        assert_eq!(chat(&booted, &grant, &chat_body()).await?.status, 200);
+    }
+    let r = chat(&booted, &grant, &chat_body()).await?;
+    assert_eq!(json_body(&r)?["error"]["type"], "tenant_tpm_exceeded");
+    assert!(r.headers.contains_key("retry-after"));
+    let r = chat(&booted, &grant, &chat_body()).await?;
+    assert_eq!(json_body(&r)?["error"]["type"], "tenant_rpm_exceeded");
+    assert_eq!(
+        chat(&booted, &booted.grant("tenant-second")?, &chat_body())
+            .await?
+            .status,
+        200
+    );
+    let traces: Vec<_> = booted
+        .mock
+        .requests()
+        .into_iter()
+        .filter_map(|r| r.traceparent)
+        .collect();
+    assert_eq!(traces.len(), 3);
+    assert!(traces.iter().all(|v| v.len() == 55 && v.ends_with("-00")));
+    assert_ne!(traces.first(), traces.last());
     Ok(())
 }

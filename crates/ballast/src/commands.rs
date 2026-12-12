@@ -424,6 +424,28 @@ pub struct ServeArgs {
     pub shutdown_drain_secs: u64,
     #[arg(long,default_value_t=15,value_parser=clap::value_parser!(u64).range(1..=120))]
     pub upstream_health_grace_secs: u64,
+    /// Read serve options from a TOML file. Explicit flags take precedence.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Enable HTTP/2 over TLS with HTTP/1.1 fallback.
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true,
+        default_missing_value="true", default_value_t=false)]
+    pub http2: bool,
+    /// Consecutive failed health probes that open the circuit (0 disables it).
+    #[arg(long, default_value_t = 0)]
+    pub upstream_cb_failures: u32,
+    /// Seconds before the monitor can probe an open circuit.
+    #[arg(long, default_value_t = 15, value_parser=clap::value_parser!(u64).range(1..=3600))]
+    pub upstream_cb_cooldown_secs: u64,
+    /// Requests per minute per verified issuer and tenant (0 disables the limit).
+    #[arg(long, default_value_t = 0)]
+    pub tenant_rpm: u32,
+    /// Tokens per minute per verified issuer and tenant (0 disables the limit).
+    #[arg(long, default_value_t = 0)]
+    pub tenant_tpm: u64,
+    /// Concurrent requests per verified issuer and tenant (0 disables the cap).
+    #[arg(long, default_value_t = 0)]
+    pub tenant_max_concurrency: usize,
 
     /// TLS listener socket address.
     #[arg(long)]
@@ -444,7 +466,8 @@ pub struct ServeArgs {
     #[arg(long, group = "upstream")]
     pub upstream_loopback: Option<SocketAddr>,
     /// Explicit opt-in required to connect to a loopback TCP upstream (`sovereign-local` only).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true,
+        default_missing_value="true", default_value_t=false)]
     pub allow_loopback_upstream: bool,
     /// Configured model identifier served by the upstream backend.
     #[arg(long)]
@@ -462,13 +485,16 @@ pub struct ServeArgs {
     #[arg(long, value_enum, default_value_t = CliAssuranceTier::SovereignLocal)]
     pub assurance_tier: CliAssuranceTier,
     /// Fail closed unless rustls reports active FIPS 140-3 mode.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true,
+        default_missing_value="true", default_value_t=false)]
     pub require_fips: bool,
     /// Enable optional live HPKE request/response encryption on `/v1/chat/completions`.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true,
+        default_missing_value="true", default_value_t=false)]
     pub enable_hpke: bool,
     /// Require live HPKE request/response encryption on `/v1/chat/completions` (forced on `confidential-cpu`).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true,
+        default_missing_value="true", default_value_t=false)]
     pub require_hpke: bool,
     /// Path to a sealed weights archive (`BLSTW01`) for RAM-only unsealing.
     #[arg(long)]
@@ -501,7 +527,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub revoked_grants_file: Option<PathBuf>,
     /// Pause new OAGS grant admissions (`503`) if a `SIGHUP` configuration reload fails.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true,
+        default_missing_value="true", default_value_t=false)]
     pub fail_closed_on_reload_error: bool,
     /// Maximum concurrent requests allowed.
     #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENCY)]
@@ -561,13 +588,16 @@ pub struct ServeArgs {
     #[arg(long)]
     pub policy_file: Option<PathBuf>,
     /// Explicitly allow `confidential-gpu` startup without CRL evaluation (`revocation: unevaluated`).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true,
+        default_missing_value="true", default_value_t=false)]
     pub accept_unevaluated_revocation: bool,
     /// Explicitly allow `confidential-gpu` TDX startup without Intel PCS TCB evaluation (`tcb: unevaluated`).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true,
+        default_missing_value="true", default_value_t=false)]
     pub accept_unevaluated_tcb: bool,
     /// Enable `POST /v1/embeddings` (disabled by default; returns 501 unless explicitly enabled).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true,
+        default_missing_value="true", default_value_t=false)]
     pub enable_embeddings: bool,
     /// Path to a `0o600` regular file containing the 32-256 byte operator bearer token for
     /// content-free Prometheus `GET /metrics` (disabled when omitted).
@@ -1409,6 +1439,12 @@ fn configure_listener(args: &ServeArgs, proxy_cfg: &mut ProxyConfig) -> Result<(
     proxy_cfg.probe_listen = args.probe_listen;
     proxy_cfg.shutdown_drain_secs = args.shutdown_drain_secs;
     proxy_cfg.upstream_health_grace_secs = args.upstream_health_grace_secs;
+    proxy_cfg.http2 = args.http2;
+    proxy_cfg.upstream_cb_failures = args.upstream_cb_failures;
+    proxy_cfg.upstream_cb_cooldown_secs = args.upstream_cb_cooldown_secs;
+    proxy_cfg.tenant_rpm = args.tenant_rpm;
+    proxy_cfg.tenant_tpm = args.tenant_tpm;
+    proxy_cfg.tenant_max_concurrency = args.tenant_max_concurrency;
     proxy_cfg.client_ca_file.clone_from(&args.client_ca_file);
     proxy_cfg.client_crl_file.clone_from(&args.client_crl_file);
     proxy_cfg
@@ -1799,6 +1835,13 @@ pub(crate) fn sovereign_local_test_args(
         hpke_policy: None,
         shutdown_drain_secs: 60,
         upstream_health_grace_secs: 15,
+        config: None,
+        http2: false,
+        upstream_cb_failures: 0,
+        upstream_cb_cooldown_secs: 15,
+        tenant_rpm: 0,
+        tenant_tpm: 0,
+        tenant_max_concurrency: 0,
         lora_adapters: Vec::new(),
         sealed_lora_adapters: Vec::new(),
         lora_kms_url: None,
@@ -2043,6 +2086,13 @@ mod tests {
             hpke_policy: None,
             shutdown_drain_secs: 60,
             upstream_health_grace_secs: 15,
+            config: None,
+            http2: false,
+            upstream_cb_failures: 0,
+            upstream_cb_cooldown_secs: 15,
+            tenant_rpm: 0,
+            tenant_tpm: 0,
+            tenant_max_concurrency: 0,
             lora_adapters: Vec::new(),
             sealed_lora_adapters: Vec::new(),
             lora_kms_url: None,
@@ -2199,6 +2249,13 @@ mod tests {
             hpke_policy: None,
             shutdown_drain_secs: 60,
             upstream_health_grace_secs: 15,
+            config: None,
+            http2: false,
+            upstream_cb_failures: 0,
+            upstream_cb_cooldown_secs: 15,
+            tenant_rpm: 0,
+            tenant_tpm: 0,
+            tenant_max_concurrency: 0,
             lora_adapters: Vec::new(),
             sealed_lora_adapters: Vec::new(),
             lora_kms_url: None,
@@ -2318,6 +2375,13 @@ mod tests {
             hpke_policy: None,
             shutdown_drain_secs: 60,
             upstream_health_grace_secs: 15,
+            config: None,
+            http2: false,
+            upstream_cb_failures: 0,
+            upstream_cb_cooldown_secs: 15,
+            tenant_rpm: 0,
+            tenant_tpm: 0,
+            tenant_max_concurrency: 0,
             lora_adapters: Vec::new(),
             sealed_lora_adapters: Vec::new(),
             lora_kms_url: None,

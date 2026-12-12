@@ -7,6 +7,7 @@
 mod attest_client;
 mod client_proxy;
 mod commands;
+mod config_file;
 mod request_client;
 #[cfg(unix)]
 mod supervisor;
@@ -73,7 +74,7 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .try_init();
 
-    let cli = Cli::parse();
+    let cli = config_file::parse(std::env::args_os().collect()).unwrap_or_else(|e| e.exit());
     match Box::pin(dispatch(cli.command)).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

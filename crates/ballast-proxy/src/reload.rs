@@ -368,7 +368,11 @@ fn reload_from_disk_with_hook(
                                 .map_err(|err| map_tls_error(&err))?;
                         }
                         if let Some(tls) = trust {
-                            *current = (epoch, tls.config().clone());
+                            *current = (
+                                epoch,
+                                tls.with_http2(state.tls.http2_enabled()).config().clone(),
+                            );
+                            state.shutdown.send_modify(|v| v.0 = epoch);
                         }
                         Ok(())
                     });

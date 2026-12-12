@@ -68,10 +68,20 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
         .route("/v1/responses", post(responses))
         .route("/v1/models", get(list_models))
         .route("/metrics", get(metrics))
+        .route(
+            "/restriction-status",
+            get(|State(state): State<Arc<ProxyState>>| async move {
+                json_response(StatusCode::OK, &json!(state.restrictions(None, None)), None)
+            }),
+        )
         .route("/v1/oips/signal", get(oips_signal))
-        .with_state(state)
+        .with_state(state.clone())
         .merge(attestation)
         .fallback(not_found)
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            crate::trace::handle,
+        ))
 }
 
 #[cfg(test)]
@@ -91,6 +101,17 @@ pub(crate) fn probe_router(state: crate::server::ProbeState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(probe_ready))
+        .route(
+            "/metrics",
+            get(
+                |State(probe): State<crate::server::ProbeState>, headers: HeaderMap| async move {
+                    match probe.get().and_then(std::sync::Weak::upgrade) {
+                        Some(state) => metrics(State(state), headers).await,
+                        None => error_response(StatusCode::SERVICE_UNAVAILABLE, "initializing", ""),
+                    }
+                },
+            ),
+        )
         .route("/restriction-status", get(restriction_status))
         .layer(axum::middleware::from_fn(
             |req: axum::extract::Request, next: axum::middleware::Next| async move {
@@ -127,6 +148,13 @@ async fn restriction_status(State(probe): State<crate::server::ProbeState>) -> R
     json_response(StatusCode::OK, &json!(state.restrictions(None, None)), None)
 }
 async fn readyz(State(state): State<Arc<ProxyState>>) -> Response {
+    if state.circuit.state() != crate::circuit::State::Closed {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"status":"not_ready","reason":"upstream_circuit_open","upstream_circuit_open":true}),
+            None,
+        );
+    }
     let last = state.last_healthy.lock().ok().and_then(|g| *g);
     let reason = if state.draining.load(std::sync::atomic::Ordering::Acquire) {
         "draining"
@@ -180,13 +208,14 @@ async fn metrics(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Re
     let inflight = state
         .max_concurrency
         .saturating_sub(state.inflight.available_permits());
-    let body = state.metrics.render_prometheus(
+    let mut body = state.metrics.render_prometheus(
         state.assurance_tier,
         state.backend,
         state.tls.fips_active(),
         inflight,
         state.max_concurrency,
     );
+    state.metrics.write_limits(&mut body, &state.circuit);
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
@@ -327,6 +356,34 @@ async fn responses(
     serve_inference(state, Route::Responses, headers, body).await
 }
 
+struct Permits {
+    global: OwnedSemaphorePermit,
+    tenant: Option<crate::ratelimit::Guard>,
+}
+
+fn rejected(
+    state: &ProxyState,
+    id: &str,
+    crate::ratelimit::Rejection(reason, wait): crate::ratelimit::Rejection,
+) -> Response {
+    state.metrics.reject_limit();
+    let mut r = error_response(StatusCode::TOO_MANY_REQUESTS, reason, id);
+    if let Some(seconds) = wait {
+        r.headers_mut().insert(header::RETRY_AFTER, seconds.into());
+    }
+    r
+}
+
+fn blocked(state: &ProxyState, id: &str) -> Option<Response> {
+    if state.circuit.state() == crate::circuit::State::Closed {
+        return None;
+    }
+    let mut r = error_response(StatusCode::SERVICE_UNAVAILABLE, "upstream_circuit_open", id);
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, state.circuit.retry_after().into());
+    Some(r)
+}
+
 /// Admission order for every inference route: grant, feature gate, concurrency, body mode.
 async fn serve_inference(
     state: Arc<ProxyState>,
@@ -363,9 +420,17 @@ async fn serve_inference(
             &request_id,
         );
     }
-    let Ok(permit) = Arc::clone(&state.inflight).try_acquire_owned() else {
+    if let Some(response) = blocked(&state, &request_id) {
+        return response;
+    }
+    let tenant = match state.limits.acquire(&admitted) {
+        Ok(g) => g,
+        Err(e) => return rejected(&state, &request_id, e),
+    };
+    let Ok(global) = Arc::clone(&state.inflight).try_acquire_owned() else {
         return busy_response(&request_id);
     };
+    let permit = Permits { global, tenant };
     match select_body_kind(&headers, state.hpke_mode) {
         None => error_response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -389,7 +454,7 @@ async fn plaintext_inference(
     admitted: AdmittedGrant,
     headers: &HeaderMap,
     body: Body,
-    permit: OwnedSemaphorePermit,
+    permit: Permits,
     request_id: String,
 ) -> Response {
     let bytes = match read_body(headers, body, state.max_request_body_bytes).await {
@@ -419,7 +484,7 @@ async fn hpke_inference(
     admitted: AdmittedGrant,
     headers: &HeaderMap,
     body: Body,
-    permit: OwnedSemaphorePermit,
+    permit: Permits,
     request_id: String,
 ) -> Response {
     let raw = match read_body(
@@ -465,7 +530,7 @@ async fn classical_inference(
     route: Route,
     admitted: AdmittedGrant,
     envelope: crate::envelope::ParsedEnvelope,
-    permit: OwnedSemaphorePermit,
+    permit: Permits,
 ) -> Response {
     let request_id = envelope.request_id.clone();
     let Ok(system_now) = now_unix() else {
@@ -717,7 +782,7 @@ async fn run_request(
     admitted: AdmittedGrant,
     request: Request,
     request_id: String,
-    permit: OwnedSemaphorePermit,
+    permit: Permits,
     delivery: Delivery,
 ) -> Response {
     let started_at = std::time::Instant::now();
@@ -763,6 +828,18 @@ async fn run_request(
             &request_id,
         );
     };
+    if let Some(response) = blocked(&state, &request_id) {
+        return response;
+    }
+    let Permits {
+        global: permit,
+        mut tenant,
+    } = permit;
+    if let Some(g) = tenant.as_mut() {
+        if let Err(e) = g.reserve(plan.reserved) {
+            return rejected(&state, &request_id, e);
+        }
+    }
     match state.ledger.reserve_checked(
         &key,
         plan.reserved,
@@ -814,8 +891,12 @@ async fn run_request(
     };
     let tenant_id = grant.tenant_id.clone();
     let reserved = plan.reserved;
-    let settlement = Settlement::new(Arc::clone(&state), key, reserved, base)
+    let mut settlement = Settlement::new(Arc::clone(&state), key, reserved, base)
         .with_adapter_manifest_sha256(plan.adapter_manifest_sha256.clone());
+    if let Some(g) = tenant.as_mut() {
+        g.commit();
+    }
+    settlement.tenant = tenant;
     if !state.claim_tenant(&tenant_id) {
         settlement.refund_unused();
         return error_response(StatusCode::FORBIDDEN, "tenant_not_admitted", &request_id);
@@ -1354,6 +1435,71 @@ mod hpke_router_tests {
     use tower::ServiceExt;
 
     type TestResult = Result<(), Box<dyn Error>>;
+
+    #[tokio::test]
+    async fn tenant_guard_precedes_global_permit_and_releases_on_cancel() -> TestResult {
+        let (state, issuer, _dir) = offline_state(BackendKind::Vllm, |cfg| {
+            cfg.max_concurrency = 1;
+            cfg.tenant_max_concurrency = 1;
+        })?;
+        let grant = grant_envelope(&state, &issuer, "tenant-held")?;
+        let app = build_router(state.clone());
+        let request = |body| {
+            Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .header("x-oags-grant", &grant)
+                .body(body)
+        };
+        let stream = futures_util::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+        let mut pending = Box::pin(app.clone().oneshot(request(Body::from_stream(stream))?));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(state.inflight.available_permits(), 0);
+        let response = app.clone().oneshot(request(Body::empty())?).await?;
+        assert_eq!(response.status(), 429);
+        let body = response.into_body().collect().await?.to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("tenant_concurrency_exceeded"));
+        drop(pending);
+        assert_eq!(state.inflight.available_permits(), 1);
+        assert_eq!(app.oneshot(request(Body::empty())?).await?.status(), 400);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_metrics_and_tls_restrictions() -> TestResult {
+        let token = "0123456789abcdef0123456789abcdef01234567";
+        let (state, _, _dir) = offline_state(BackendKind::Vllm, |cfg| {
+            cfg.metrics_bearer_token = Some(ballast_core::secrets::SecretBytes::new(
+                token.as_bytes().to_vec(),
+            ));
+        })?;
+        let probe = crate::server::ProbeState::default();
+        probe.set(Arc::downgrade(&state)).map_err(|_| "probe")?;
+        let app = super::probe_router(probe);
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::get("/metrics").body(Body::empty())?)
+                .await?
+                .status(),
+            401
+        );
+        let metrics = fetch_metrics_text(app, token).await?;
+        for name in [
+            "upstream_circuit_state",
+            "upstream_circuit_trips_total",
+            "rate_limit_rejected_total",
+            "inflight_requests",
+        ] {
+            assert!(metrics.contains(&format!("ballast_{name} 0")));
+        }
+        assert_eq!(
+            build_router(state)
+                .oneshot(Request::get("/restriction-status").body(Body::empty())?)
+                .await?
+                .status(),
+            200
+        );
+        Ok(())
+    }
 
     fn now() -> Result<u64, Box<dyn Error>> {
         Ok(super::now_unix()?)

@@ -550,6 +550,7 @@ pub(crate) async fn settle_blocking(
 /// retains the full reserved charge and issues a `client_aborted` receipt.
 #[derive(Debug)]
 pub(crate) struct Settlement {
+    pub(crate) tenant: Option<crate::ratelimit::Guard>,
     ctx: Option<SettleCtx>,
 }
 
@@ -570,6 +571,7 @@ impl Settlement {
         base: ReceiptBase,
     ) -> Self {
         Self {
+            tenant: None,
             ctx: Some(SettleCtx {
                 state,
                 key,
@@ -600,6 +602,9 @@ impl Settlement {
     /// Returns the whole reservation after a failure before dispatch. No receipt is issued.
     pub(crate) fn refund_unused(mut self) {
         if let Some(ctx) = self.ctx.take() {
+            if let Some(g) = self.tenant.as_mut() {
+                g.reconcile(0);
+            }
             ctx.state.ledger.refund(&ctx.key, ctx.reserved);
         }
     }
@@ -655,6 +660,9 @@ impl Settlement {
         };
         if let Some(u) = recorded {
             let actual = u.prompt_tokens.saturating_add(u.completion_tokens);
+            if let Some(g) = self.tenant.as_mut() {
+                g.reconcile(actual);
+            }
             if actual <= ctx.reserved {
                 ctx.state
                     .ledger

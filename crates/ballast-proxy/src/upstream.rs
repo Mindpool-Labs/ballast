@@ -127,6 +127,9 @@ where
         .uri(path)
         .header(HOST, "localhost")
         .header("x-request-id", request_id);
+    if let Some(parent) = crate::trace::parent() {
+        builder = builder.header("traceparent", parent);
+    }
     if !payload.is_empty() {
         builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
     }

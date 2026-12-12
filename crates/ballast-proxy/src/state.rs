@@ -99,6 +99,9 @@ impl ResolvedModel {
 /// Shared, immutable-after-boot state plus the per-boot mutable ledgers.
 #[derive(Debug)]
 pub struct ProxyState {
+    pub(crate) circuit: crate::circuit::Circuit,
+    pub(crate) limits: Arc<crate::ratelimit::Limits>,
+    pub(crate) shutdown: tokio::sync::watch::Sender<(u64, bool)>,
     pub(crate) restrictions: Box<crate::restrictions::Restrictions>,
     pub(crate) boot_probe: Option<crate::server::Probe>,
     pub(crate) probe_listen: Option<std::net::SocketAddr>,
@@ -301,7 +304,8 @@ impl ProxyState {
             pq_policy,
             config.client_ca_file.as_deref(),
             config.client_crl_file.as_deref(),
-        )?;
+        )?
+        .with_http2(config.http2);
         let provider = select_provider(&config)?;
         let mut startup_challenge = [0u8; 64];
         ballast_crypto::fill_random(&mut startup_challenge)?;
@@ -406,6 +410,16 @@ impl ProxyState {
         };
 
         Ok(Self {
+            circuit: crate::circuit::Circuit::new(
+                config.upstream_cb_failures,
+                config.upstream_cb_cooldown_secs,
+            ),
+            limits: Arc::new(crate::ratelimit::Limits::new(
+                config.tenant_rpm,
+                config.tenant_tpm,
+                config.tenant_max_concurrency,
+            )),
+            shutdown: tokio::sync::watch::channel((0, false)).0,
             restrictions: Box::new(crate::restrictions::Restrictions::new(
                 config.restriction_snapshot_file,
                 config.restriction_clearance,

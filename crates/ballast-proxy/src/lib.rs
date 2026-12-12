@@ -13,6 +13,7 @@
 //! HPKE-encrypted SSE with a durable signed receipt.
 
 mod chat;
+mod circuit;
 mod completions;
 mod config;
 mod embeddings;
@@ -25,6 +26,7 @@ mod json_guard;
 pub mod kms;
 mod ledger;
 mod metrics;
+mod ratelimit;
 mod receipt;
 pub mod reload;
 mod replay;
@@ -36,6 +38,7 @@ mod server;
 mod sse;
 mod state;
 mod stream;
+mod trace;
 mod upstream;
 
 #[cfg(test)]
