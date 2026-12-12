@@ -1,0 +1,55 @@
+image:
+  repository: ghcr.io/mindpool-labs/ballast
+  digest: "" # sha256:<64 lowercase hex digits> for the selected profile
+profile: standard
+tier: sovereign-local
+replicaCount: 2
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+serviceAccount:
+  automountServiceAccountToken: false
+service:
+  type: ClusterIP
+  port: 8443
+podDisruptionBudget:
+  minAvailable: 1
+networkPolicy:
+  allowedClientCidrs: []
+  upstreamCidrs: []
+  upstreamPort: 443
+ramfsWeights:
+  # Memory emptyDir is tmpfs. Replace with a ramfs-backed volume for confidential tiers.
+  emptyDir:
+    medium: Memory
+    sizeLimit: 32Gi
+# Supply a same-UID backend and populate the shared volumes before startup.
+# See README.md for the mount contract and credential permissions.
+backend: vllm
+modelId: meta-llama-3-8b
+extraArgs: []
+initContainers: []
+sidecars: []
+extraVolumes: []
+extraVolumeMounts: []
+resources: {}
+confidential:
+  archive: ""
+  expectedWeightSha256: ""
+  dekFile: ""
+  kms:
+    url: ""
+    caCert: ""
+    pinSpki: ""
+  gpu:
+    socketDir: ""
+    rootPem: ""
+    policyFile: ""
+    crlPem: ""

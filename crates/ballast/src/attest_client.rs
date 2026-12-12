@@ -776,6 +776,7 @@ fn verify_bundle_with_pki(
         verifying_key_bytes,
         hpke_pub,
     )?;
+    let v2_transcript = crate::attest_client::bind_pq(bundle, v2_transcript)?;
 
     let (family, gpu_arch) = parse_hardware_tee(&bundle.hardware_tee)?;
     match bundle.assurance_tier {
@@ -831,10 +832,38 @@ fn verify_bundle_with_pki(
     Ok(())
 }
 
+pub(crate) fn pq_key(
+    bundle: &AttestationBundleV1,
+) -> Result<Option<ballast_crypto::hpke_pq::PqRecipientPublicKey>, AttestClientError> {
+    bundle
+        .pq_hpke_public_key_base64
+        .as_ref()
+        .map(|s| {
+            let bytes = STANDARD
+                .decode(s)
+                .map_err(|_| AttestClientError::InvalidHpkeKey)?;
+            ballast_crypto::hpke_pq::PqRecipientPublicKey::from_bytes(&bytes)
+                .map_err(|_| AttestClientError::InvalidHpkeKey)
+        })
+        .transpose()
+}
+pub(crate) fn bind_pq(
+    bundle: &AttestationBundleV1,
+    v2: Vec<u8>,
+) -> Result<Vec<u8>, AttestClientError> {
+    let Some(pk) = pq_key(bundle)? else {
+        return Ok(v2);
+    };
+    Ok(ballast_core::schema::build_report_data_v4_transcript(
+        &v2,
+        &ballast_crypto::hpke_pq::pq_hpke_key_binding_digest_from_public(&pk),
+    )?)
+}
 fn decode_bundle_hpke_key(
     bundle: &AttestationBundleV1,
     require_hpke: bool,
 ) -> Result<Option<[u8; 32]>, AttestClientError> {
+    let pq = crate::attest_client::pq_key(bundle)?;
     if let Some(encoded) = bundle.hpke_public_key_base64.as_deref() {
         let decoded = STANDARD
             .decode(encoded)
@@ -847,7 +876,8 @@ fn decode_bundle_hpke_key(
             .map_err(|_| AttestClientError::InvalidHpkeKey)?;
         Ok(Some(key))
     } else {
-        if bundle.assurance_tier != AssuranceTier::SovereignLocal || require_hpke {
+        if pq.is_none() && (bundle.assurance_tier != AssuranceTier::SovereignLocal || require_hpke)
+        {
             return Err(AttestClientError::MissingHpkeKey);
         }
         Ok(None)
@@ -870,6 +900,7 @@ fn verify_confidential_tee_quote(
         verifying_key_bytes,
         hpke_pub,
     )?;
+    let transcript = crate::attest_client::bind_pq(bundle, transcript)?;
     let expected_report_data = sha512_chunks(&[&transcript]);
     verify_quote_report_data(&bundle.hardware_tee, &quote_bytes, &expected_report_data)?;
     Ok(())
@@ -1122,6 +1153,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: "b".repeat(64),
             tls_spki_sha256: spki.to_owned(),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: hpke_key
                 .map(ballast_crypto::hpke::VerifiedHpkeKey::public_key_base64),
             receipt_verifying_key_base64: signer.verifying_key_base64(),
@@ -1177,6 +1209,52 @@ mod tests {
             None,
         )?;
         verify_bundle_checks(&with_hpke, &nonce, &spki, None, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn xwing_quote_has_no_v2_fallback() -> Result<(), Box<dyn Error>> {
+        use ballast_crypto::hpke_pq::{pq_hpke_key_binding_digest, PqRecipientKeypair};
+        use ballast_crypto::receipt::sign_attestation;
+        let signer = Ed25519Keypair::generate()?;
+        let kp = PqRecipientKeypair::generate()?;
+        let nonce = "01".repeat(16);
+        let spki = "a".repeat(64);
+        let v2 = build_report_data_v2_transcript(
+            &hex::decode(&nonce)?,
+            &spki,
+            &"b".repeat(64),
+            &signer.verifying_key_bytes(),
+            None,
+        )?;
+        let v4 = ballast_core::schema::build_report_data_v4_transcript(
+            &v2,
+            &pq_hpke_key_binding_digest(kp.public_key()),
+        )?;
+        for (transcript, expected) in [(&v4, true), (&v2, false)] {
+            let mut quote = vec![0; 1184];
+            quote
+                .get_mut(0x50..0x90)
+                .ok_or("quote")?
+                .copy_from_slice(&sha512_chunks(&[transcript]));
+            let mut payload = signed_test_bundle(
+                &signer,
+                AssuranceTier::ConfidentialCpu,
+                "sev-snp",
+                &nonce,
+                &spki,
+                None,
+                Some(&quote),
+            )?
+            .payload();
+            payload.pq_hpke_public_key_base64 = Some(kp.public_key().public_key_base64());
+            let signature = sign_attestation(&signer, &payload)?;
+            let bundle = payload.into_signed(signature);
+            assert_eq!(
+                verify_bundle_checks(&bundle, &nonce, &spki, None, true).is_ok(),
+                expected
+            );
+        }
         Ok(())
     }
 
@@ -1677,6 +1755,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: manifest_sha,
             tls_spki_sha256: spki.to_owned(),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(hpke_key.public_key_base64()),
             receipt_verifying_key_base64: signer.verifying_key_base64(),
             nonce: nonce.to_owned(),
@@ -2513,6 +2592,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: manifest_sha,
             tls_spki_sha256: spki.clone(),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(hpke_kp.public_key().public_key_base64()),
             receipt_verifying_key_base64: signer.verifying_key_base64(),
             nonce: nonce.clone(),

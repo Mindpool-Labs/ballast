@@ -129,6 +129,7 @@ impl fmt::Debug for KmsConfig {
 /// Fail-closed [`WeightKeyProvider`] that retrieves a sealed-weight DEK over a single
 /// SPKI-pinned TLS 1.3 connection using two-step TEE attestation and HPKE Base mode.
 pub struct HttpAttestedKeyProvider {
+    pub(crate) lora: Option<LoraBinding>,
     config: KmsConfig,
     parsed_url: ParsedHttpsUrl,
     base_path: String,
@@ -202,6 +203,7 @@ impl HttpAttestedKeyProvider {
         let client_config = build_tls13_client_config(&config.ca_cert_pem, config.require_fips)?;
         let has_provided_keypair = kms_hpke.is_some();
         Ok(Self {
+            lora: None,
             config,
             parsed_url,
             base_path,
@@ -239,6 +241,7 @@ impl HttpAttestedKeyProvider {
         let pin_spki = self.pin_spki;
         let timeout_dur = self.config.timeout;
         let expected_weight_sha256 = self.expected_weight_sha256.clone();
+        let lora = self.lora.clone();
         let bundle_builder = Arc::clone(&self.bundle_builder);
 
         let (tx, rx) = mpsc::sync_channel::<Result<KmsReleaseArtifacts, CryptoError>>(1);
@@ -252,6 +255,7 @@ impl HttpAttestedKeyProvider {
                     &pin_spki,
                     timeout_dur,
                     &expected_weight_sha256,
+                    lora.as_ref(),
                     kms_hpke_pub,
                     bundle_builder,
                 );
@@ -275,10 +279,18 @@ impl HttpAttestedKeyProvider {
             &self.expected_weight_sha256,
             &kms_hpke,
             &artifacts.bundle_payload_sha512,
+            self.lora.as_ref(),
         );
         drop(kms_hpke);
         secret
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct LoraBinding {
+    pub adapter_id: String,
+    pub archive_sha256: String,
+    pub tee_policy_sha256: String,
 }
 
 struct KmsReleaseArtifacts {
@@ -302,6 +314,7 @@ fn run_kms_exchange_on_thread(
     pin_spki: &[u8; 32],
     timeout_dur: Duration,
     expected_weight_sha256: &str,
+    lora: Option<&LoraBinding>,
     kms_hpke_pub: VerifiedHpkeKey,
     bundle_builder: Arc<BootstrapBundleFn>,
 ) -> Result<KmsReleaseArtifacts, CryptoError> {
@@ -319,6 +332,7 @@ fn run_kms_exchange_on_thread(
                 client_config,
                 pin_spki,
                 expected_weight_sha256,
+                lora,
                 kms_hpke_pub,
                 bundle_builder,
             ),
@@ -328,12 +342,14 @@ fn run_kms_exchange_on_thread(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exchange_kms_dek(
     parsed_url: &ParsedHttpsUrl,
     base_path: &str,
     client_config: Arc<ClientConfig>,
     pin_spki: &[u8; 32],
     expected_weight_sha256: &str,
+    lora: Option<&LoraBinding>,
     kms_hpke_pub: VerifiedHpkeKey,
     bundle_builder: Arc<BootstrapBundleFn>,
 ) -> Result<KmsReleaseArtifacts, CryptoError> {
@@ -347,6 +363,7 @@ async fn exchange_kms_dek(
         client_config,
         pin_spki,
         expected_weight_sha256,
+        lora,
         kms_hpke_pub,
         bundle_builder,
     )
@@ -361,6 +378,7 @@ async fn exchange_kms_dek_on_stream<S>(
     client_config: Arc<ClientConfig>,
     pin_spki: &[u8; 32],
     expected_weight_sha256: &str,
+    lora: Option<&LoraBinding>,
     kms_hpke_pub: VerifiedHpkeKey,
     bundle_builder: Arc<BootstrapBundleFn>,
 ) -> Result<KmsReleaseArtifacts, CryptoError>
@@ -389,6 +407,7 @@ where
         parsed_url,
         base_path,
         expected_weight_sha256,
+        lora,
         kms_hpke_pub,
         bundle_builder,
     )
@@ -400,6 +419,7 @@ async fn exchange_kms_steps(
     parsed_url: &ParsedHttpsUrl,
     base_path: &str,
     expected_weight_sha256: &str,
+    lora: Option<&LoraBinding>,
     kms_hpke_pub: VerifiedHpkeKey,
     bundle_builder: Arc<BootstrapBundleFn>,
 ) -> Result<KmsReleaseArtifacts, CryptoError> {
@@ -436,8 +456,22 @@ async fn exchange_kms_steps(
         .signing_bytes()
         .map_err(|_| CryptoError::Schema("invalid KMS release request".to_string()))?;
     let bundle_payload_sha512 = sha512_chunks(&[&signing_bytes]);
-    let req_json = serde_json::to_vec(&release_req)
-        .map_err(|_| CryptoError::Schema("invalid KMS release request".to_string()))?;
+    let req_json = if let Some(binding) = lora {
+        #[derive(serde::Serialize)]
+        struct AdapterRelease<'a> {
+            #[serde(flatten)]
+            request: &'a WeightKeyReleaseRequestV1,
+            #[serde(flatten)]
+            binding: &'a LoraBinding,
+        }
+        serde_json::to_vec(&AdapterRelease {
+            request: &release_req,
+            binding,
+        })
+    } else {
+        serde_json::to_vec(&release_req)
+    }
+    .map_err(|_| CryptoError::Schema("invalid KMS release request".to_string()))?;
 
     let release_resp = post_kms_release(
         sender,
@@ -551,6 +585,7 @@ fn decrypt_release_dek(
     expected_weight_sha256: &str,
     kms_hpke: &RecipientKeypair,
     bundle_payload_sha512: &[u8; 64],
+    lora: Option<&LoraBinding>,
 ) -> Result<SecretBytes, CryptoError> {
     if !constant_time_eq(release_resp.key_id.as_bytes(), challenge.key_id.as_bytes()) {
         return Err(CryptoError::Schema(
@@ -567,13 +602,24 @@ fn decrypt_release_dek(
             .map_err(|_| CryptoError::Base64("ciphertext_base64"))?,
     );
     let info = build_kms_dek_info(&challenge.key_id);
-    let aad = build_kms_dek_aad(
-        &challenge.key_id,
-        expected_weight_sha256,
-        &challenge.challenge_nonce_hex,
-        &kms_hpke.public_key().public_key_bytes(),
-        bundle_payload_sha512,
-    )
+    let aad = if let Some(binding) = lora {
+        ballast_core::schema::build_kms_lora_dek_aad(
+            &challenge.challenge_nonce_hex,
+            bundle_payload_sha512,
+            &binding.tee_policy_sha256,
+            &binding.adapter_id,
+            &binding.archive_sha256,
+            expected_weight_sha256,
+        )
+    } else {
+        build_kms_dek_aad(
+            &challenge.key_id,
+            expected_weight_sha256,
+            &challenge.challenge_nonce_hex,
+            &kms_hpke.public_key().public_key_bytes(),
+            bundle_payload_sha512,
+        )
+    }
     .map_err(|_| CryptoError::Schema("invalid KMS release AAD".to_string()))?;
 
     let mut plaintext = open_once(kms_hpke.secret(), &enc, &info, &aad, &ciphertext)?;
@@ -978,6 +1024,48 @@ mod tests {
     const WRONG_SPKI_SHA256: &str =
         "0000000000000000000000000000000000000000000000000000000000000000";
 
+    #[test]
+    fn lora_release_rejects_base_and_swapped_adapter_aad() -> Result<(), Box<dyn Error>> {
+        let kp = RecipientKeypair::generate()?;
+        let challenge = KmsChallengeResponseV1 {
+            schema_version: KMS_CHALLENGE_SCHEMA_VERSION.into(),
+            challenge_nonce_hex: hex64('1'),
+            key_id: "key".into(),
+            expires_at_unix: now_unix_secs()?.saturating_add(60),
+        };
+        let binding = LoraBinding {
+            adapter_id: "adapter".into(),
+            archive_sha256: hex64('a'),
+            tee_policy_sha256: hex64('b'),
+        };
+        let weights = hex64('c');
+        let payload = [4; 64];
+        let aad = ballast_core::schema::build_kms_lora_dek_aad(
+            &challenge.challenge_nonce_hex,
+            &payload,
+            &binding.tee_policy_sha256,
+            &binding.adapter_id,
+            &binding.archive_sha256,
+            &weights,
+        )?;
+        let info = build_kms_dek_info(&challenge.key_id);
+        let (enc, ct) = seal_once(&kp.public_key().public_key_bytes(), &info, &aad, &[7; 32])?;
+        let reply = WeightKeyReleaseResponseV1 {
+            schema_version: KMS_DEK_RELEASE_SCHEMA_VERSION.into(),
+            key_id: challenge.key_id.clone(),
+            enc_base64: STANDARD.encode(enc),
+            ciphertext_base64: STANDARD.encode(ct),
+        };
+        let decrypt = |ctx| decrypt_release_dek(&challenge, &reply, &weights, &kp, &payload, ctx);
+        assert!(decrypt(Some(&binding)).is_ok());
+        assert!(decrypt(None).is_err());
+        let other = LoraBinding {
+            adapter_id: "other".into(),
+            ..binding.clone()
+        };
+        assert!(decrypt(Some(&other)).is_err());
+        Ok(())
+    }
     fn hex64(ch: char) -> String {
         std::iter::repeat_n(ch, 64).collect()
     }
@@ -1003,6 +1091,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: expected_weight_sha256.to_string(),
             tls_spki_sha256: LEAF_SPKI_SHA256.to_string(),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(hpke_key.public_key_base64()),
             receipt_verifying_key_base64: signer.verifying_key_base64(),
             nonce: nonce.to_string(),
@@ -1623,6 +1712,7 @@ mod tests {
                 client_cfg,
                 &pin_bytes,
                 &weight_sha,
+                None,
                 kms_hpke_pub,
                 builder,
             ),
@@ -1637,6 +1727,7 @@ mod tests {
                 &weight_sha,
                 &kms_hpke,
                 &artifacts.bundle_payload_sha512,
+                None,
             )
         });
 
@@ -1703,6 +1794,7 @@ mod tests {
                 client_cfg,
                 &pin_bytes,
                 &hex64('a'),
+                None,
                 kms_hpke_pub,
                 stalled_builder,
             ),

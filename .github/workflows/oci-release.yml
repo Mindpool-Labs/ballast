@@ -1,0 +1,91 @@
+name: OCI release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [standard, fips]
+    env:
+      IMAGE: ghcr.io/mindpool-labs/ballast
+      PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - name: Build and test the nonroot image
+        run: |
+          version="sha-$GITHUB_SHA"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-][a-zA-Z0-9.-]+)?$ ]]
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "Release tag commit $GITHUB_SHA is not reachable from origin/main" >&2
+              exit 1
+            fi
+
+            cargo_version="$(awk '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+            expected_tag="v${cargo_version}"
+            if [ "$GITHUB_REF_NAME" != "$expected_tag" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match Cargo.toml workspace version $expected_tag" >&2
+              exit 1
+            fi
+
+            if ! grep -Fxq "## [${cargo_version}]" CHANGELOG.md; then
+              echo "CHANGELOG.md is missing heading '## [${cargo_version}]'" >&2
+              exit 1
+            fi
+            version="$GITHUB_REF_NAME"
+          fi
+          tag="$IMAGE:$version-$PROFILE"
+          docker build -f "deploy/docker/Dockerfile.$PROFILE" -t "$tag" .
+          docker run --rm --read-only --network none "$tag" info
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - name: Scan the image archive with Syft
+        run: |
+          docker save "$TAG" -o "$RUNNER_TEMP/image.tar"
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/image.tar:/image.tar:ro" \
+            anchore/syft:v1.27.1@sha256:844ed6a928ef9396fac26d1de374e71dcaf80df14f05841670ed41619c5a718f docker-archive:/image.tar -o cyclonedx-json > sbom.cdx.json
+          jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' sbom.cdx.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ballast-${{ matrix.profile }}-cyclonedx
+          path: sbom.cdx.json
+          if-no-files-found: error
+      - name: Push and sign the registry digest with GitHub OIDC
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$TAG" | tee push.log
+          digest=$(awk '/digest: sha256:/ { print $3 }' push.log)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="$IMAGE@$digest"
+          cosign sign --yes "$ref"
+          cosign attest --yes --type cyclonedx --predicate sbom.cdx.json "$ref"
+          echo "$TAG → $ref" >> "$GITHUB_STEP_SUMMARY"

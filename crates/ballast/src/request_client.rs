@@ -256,6 +256,7 @@ pub(crate) struct VerifiedAttestationSession {
     pub(crate) base_url: String,
     pub(crate) bundle: AttestationBundleV1,
     pub(crate) tls_roots: RootCertStore,
+    use_pq: bool,
     pub(crate) server_hpke_pubkey: Option<[u8; 32]>,
     pub(crate) receipt_verifying_key: [u8; 32],
     pub(crate) audience_sha256: String,
@@ -409,7 +410,8 @@ pub(crate) async fn attest_server(
         ));
     }
 
-    let server_hpke_pubkey = if params.plaintext {
+    let use_pq = !params.plaintext && bundle.pq_hpke_public_key_base64.is_some();
+    let server_hpke_pubkey = if params.plaintext || use_pq {
         None
     } else {
         Some(decode_bundle_hpke_key_bytes(&bundle)?)
@@ -440,6 +442,7 @@ pub(crate) async fn attest_server(
         base_url,
         bundle,
         tls_roots,
+        use_pq,
         server_hpke_pubkey,
         receipt_verifying_key,
         audience_sha256,
@@ -613,6 +616,7 @@ fn decode_optional_hpke_key(
     bundle: &AttestationBundleV1,
     require_hpke: bool,
 ) -> Result<Option<[u8; 32]>, RequestClientError> {
+    let pq = crate::attest_client::pq_key(bundle)?;
     if let Some(encoded) = bundle.hpke_public_key_base64.as_deref() {
         let decoded = STANDARD
             .decode(encoded)
@@ -623,7 +627,8 @@ fn decode_optional_hpke_key(
         let _ = setup_base_sender(&key).map_err(|_| AttestClientError::InvalidHpkeKey)?;
         Ok(Some(key))
     } else {
-        if bundle.assurance_tier != AssuranceTier::SovereignLocal || require_hpke {
+        if pq.is_none() && (bundle.assurance_tier != AssuranceTier::SovereignLocal || require_hpke)
+        {
             return Err(AttestClientError::MissingHpkeKey.into());
         }
         Ok(None)
@@ -659,6 +664,7 @@ fn verify_confidential_tee_quote_local(
         verifying_key_bytes,
         hpke_pub,
     )?;
+    let transcript = crate::attest_client::bind_pq(bundle, transcript)?;
     let expected_report_data = sha512_chunks(&[&transcript]);
     verify_quote_report_data(&bundle.hardware_tee, &quote_bytes, &expected_report_data)?;
     Ok(())
@@ -692,6 +698,7 @@ fn verify_bundle_pki(
         verifying_key_bytes,
         hpke_pub,
     )?;
+    let v2_transcript = crate::attest_client::bind_pq(bundle, v2_transcript)?;
 
     let (family, gpu_arch) = parse_hardware_tee(&bundle.hardware_tee)?;
     match bundle.assurance_tier {
@@ -906,7 +913,7 @@ pub(crate) async fn dispatch_verified_request(
         session.bundle.assurance_tier,
         expires_at_unix,
         request_plaintext,
-        session.server_hpke_pubkey.as_ref(),
+        session,
     )
     .map_err(DispatchError::pre_send)?;
 
@@ -1053,9 +1060,44 @@ fn prepare_request_body(
     assurance_tier: AssuranceTier,
     expires_at_unix: u64,
     request_plaintext: &[u8],
-    server_hpke_pubkey: Option<&[u8; 32]>,
+    session: &VerifiedAttestationSession,
 ) -> Result<PreparedRequestBody, RequestClientError> {
-    let Some(server_pk) = server_hpke_pubkey else {
+    if session.use_pq {
+        let pk = crate::attest_client::pq_key(&session.bundle)?
+            .ok_or(AttestClientError::MissingHpkeKey)?;
+        let (enc, sender) = ballast_crypto::hpke_pq::setup_pq_sender(&pk)?;
+        let hash = ballast_crypto::sha256(&enc);
+        let aad = ballast_core::schema::build_hpke_request_aad_v3(
+            endpoint.path(),
+            request_id,
+            grant_id,
+            assurance_tier,
+            expires_at_unix,
+            &hash,
+        )?;
+        let (ct, key) = sender.seal(&aad, request_plaintext)?;
+        let envelope = ballast_core::schema::HpkeRequestEnvelopeV2 {
+            schema_version: ballast_core::schema::HPKE_SCHEMA_VERSION_V2.into(),
+            kem_id: 0x647a,
+            request_id: request_id.into(),
+            exp_unix: expires_at_unix,
+            enc_base64: STANDARD.encode(enc),
+            ciphertext_base64: STANDARD.encode(ct),
+        };
+        return Ok(PreparedRequestBody {
+            content_type: HPKE_MEDIA_TYPE,
+            body_bytes: Zeroizing::new(
+                serde_json::to_vec(&envelope)
+                    .map_err(|err| RequestClientError::Http(err.to_string()))?,
+            ),
+            hpke_session: Some(HpkeClientSession::Pq {
+                key,
+                hash,
+                expires_at_unix,
+            }),
+        });
+    }
+    let Some(server_pk) = session.server_hpke_pubkey.as_ref() else {
         return Ok(PreparedRequestBody {
             content_type: "application/json",
             body_bytes: Zeroizing::new(request_plaintext.to_vec()),
@@ -1102,7 +1144,7 @@ fn prepare_request_body(
     Ok(PreparedRequestBody {
         content_type: HPKE_MEDIA_TYPE,
         body_bytes: serialized,
-        hpke_session: Some(HpkeClientSession {
+        hpke_session: Some(HpkeClientSession::Classical {
             response_keypair,
             request_enc,
         }),
@@ -1118,9 +1160,16 @@ pub(crate) async fn execute_request(cfg: &RequestConfig<'_>) -> Result<(), Reque
     Ok(())
 }
 
-struct HpkeClientSession {
-    response_keypair: RecipientKeypair,
-    request_enc: [u8; 32],
+enum HpkeClientSession {
+    Classical {
+        response_keypair: RecipientKeypair,
+        request_enc: [u8; 32],
+    },
+    Pq {
+        key: ballast_crypto::hpke_pq::PqResponseKey<ballast_crypto::hpke_pq::ResponseOpener>,
+        hash: [u8; 32],
+        expires_at_unix: u64,
+    },
 }
 
 struct RequestVerificationContext<'a> {
@@ -1195,8 +1244,8 @@ async fn send_and_verify_response(
     }
 
     let result = match (hpke_session, stream) {
-        (Some(session), false) => handle_hpke_single_shot(response, &session, ctx).await,
-        (Some(session), true) => handle_hpke_stream(response, &session, ctx).await,
+        (Some(session), false) => handle_hpke_single_shot(response, session, ctx).await,
+        (Some(session), true) => handle_hpke_stream(response, session, ctx).await,
         (None, false) => handle_plaintext_single_shot(response, ctx).await,
         (None, true) => handle_plaintext_stream(response, ctx).await,
     };
@@ -1204,9 +1253,92 @@ async fn send_and_verify_response(
     result.map_err(DispatchError::post_send)
 }
 
+fn open_single(
+    session: HpkeClientSession,
+    body: &[u8],
+    ctx: &RequestVerificationContext<'_>,
+) -> Result<(Zeroizing<Vec<u8>>, String), RequestClientError> {
+    let (plaintext, response_enc, ciphertext) = match session {
+        HpkeClientSession::Pq {
+            key,
+            hash,
+            expires_at_unix,
+        } => {
+            let envelope: ballast_core::schema::HpkeResponseEnvelopeV2 =
+                parse_json_no_duplicate_keys(body)?;
+            envelope.validate()?;
+            let enc = STANDARD
+                .decode(envelope.enc_base64)
+                .map_err(|_| CryptoError::Base64("response enc"))?;
+            if envelope.request_id != ctx.request_id
+                || envelope.exp_unix != expires_at_unix
+                || ballast_crypto::sha256(&enc) != hash
+            {
+                return Err(RequestClientError::ModeMismatch(
+                    "X-Wing response binding mismatch",
+                ));
+            }
+            let ciphertext = STANDARD
+                .decode(envelope.ciphertext_base64)
+                .map_err(|_| CryptoError::Base64("response ciphertext"))?;
+            let aad = ballast_core::schema::pq_response_aad(
+                ctx.request_id,
+                ctx.grant_id,
+                ctx.bundle.assurance_tier,
+                &hash,
+                false,
+            )?;
+            (key.open_response(&aad, &ciphertext)?, hash, ciphertext)
+        }
+        HpkeClientSession::Classical {
+            response_keypair,
+            request_enc,
+        } => {
+            let envelope: HpkeResponseEnvelopeV1 = parse_json_no_duplicate_keys(body)?;
+            envelope.validate()?;
+            if envelope.request_id != ctx.request_id {
+                return Err(RequestClientError::ReceiptVerificationFailed(
+                    "HPKE response envelope request_id mismatch",
+                ));
+            }
+
+            let response_enc_vec = STANDARD
+                .decode(&envelope.enc_base64)
+                .map_err(|_| CryptoError::Base64("hpke response enc"))?;
+            let response_enc: [u8; 32] = response_enc_vec
+                .try_into()
+                .map_err(|_| CryptoError::Hpke("HPKE response enc must be 32 bytes"))?;
+            let ciphertext = STANDARD
+                .decode(&envelope.ciphertext_base64)
+                .map_err(|_| CryptoError::Base64("hpke response ciphertext"))?;
+
+            let resp_aad = build_hpke_response_aad(
+                ctx.request_id,
+                ctx.grant_id,
+                ctx.bundle.assurance_tier,
+                &request_enc,
+            )?;
+            let plaintext = open_once(
+                response_keypair.secret(),
+                &response_enc,
+                HPKE_INFO_V1,
+                &resp_aad,
+                &ciphertext,
+            )?;
+
+            (plaintext, response_enc, ciphertext)
+        }
+    };
+    let mut digest_input = Vec::with_capacity(response_enc.len().saturating_add(ciphertext.len()));
+    digest_input.extend_from_slice(&response_enc);
+    digest_input.extend_from_slice(&ciphertext);
+    let expected_digest = sha256_hex(&digest_input);
+
+    Ok((plaintext, expected_digest))
+}
 async fn handle_hpke_single_shot(
     response: hyper::Response<hyper::body::Incoming>,
-    session: &HpkeClientSession,
+    session: HpkeClientSession,
     ctx: &RequestVerificationContext<'_>,
 ) -> Result<(VerifiedOutput, Option<InferenceReceiptV1>), RequestClientError> {
     let headers = response.headers().clone();
@@ -1227,43 +1359,7 @@ async fn handle_hpke_single_shot(
         .map_err(|_| RequestClientError::ResponseTooLarge)?
         .to_bytes();
 
-    let envelope: HpkeResponseEnvelopeV1 = parse_json_no_duplicate_keys(&body)?;
-    envelope.validate()?;
-    if envelope.request_id != ctx.request_id {
-        return Err(RequestClientError::ReceiptVerificationFailed(
-            "HPKE response envelope request_id mismatch",
-        ));
-    }
-
-    let response_enc_vec = STANDARD
-        .decode(&envelope.enc_base64)
-        .map_err(|_| CryptoError::Base64("hpke response enc"))?;
-    let response_enc: [u8; 32] = response_enc_vec
-        .try_into()
-        .map_err(|_| CryptoError::Hpke("HPKE response enc must be 32 bytes"))?;
-    let ciphertext = STANDARD
-        .decode(&envelope.ciphertext_base64)
-        .map_err(|_| CryptoError::Base64("hpke response ciphertext"))?;
-
-    let resp_aad = build_hpke_response_aad(
-        ctx.request_id,
-        ctx.grant_id,
-        ctx.bundle.assurance_tier,
-        &session.request_enc,
-    )?;
-    let plaintext = open_once(
-        session.response_keypair.secret(),
-        &response_enc,
-        HPKE_INFO_V1,
-        &resp_aad,
-        &ciphertext,
-    )?;
-
-    let mut digest_input = Vec::with_capacity(response_enc.len().saturating_add(ciphertext.len()));
-    digest_input.extend_from_slice(&response_enc);
-    digest_input.extend_from_slice(&ciphertext);
-    let expected_digest = sha256_hex(&digest_input);
-
+    let (plaintext, expected_digest) = open_single(session, &body, ctx)?;
     if let Some(ref receipt) = receipt {
         verify_receipt_checks(
             receipt,
@@ -1319,7 +1415,7 @@ async fn handle_plaintext_single_shot(
 
 async fn handle_hpke_stream(
     response: hyper::Response<hyper::body::Incoming>,
-    session: &HpkeClientSession,
+    session: HpkeClientSession,
     ctx: &RequestVerificationContext<'_>,
 ) -> Result<(VerifiedOutput, Option<InferenceReceiptV1>), RequestClientError> {
     let headers = response.headers().clone();
@@ -1351,13 +1447,7 @@ async fn handle_hpke_stream(
         .try_into()
         .map_err(|_| RequestClientError::InvalidResponseHeader(HPKE_RESPONSE_ENC_HEADER))?;
 
-    let mut opener = setup_base_stream_recipient(&response_enc, session.response_keypair.secret())?;
-    let aad_prefix = build_hpke_stream_aad_prefix(
-        ctx.request_id,
-        ctx.grant_id,
-        ctx.bundle.assurance_tier,
-        &session.request_enc,
-    )?;
+    let (mut opener, aad_prefix) = stream_opener(session, response_enc, ctx)?;
     let mut digest = HpkeStreamDigest::new(&response_enc);
 
     let mut output = VerifiedOutput::default();
@@ -1415,11 +1505,80 @@ async fn handle_hpke_stream(
     Ok((output, Some(receipt)))
 }
 
+fn stream_opener(
+    session: HpkeClientSession,
+    response_enc: [u8; 32],
+    ctx: &RequestVerificationContext<'_>,
+) -> Result<(StreamOpener, Vec<u8>), RequestClientError> {
+    Ok(match session {
+        HpkeClientSession::Pq { key, hash, .. } => {
+            if response_enc != hash {
+                return Err(RequestClientError::ModeMismatch(
+                    "X-Wing stream binding mismatch",
+                ));
+            }
+            (
+                StreamOpener::Pq(key.into_stream_opener()),
+                ballast_core::schema::pq_response_aad(
+                    ctx.request_id,
+                    ctx.grant_id,
+                    ctx.bundle.assurance_tier,
+                    &hash,
+                    true,
+                )?,
+            )
+        }
+        HpkeClientSession::Classical {
+            response_keypair,
+            request_enc,
+        } => (
+            StreamOpener::Classical(setup_base_stream_recipient(
+                &response_enc,
+                response_keypair.secret(),
+            )?),
+            build_hpke_stream_aad_prefix(
+                ctx.request_id,
+                ctx.grant_id,
+                ctx.bundle.assurance_tier,
+                &request_enc,
+            )?,
+        ),
+    })
+}
+enum StreamOpener {
+    Classical(ballast_crypto::hpke::StreamRecipientContext),
+    Pq(ballast_crypto::hpke_pq::PqStreamOpener),
+}
+impl StreamOpener {
+    fn is_completed(&self) -> bool {
+        match self {
+            Self::Classical(c) => c.is_completed(),
+            Self::Pq(c) => c.is_completed(),
+        }
+    }
+    fn next_seq(&self) -> u64 {
+        match self {
+            Self::Classical(c) => c.next_seq(),
+            Self::Pq(c) => c.next_seq(),
+        }
+    }
+    fn open_chunk(
+        &mut self,
+        aad: &[u8],
+        ct: &[u8],
+        fin: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        match self {
+            Self::Classical(c) => c.open_chunk(aad, ct, fin),
+            Self::Pq(c) => c.open_chunk(aad, ct, fin),
+        }
+    }
+}
 #[allow(clippy::too_many_arguments)]
 fn process_hpke_sse_event(
     endpoint: CliEndpoint,
     event: ParsedSseEvent,
-    opener: &mut ballast_crypto::hpke::StreamRecipientContext,
+    opener: &mut StreamOpener,
     aad_prefix: &[u8],
     digest: &mut HpkeStreamDigest,
     seen_responses_terminal: &mut bool,
@@ -2939,6 +3098,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: "b".repeat(64),
             tls_spki_sha256: "c".repeat(64),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: kp.verifying_key_base64(),
             nonce: "00112233445566778899aabbccddeeff".to_owned(),
@@ -3261,6 +3421,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: manifest_sha,
             tls_spki_sha256: spki.to_owned(),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: match mode {
                 MockServerMode::SovereignLocalPlaintextSingleShot {
                     omit_hpke_key: true,

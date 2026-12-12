@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#![forbid(unsafe_code)]
+
 //! OpenAI-compatible TLS 1.3 proxy perimeter with OAGS enforcement and content-free OIPS signals.
 //!
 //! The perimeter terminates TLS 1.3 and admits a request only with a valid `X-OAGS-Grant`.
@@ -27,6 +29,7 @@ mod receipt;
 pub mod reload;
 mod replay;
 mod responses;
+mod restrictions;
 mod route;
 mod router;
 mod server;
@@ -38,7 +41,7 @@ mod upstream;
 #[cfg(test)]
 mod adversarial_tests;
 
-pub use config::{HpkeMode, ProxyConfig, WeightSource};
+pub use config::{HpkeMode, ProxyConfig, SealedLoraAdapter, WeightSource};
 pub use error::ProxyError;
 pub use export::{spawn_exporters, ExportHandles, SinkConfig};
 pub use kms::KmsConfig;

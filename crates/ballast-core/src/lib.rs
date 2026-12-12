@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#![forbid(unsafe_code)]
+
 //! Core types, 3-tier honest assurance profiles, fail-closed startup guardrails,
 //! zeroized secret wrappers, endpoint validation, and versioned wire schemas for Ballast.
 

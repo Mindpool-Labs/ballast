@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#![forbid(unsafe_code)]
+
 //! FIPS 140-3 TLS 1.3, streaming weight verification, HKDF key derivation,
 //! Ed25519 receipts, and RFC 9180 HPKE primitives for Ballast.
 
@@ -125,7 +127,8 @@ pub(crate) fn fixed<const N: usize>(src: &[u8]) -> [u8; N] {
 }
 
 /// Computes SHA-256 over one byte slice.
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+#[must_use]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     fixed(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref())
 }
 

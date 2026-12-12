@@ -629,11 +629,57 @@ fn unseal_into(
     expected_sha256: &str,
     ramfs_required: bool,
 ) -> Result<RamWeightsGuard> {
+    unseal_reader(
+        open_archive(archive_path)?,
+        ram_dir,
+        key_provider,
+        expected_sha256,
+        ramfs_required,
+    )
+}
+
+/// Reads a bounded sealed adapter exactly once, then authenticates and extracts that buffer.
+///
+/// # Errors
+/// Rejects nonregular archives, digest mismatches, non-ramfs destinations and invalid contents.
+pub fn unseal_lora_to_ram(
+    path: &Path,
+    ram_dir: &Path,
+    provider: &dyn WeightKeyProvider,
+    archive_hash: &str,
+    weights_hash: &str,
+) -> Result<RamWeightsGuard> {
+    const CAP: u64 = 1024 * 1024 * 1024;
+    let file = open_archive(path)?;
+    let size = file.metadata()?.len();
+    if size > CAP {
+        return Err(CryptoError::SealedArchive("adapter exceeds 1 GiB"));
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    bytes
+        .try_reserve_exact(to_usize(size)?)
+        .map_err(|_| CryptoError::SealedArchive("adapter allocation failed"))?;
+    file.take(size.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() != to_usize(size)? || crate::sha256_hex(&bytes) != archive_hash {
+        return Err(CryptoError::WeightsDigestMismatch);
+    }
+    let guard = unseal_reader(bytes.as_slice(), ram_dir, provider, weights_hash, true)?;
+    crate::weights::verify_weights_path_ramfs(&guard.weights_path(), weights_hash)?;
+    Ok(guard)
+}
+
+fn unseal_reader(
+    archive: impl Read,
+    ram_dir: &Path,
+    key_provider: &dyn WeightKeyProvider,
+    expected_sha256: &str,
+    ramfs_required: bool,
+) -> Result<RamWeightsGuard> {
     let expected = parse_expected_digest(expected_sha256)?;
-    let dek = key_provider.load_dek()?;
     let ram_fd = open_ram_dir(ram_dir, ramfs_required)?;
+    let dek = key_provider.load_dek()?;
     mkdirat(&ram_fd, STAGING_DIR, Mode::RWXU)?;
-    match extract_and_publish(archive_path, &dek, &ram_fd, expected) {
+    match extract_and_publish(archive, &dek, &ram_fd, expected) {
         Ok(verified) => Ok(RamWeightsGuard {
             dir: ram_fd,
             ram_dir: ram_dir.to_path_buf(),
@@ -648,12 +694,11 @@ fn unseal_into(
 }
 
 fn extract_and_publish(
-    archive_path: &Path,
+    archive: impl Read,
     dek: &WeightDek,
     ram_fd: &OwnedFd,
     expected: [u8; DIGEST_LEN],
 ) -> Result<VerifiedWeights> {
-    let archive = open_archive(archive_path)?;
     let staging = openat(
         ram_fd,
         STAGING_DIR,
@@ -1554,6 +1599,32 @@ mod tests {
         assert!(validate_path(at_limit_len.as_bytes()).is_ok());
         let depth_16 = format!("{}f", "d/".repeat(15));
         assert!(validate_path(depth_16.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn sealed_adapter_checks_buffer_before_key_release() -> TestResult {
+        struct NoRelease;
+        impl WeightKeyProvider for NoRelease {
+            fn load_dek(&self) -> Result<WeightDek> {
+                Err(CryptoError::WeightKeyFile("unexpected release"))
+            }
+        }
+        let tmp = tempfile::tempdir()?;
+        let (archive, expected) = one_file_archive(tmp.path())?;
+        let ram = make_ram_dir(tmp.path())?;
+        let wrong = "a".repeat(64);
+        assert!(matches!(
+            unseal_lora_to_ram(&archive, &ram, &NoRelease, &wrong, &expected),
+            Err(CryptoError::WeightsDigestMismatch)
+        ));
+        let hash = crate::sha256_hex(&std::fs::read(&archive)?);
+        let result = unseal_lora_to_ram(&archive, &ram, &NoRelease, &hash, &expected);
+        #[cfg(not(target_os = "linux"))]
+        assert!(matches!(result, Err(CryptoError::UnsupportedPlatform)));
+        #[cfg(target_os = "linux")]
+        assert!(matches!(result, Err(CryptoError::RamDirNotRamfs)));
+        assert!(ram_is_empty(&ram)?);
+        Ok(())
     }
 
     #[test]

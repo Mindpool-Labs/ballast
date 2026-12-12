@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "ballast"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "ballast-attest",
  "ballast-core",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "ballast-attest"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "ballast-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64",
  "rustix",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "ballast-crypto"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "aws-lc-rs",
  "ballast-core",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "ballast-gpu-collector"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "ballast-attest",
  "ballast-core",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "ballast-proxy"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "axum",
  "ballast-attest",

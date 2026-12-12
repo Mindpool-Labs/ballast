@@ -395,6 +395,36 @@ pub struct ClientProxyArgs {
         .args(["oags_issuer_id", "oags_issuer_keys_file"])
 ))]
 pub struct ServeArgs {
+    /// Detached Ed25519 approval for clearing restrictions from earlier snapshots.
+    #[arg(long,requires_all=["restriction_snapshot_file","restriction_clearance_key"])]
+    pub restriction_clearance_file: Option<PathBuf>,
+    /// Local policy owner's pinned base64 Ed25519 public key.
+    #[arg(long, requires = "restriction_clearance_file")]
+    pub restriction_clearance_key: Option<String>,
+    /// `ID=ARCHIVE:RAM_DIR:ARCHIVE_SHA256:WEIGHTS_SHA256:TEE_POLICY_SHA256`
+    #[arg(long = "sealed-lora-adapter")]
+    pub sealed_lora_adapters: Vec<String>,
+    #[arg(long,requires_all=["lora_kms_ca_cert","lora_kms_pin_spki","sealed_lora_adapters"])]
+    pub lora_kms_url: Option<String>,
+    #[arg(long, requires = "lora_kms_url")]
+    pub lora_kms_ca_cert: Option<PathBuf>,
+    #[arg(long, requires = "lora_kms_url")]
+    pub lora_kms_pin_spki: Option<String>,
+    #[arg(long)]
+    pub probe_listen: Option<SocketAddr>,
+    #[arg(long)]
+    pub client_ca_file: Option<PathBuf>,
+    #[arg(long)]
+    pub client_crl_file: Option<PathBuf>,
+    #[arg(long)]
+    pub restriction_snapshot_file: Option<PathBuf>,
+    #[arg(long,value_parser=["prefer-pq","require-pq"])]
+    pub hpke_policy: Option<String>,
+    #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u64).range(1..=600))]
+    pub shutdown_drain_secs: u64,
+    #[arg(long,default_value_t=15,value_parser=clap::value_parser!(u64).range(1..=120))]
+    pub upstream_health_grace_secs: u64,
+
     /// TLS listener socket address.
     #[arg(long)]
     pub listen: SocketAddr,
@@ -1320,6 +1350,81 @@ fn parse_lora_adapters(
     Ok(parsed)
 }
 
+fn configure_sealed_lora(args: &ServeArgs, cfg: &mut ProxyConfig) -> Result<(), CliError> {
+    if args.sealed_lora_adapters.is_empty() {
+        return Ok(());
+    }
+    if cfg.assurance_tier == AssuranceTier::SovereignLocal
+        || args.hpke_policy.as_deref() == Some("require-pq")
+    {
+        return Err(CliError::InvalidArgument(
+            "sealed adapters require a confidential tier and classical KMS wrapping",
+        ));
+    }
+    let (Some(url), Some(ca), Some(pin)) = (
+        &args.lora_kms_url,
+        &args.lora_kms_ca_cert,
+        &args.lora_kms_pin_spki,
+    ) else {
+        return Err(CliError::InvalidArgument(
+            "sealed adapters require --lora-kms-url, --lora-kms-ca-cert and --lora-kms-pin-spki",
+        ));
+    };
+    cfg.lora_kms = Some(KmsConfig::new(
+        url.clone(),
+        read_file_capped(ca, MAX_CLI_FILE_BYTES)?,
+        pin.clone(),
+        true,
+    ));
+    for spec in &args.sealed_lora_adapters {
+        let invalid = || CliError::InvalidArgument("invalid --sealed-lora-adapter");
+        let (id, fields) = spec.split_once('=').ok_or_else(invalid)?;
+        let parts = fields.split(':').collect::<Vec<_>>();
+        let [archive, ram, archive_hash, weights, policy] = parts.as_slice() else {
+            return Err(invalid());
+        };
+        if parts.contains(&"") {
+            return Err(invalid());
+        }
+        cfg.sealed_lora_adapters
+            .push(ballast_proxy::SealedLoraAdapter {
+                adapter_id: id.into(),
+                archive_path: archive.into(),
+                ram_dir: ram.into(),
+                archive_sha256: (*archive_hash).into(),
+                expected_sha256: (*weights).into(),
+                tee_policy_sha256: (*policy).into(),
+            });
+    }
+    Ok(())
+}
+fn configure_listener(args: &ServeArgs, proxy_cfg: &mut ProxyConfig) -> Result<(), CliError> {
+    proxy_cfg.hpke_policy = args.hpke_policy.as_deref().map(|p| {
+        if p == "require-pq" {
+            ballast_crypto::hpke_pq::HpkePolicy::RequirePq
+        } else {
+            ballast_crypto::hpke_pq::HpkePolicy::PreferPq
+        }
+    });
+    proxy_cfg.probe_listen = args.probe_listen;
+    proxy_cfg.shutdown_drain_secs = args.shutdown_drain_secs;
+    proxy_cfg.upstream_health_grace_secs = args.upstream_health_grace_secs;
+    proxy_cfg.client_ca_file.clone_from(&args.client_ca_file);
+    proxy_cfg.client_crl_file.clone_from(&args.client_crl_file);
+    proxy_cfg
+        .restriction_snapshot_file
+        .clone_from(&args.restriction_snapshot_file);
+    if let (Some(path), Some(key)) = (
+        &args.restriction_clearance_file,
+        &args.restriction_clearance_key,
+    ) {
+        proxy_cfg.restriction_clearance = Some((
+            path.clone(),
+            ballast_crypto::parse_strict_ed25519_verifying_key_base64(key)?,
+        ));
+    }
+    Ok(())
+}
 pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliError> {
     let tier: AssuranceTier = args.assurance_tier.into();
     let backend: BackendKind = args.backend.into();
@@ -1397,7 +1502,9 @@ pub(crate) fn build_proxy_config(args: &ServeArgs) -> Result<ProxyConfig, CliErr
     proxy_cfg.assurance_tier = tier;
     proxy_cfg.allow_loopback_upstream = args.allow_loopback_upstream;
     proxy_cfg.weight_source = Some(weight_source);
+    configure_sealed_lora(args, &mut proxy_cfg)?;
     proxy_cfg.hpke_mode = hpke_mode;
+    configure_listener(args, &mut proxy_cfg)?;
     proxy_cfg
         .expected_weights_sha256
         .clone_from(&args.expected_weight_sha256);
@@ -1683,7 +1790,20 @@ pub(crate) fn sovereign_local_test_args(
         model_id: model_id.to_owned(),
         weights_path: Some(weights_path),
         expected_weight_sha256: None,
+        probe_listen: None,
+        client_ca_file: None,
+        client_crl_file: None,
+        restriction_snapshot_file: None,
+        restriction_clearance_file: None,
+        restriction_clearance_key: None,
+        hpke_policy: None,
+        shutdown_drain_secs: 60,
+        upstream_health_grace_secs: 15,
         lora_adapters: Vec::new(),
+        sealed_lora_adapters: Vec::new(),
+        lora_kms_url: None,
+        lora_kms_ca_cert: None,
+        lora_kms_pin_spki: None,
         assurance_tier: CliAssuranceTier::SovereignLocal,
         require_fips: false,
         enable_hpke: false,
@@ -1914,7 +2034,20 @@ mod tests {
             model_id: "meta-llama-3-8b".to_owned(),
             weights_path: Some(weights_dir.clone()),
             expected_weight_sha256: None,
+            probe_listen: None,
+            client_ca_file: None,
+            client_crl_file: None,
+            restriction_snapshot_file: None,
+            restriction_clearance_file: None,
+            restriction_clearance_key: None,
+            hpke_policy: None,
+            shutdown_drain_secs: 60,
+            upstream_health_grace_secs: 15,
             lora_adapters: Vec::new(),
+            sealed_lora_adapters: Vec::new(),
+            lora_kms_url: None,
+            lora_kms_ca_cert: None,
+            lora_kms_pin_spki: None,
             assurance_tier: tier,
             require_fips: false,
             enable_hpke: false,
@@ -2028,6 +2161,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn serve_validates_mutually_consistent_sealed_weights_flags() -> Result<(), Box<dyn Error>> {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
@@ -2056,7 +2190,20 @@ mod tests {
             model_id: "meta-llama-3-8b".to_owned(),
             weights_path: None,
             expected_weight_sha256: None,
+            probe_listen: None,
+            client_ca_file: None,
+            client_crl_file: None,
+            restriction_snapshot_file: None,
+            restriction_clearance_file: None,
+            restriction_clearance_key: None,
+            hpke_policy: None,
+            shutdown_drain_secs: 60,
+            upstream_health_grace_secs: 15,
             lora_adapters: Vec::new(),
+            sealed_lora_adapters: Vec::new(),
+            lora_kms_url: None,
+            lora_kms_ca_cert: None,
+            lora_kms_pin_spki: None,
             assurance_tier: CliAssuranceTier::SovereignLocal,
             require_fips: false,
             enable_hpke: false,
@@ -2162,7 +2309,20 @@ mod tests {
             model_id: "meta-llama-3-8b".to_owned(),
             weights_path: None,
             expected_weight_sha256: None,
+            probe_listen: None,
+            client_ca_file: None,
+            client_crl_file: None,
+            restriction_snapshot_file: None,
+            restriction_clearance_file: None,
+            restriction_clearance_key: None,
+            hpke_policy: None,
+            shutdown_drain_secs: 60,
+            upstream_health_grace_secs: 15,
             lora_adapters: Vec::new(),
+            sealed_lora_adapters: Vec::new(),
+            lora_kms_url: None,
+            lora_kms_ca_cert: None,
+            lora_kms_pin_spki: None,
             assurance_tier: CliAssuranceTier::SovereignLocal,
             require_fips: false,
             enable_hpke: false,

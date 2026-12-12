@@ -2,7 +2,7 @@
 
 This runbook describes how to deploy Ballast in **`confidential-gpu`** mode on Linux Confidential VMs equipped with **AMD SEV-SNP** or **Intel TDX** plus **NVIDIA Hopper H100** or **NVIDIA Blackwell B200** GPUs (1 to 16 GPUs per node).
 
-`confidential-gpu` enforces dual CPU + GPU hardware attestation (`report_data` v3 transcript chaining), offline vendor PKI + CRL verification, FIPS 140-3 TLS 1.3, end-to-end RFC 9180 HPKE request/response encryption, swap-free `ramfs` unsealing of `BLSTW01` model weights, and zero-network Python inference over `0o600` Unix domain sockets.
+`confidential-gpu` enforces dual CPU + GPU hardware attestation (`report_data` v3 transcript chaining), offline vendor PKI + CRL verification, FIPS-capable TLS 1.3 (`aws-lc-fips-sys`; no CMVP validation claimed), end-to-end RFC 9180 HPKE request/response encryption, swap-free `ramfs` unsealing of `BLSTW01` model weights, and zero-network Python inference over `0o600` Unix domain sockets.
 
 > **Important:** `TeePolicy` JSON files (`tee-policy-h100.example.json`, `tee-policy-b200.example.json`) use `#[serde(deny_unknown_fields)]`. Never add comment keys (`//`, `_comment`) or unknown fields to a `TeePolicy` file; Ballast fails closed on any unexpected key.
 

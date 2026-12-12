@@ -632,6 +632,8 @@ pub struct AttestationBundlePayloadV1 {
     pub image_digest: Option<String>,
     pub model_manifest_sha256: String,
     pub tls_spki_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_hpke_public_key_base64: Option<String>,
     pub hpke_public_key_base64: Option<String>,
     pub receipt_verifying_key_base64: String,
     pub nonce: String,
@@ -664,6 +666,17 @@ impl AttestationBundlePayloadV1 {
     /// # Errors
     /// Returns [`SchemaError`] on malformed fields.
     pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.pq_hpke_public_key_base64.as_ref().is_some_and(|s| {
+            s.len() != 1624
+                || !STANDARD
+                    .decode(s)
+                    .is_ok_and(|b| b.len() == 1216 && STANDARD.encode(b) == *s)
+        }) {
+            return Err(SchemaError::InvalidField {
+                field: "pq_hpke_public_key_base64",
+                reason: "expected canonical X-Wing public key",
+            });
+        }
         if self.schema_version != ATTESTATION_SCHEMA_VERSION {
             return Err(SchemaError::InvalidSchemaVersion {
                 expected: ATTESTATION_SCHEMA_VERSION,
@@ -724,7 +737,7 @@ impl AttestationBundlePayloadV1 {
                 reason: "confidential-gpu requires pinned or RAM-only unsealed weights",
             });
         }
-        if self.hpke_public_key_base64.is_none() {
+        if self.hpke_public_key_base64.is_none() && self.pq_hpke_public_key_base64.is_none() {
             return Err(SchemaError::InvalidField {
                 field: "hpke_public_key_base64",
                 reason: "confidential-gpu requires an attested HPKE public key",
@@ -812,6 +825,7 @@ impl AttestationBundlePayloadV1 {
             image_digest: self.image_digest,
             model_manifest_sha256: self.model_manifest_sha256,
             tls_spki_sha256: self.tls_spki_sha256,
+            pq_hpke_public_key_base64: self.pq_hpke_public_key_base64,
             hpke_public_key_base64: self.hpke_public_key_base64,
             receipt_verifying_key_base64: self.receipt_verifying_key_base64,
             nonce: self.nonce,
@@ -838,6 +852,8 @@ pub struct AttestationBundleV1 {
     pub image_digest: Option<String>,
     pub model_manifest_sha256: String,
     pub tls_spki_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_hpke_public_key_base64: Option<String>,
     pub hpke_public_key_base64: Option<String>,
     pub receipt_verifying_key_base64: String,
     pub nonce: String,
@@ -866,6 +882,7 @@ impl AttestationBundleV1 {
             image_digest: self.image_digest.clone(),
             model_manifest_sha256: self.model_manifest_sha256.clone(),
             tls_spki_sha256: self.tls_spki_sha256.clone(),
+            pq_hpke_public_key_base64: self.pq_hpke_public_key_base64.clone(),
             hpke_public_key_base64: self.hpke_public_key_base64.clone(),
             receipt_verifying_key_base64: self.receipt_verifying_key_base64.clone(),
             nonce: self.nonce.clone(),
@@ -1538,6 +1555,42 @@ pub fn build_kms_dek_aad(
     push_len_prefixed(&mut out, challenge_nonce_hex.as_bytes())?;
     push_len_prefixed(&mut out, kms_hpke_pub_32)?;
     push_len_prefixed(&mut out, bundle_payload_sha512)?;
+    Ok(out)
+}
+
+/// Adapter-only release binding. The base model AAD remains unchanged.
+///
+/// # Errors
+/// Rejects invalid policy and manifest identifiers.
+pub fn build_kms_lora_dek_aad(
+    nonce: &str,
+    payload: &[u8; 64],
+    policy: &str,
+    adapter: &str,
+    archive: &str,
+    weights: &str,
+) -> Result<Vec<u8>, SchemaError> {
+    validate_adapter_id(adapter)?;
+    if ![policy, archive, weights]
+        .into_iter()
+        .all(is_valid_sha256_hex)
+    {
+        return Err(SchemaError::InvalidField {
+            field: "lora",
+            reason: "invalid digest",
+        });
+    }
+    let mut out = b"ballast:kms:lora:dek:aad:v1\0".to_vec();
+    for field in [
+        nonce.as_bytes(),
+        payload.as_slice(),
+        policy.as_bytes(),
+        adapter.as_bytes(),
+        archive.as_bytes(),
+        weights.as_bytes(),
+    ] {
+        push_len_prefixed(&mut out, field)?;
+    }
     Ok(out)
 }
 
@@ -2626,6 +2679,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: hex64('a'),
             tls_spki_sha256: hex64('b'),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
             nonce: "0123456789abcdef".repeat(2),
@@ -2650,6 +2704,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: hex64('a'),
             tls_spki_sha256: hex64('b'),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(STANDARD.encode([2u8; 32])),
             receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
             nonce: "0123456789abcdef".repeat(2),
@@ -2718,6 +2773,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: hex64('a'),
             tls_spki_sha256: hex64('b'),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(STANDARD.encode([2u8; 32])),
             receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
             nonce: "0123456789abcdef".repeat(2),
@@ -2985,6 +3041,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: hex64('a'),
             tls_spki_sha256: hex64('b'),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
             nonce: "0123456789abcdef".repeat(2),
@@ -3118,4 +3175,107 @@ mod tests {
         assert!(bad_receipt.validate().is_err());
         Ok(())
     }
+}
+
+pub const REPORT_DATA_V4_DOMAIN: &[u8] = b"ballast:report-data:v4\0";
+pub const HPKE_REQUEST_AAD_V3_DOMAIN: &[u8] = b"ballast:hpke:req:v3\0";
+pub const HPKE_SCHEMA_VERSION_V2: &str = "ballast.hpke.v2";
+
+/// Wraps the exact output of the v2 builder before optional GPU binding.
+///
+/// # Errors
+/// Rejects a transcript whose length cannot fit in four bytes.
+pub fn build_report_data_v4_transcript(
+    v2: &[u8],
+    digest: &[u8; 32],
+) -> Result<Vec<u8>, SchemaError> {
+    let mut out = REPORT_DATA_V4_DOMAIN.to_vec();
+    push_len_prefixed(&mut out, v2)?;
+    out.push(1);
+    out.extend_from_slice(digest);
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HpkeRequestEnvelopeV2 {
+    pub schema_version: String,
+    pub kem_id: u16,
+    pub request_id: String,
+    pub exp_unix: u64,
+    pub enc_base64: String,
+    pub ciphertext_base64: String,
+}
+/// The response echoes the authenticated request encapsulation and expiration.
+pub type HpkeResponseEnvelopeV2 = HpkeRequestEnvelopeV2;
+
+impl HpkeRequestEnvelopeV2 {
+    /// # Errors
+    /// Rejects noncanonical or malformed X-Wing fields.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != HPKE_SCHEMA_VERSION_V2
+            || self.kem_id != 0x647a
+            || !is_valid_tenant_id(&self.request_id)
+            || self.enc_base64.len() != 1496
+            || !STANDARD
+                .decode(&self.enc_base64)
+                .is_ok_and(|b| b.len() == 1120)
+            || !STANDARD
+                .decode(&self.ciphertext_base64)
+                .is_ok_and(|b| b.len() >= 16)
+        {
+            return Err(SchemaError::InvalidField {
+                field: "hpke",
+                reason: "invalid X-Wing envelope",
+            });
+        }
+        check_safe_int("exp_unix", self.exp_unix)
+    }
+}
+
+/// # Errors
+/// Rejects an empty endpoint or oversized identifier.
+pub fn build_hpke_request_aad_v3(
+    path: &str,
+    id: &str,
+    grant: &str,
+    tier: AssuranceTier,
+    exp: u64,
+    hash: &[u8; 32],
+) -> Result<Vec<u8>, SchemaError> {
+    if path.is_empty() {
+        return Err(SchemaError::InvalidField {
+            field: "endpoint_path",
+            reason: "empty endpoint",
+        });
+    }
+    let mut out = HPKE_REQUEST_AAD_V3_DOMAIN.to_vec();
+    for field in [path, id, grant, assurance_tier_str(tier)] {
+        push_len_prefixed(&mut out, field.as_bytes())?;
+    }
+    out.extend_from_slice(&exp.to_be_bytes());
+    out.extend_from_slice(&0x647au16.to_be_bytes());
+    push_len_prefixed(&mut out, hash)?;
+    Ok(out)
+}
+
+/// # Errors
+/// Rejects oversized identifiers.
+pub fn pq_response_aad(
+    id: &str,
+    grant: &str,
+    tier: AssuranceTier,
+    hash: &[u8; 32],
+    stream: bool,
+) -> Result<Vec<u8>, SchemaError> {
+    let mut out = if stream {
+        b"ballast:hpke:stream:chunk:v2\0".to_vec()
+    } else {
+        b"ballast:hpke:resp:v2\0".to_vec()
+    };
+    for field in [id, grant, assurance_tier_str(tier)] {
+        push_len_prefixed(&mut out, field.as_bytes())?;
+    }
+    push_len_prefixed(&mut out, hash)?;
+    Ok(out)
 }

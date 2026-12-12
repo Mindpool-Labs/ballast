@@ -209,6 +209,10 @@ pub async fn verify_upstream_model(state: &ProxyState) -> Result<(), ProxyError>
             ));
         }
     }
+    *state
+        .last_healthy
+        .lock()
+        .map_err(|_| ProxyError::Internal("health lock"))? = Some(std::time::Instant::now());
     Ok(())
 }
 

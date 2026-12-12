@@ -173,6 +173,15 @@ pub(crate) fn prepare_stream_response(
     setup_base_stream_sender(response_enc_pubkey).map_err(|_| EnvelopeRejection::InvalidResponseKey)
 }
 
+#[derive(Debug)]
+pub(crate) enum ReplyKey {
+    Classical(SenderContext),
+    Pq(
+        ballast_crypto::hpke_pq::PqResponseKey<ballast_crypto::hpke_pq::ResponseSealer>,
+        String,
+        u64,
+    ),
+}
 /// Everything the response sealer needs. Built once per admitted HPKE request.
 #[derive(Debug)]
 pub(crate) struct HpkeReply {
@@ -181,7 +190,7 @@ pub(crate) struct HpkeReply {
     pub(crate) tier: AssuranceTier,
     pub(crate) request_enc: [u8; 32],
     pub(crate) response_enc: [u8; 32],
-    pub(crate) sender: SenderContext,
+    pub(crate) sender: ReplyKey,
     pub(crate) observed_at_unix: u64,
 }
 
@@ -198,14 +207,41 @@ impl HpkeReply {
     ///
     /// # Errors
     /// Returns [`ProxyError`] when AAD construction, sealing, or serialization fails.
-    pub(crate) fn seal(mut self, plaintext: &[u8]) -> Result<SealedResponse, ProxyError> {
+    pub(crate) fn seal(self, plaintext: &[u8]) -> Result<SealedResponse, ProxyError> {
+        let mut sender = match self.sender {
+            ReplyKey::Classical(sender) => sender,
+            ReplyKey::Pq(key, enc_base64, exp_unix) => {
+                let aad = ballast_core::schema::pq_response_aad(
+                    &self.request_id,
+                    &self.grant_id,
+                    self.tier,
+                    &self.request_enc,
+                    false,
+                )?;
+                let ciphertext = key.seal_response(&aad, plaintext)?;
+                let mut input = self.request_enc.to_vec();
+                input.extend_from_slice(&ciphertext);
+                let envelope = ballast_core::schema::HpkeResponseEnvelopeV2 {
+                    schema_version: ballast_core::schema::HPKE_SCHEMA_VERSION_V2.to_owned(),
+                    kem_id: 0x647a,
+                    request_id: self.request_id,
+                    exp_unix,
+                    enc_base64,
+                    ciphertext_base64: STANDARD.encode(ciphertext),
+                };
+                return Ok(SealedResponse {
+                    envelope_json: serde_json::to_vec(&envelope)?,
+                    envelope_sha256: sha256_hex(&input)?,
+                });
+            }
+        };
         let aad = build_hpke_response_aad(
             &self.request_id,
             &self.grant_id,
             self.tier,
             &self.request_enc,
         )?;
-        let ciphertext = self.sender.seal(&aad, plaintext)?;
+        let ciphertext = sender.seal(&aad, plaintext)?;
         let mut digest_input =
             Vec::with_capacity(self.response_enc.len().saturating_add(ciphertext.len()));
         digest_input.extend_from_slice(&self.response_enc);
@@ -421,7 +457,7 @@ mod tests {
             tier: AssuranceTier::ConfidentialCpu,
             request_enc,
             response_enc,
-            sender,
+            sender: ReplyKey::Classical(sender),
             observed_at_unix: 0,
         };
         let sealed = reply.seal(br#"{"ok":true}"#)?;
@@ -454,11 +490,13 @@ mod tests {
             tier: AssuranceTier::ConfidentialCpu,
             request_enc: [9u8; 32],
             response_enc,
-            sender,
+            sender: ReplyKey::Classical(sender),
             observed_at_unix: 0,
         };
         // Spend the single-use sender context, so the next seal fails.
-        let _ = reply.sender.seal(b"", b"first")?;
+        if let ReplyKey::Classical(sender) = &mut reply.sender {
+            let _ = sender.seal(b"", b"first")?;
+        }
         let canary = b"CANARY-SEAL-6f1a";
         let Err(err) = reply.seal(canary) else {
             return Err("second seal must fail".into());

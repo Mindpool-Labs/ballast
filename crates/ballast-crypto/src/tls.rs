@@ -361,16 +361,55 @@ pub fn server_config_with_resolver_with_pq_policy(
     require_fips: bool,
     pq_policy: PqTlsPolicy,
 ) -> Result<TlsServerConfig> {
+    server_config_with_client_trust(resolver, require_fips, pq_policy, None, None)
+}
+
+/// Builds a TLS 1.3 configuration with optional mandatory client authentication.
+///
+/// # Errors
+/// Rejects unreadable, empty or invalid trust material and unsupported TLS policies.
+pub fn server_config_with_client_trust(
+    resolver: Arc<ReloadableCertResolver>,
+    require_fips: bool,
+    pq_policy: PqTlsPolicy,
+    ca: Option<&Path>,
+    crl: Option<&Path>,
+) -> Result<TlsServerConfig> {
     let mut provider = (*resolver.provider).clone();
     provider.kx_groups = kx_groups_for_policy(&provider, pq_policy);
     let cert_resolver: Arc<dyn ResolvesServerCert> =
         Arc::<ReloadableCertResolver>::clone(&resolver);
-    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+    let provider = Arc::new(provider);
+    let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|err| CryptoError::TlsConfig(err.to_string()))?
-        .with_no_client_auth()
-        .with_cert_resolver(cert_resolver);
-    if pq_policy == PqTlsPolicy::RequirePq {
+        .map_err(|err| CryptoError::TlsConfig(err.to_string()))?;
+    let invalid = || CryptoError::TlsConfig("invalid client trust material".into());
+    let auth = if let Some(path) = ca {
+        let bytes = read_regular_file_zeroizing(&path.canonicalize()?, MAX_TLS_PEM_BYTES)?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_pemfile::certs(&mut bytes.as_slice()) {
+            roots.add(cert?).map_err(|_| invalid())?;
+        }
+        let mut verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        if let Some(path) = crl {
+            let bytes = read_regular_file_zeroizing(&path.canonicalize()?, MAX_TLS_PEM_BYTES)?;
+            let crls =
+                rustls_pemfile::crls(&mut bytes.as_slice()).collect::<std::io::Result<Vec<_>>>()?;
+            if crls.is_empty() {
+                return Err(invalid());
+            }
+            verifier = verifier.with_crls(crls).enforce_revocation_expiration();
+        }
+        builder.with_client_cert_verifier(verifier.build().map_err(|_| invalid())?)
+    } else {
+        if crl.is_some() {
+            return Err(invalid());
+        }
+        builder.with_no_client_auth()
+    };
+    let mut config = auth.with_cert_resolver(cert_resolver);
+    if ca.is_some() || pq_policy == PqTlsPolicy::RequirePq {
         // A resumed session would bypass a fresh hybrid key exchange.
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
@@ -655,6 +694,34 @@ mod tests {
         let built = build_tls_server_config(LEAF_PEM, LEAF_KEY_PEM, true)?;
         assert!(built.fips().is_some());
         assert!(built.config().fips());
+        Ok(())
+    }
+
+    #[test]
+    fn mandatory_client_auth_rejects_anonymous_tls13() -> std::result::Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, CA_PEM)?;
+        let base = build_tls_server_config(LEAF_PEM, LEAF_KEY_PEM, false)?;
+        let build = |crl| {
+            server_config_with_client_trust(
+                base.resolver().clone(),
+                false,
+                PqTlsPolicy::PreferPq,
+                Some(&path),
+                crl,
+            )
+        };
+        let cfg = build(None)?;
+        assert_eq!(cfg.config().send_tls13_tickets, 0);
+        assert_eq!(cfg.config().max_early_data_size, 0);
+        assert!(build(Some(&path)).is_err());
+        let mut client = ClientConnection::new(
+            client_config(&[&rustls::version::TLS13])?,
+            ServerName::try_from("localhost")?,
+        )?;
+        let mut server = ServerConnection::new(cfg.config().clone())?;
+        assert!(pump_handshake(&mut client, &mut server).is_err());
         Ok(())
     }
 

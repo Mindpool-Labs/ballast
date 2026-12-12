@@ -341,6 +341,7 @@ fn gpu_evidence_and_receipt_and_attestation_boundary_checks() {
         model_manifest_sha256: hex64('b'),
         lora_adapters: Vec::new(),
         tls_spki_sha256: hex64('c'),
+        pq_hpke_public_key_base64: None,
         hpke_public_key_base64: Some("AAAA".to_string()),
         receipt_verifying_key_base64: "BBBB".to_string(),
         nonce: "00".repeat(16),

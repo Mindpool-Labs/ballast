@@ -345,16 +345,9 @@ impl<B> Drop for StreamState<B> {
         let Some(settlement) = self.settlement.take() else {
             return;
         };
-        let permit = self.permit.take();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let _detached = handle.spawn_blocking(move || {
-                drop(settlement);
-                drop(permit);
-            });
-        } else {
-            drop(settlement);
-            drop(permit);
-        }
+        // Settlement registers its pending write synchronously before offloading fsync.
+        drop(settlement);
+        drop(self.permit.take());
     }
 }
 

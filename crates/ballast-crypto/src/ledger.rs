@@ -619,6 +619,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: "a".repeat(64),
             tls_spki_sha256: "b".repeat(64),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: keypair.verifying_key_base64(),
             nonce: "0".repeat(32),

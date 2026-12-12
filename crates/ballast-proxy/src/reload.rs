@@ -352,17 +352,23 @@ fn reload_from_disk_with_hook(
     let staged = stage_all(state);
     after_stage_hook();
     match staged {
-        Ok((staged_tls, staged_keyring, staged_revocations)) => {
+        Ok((staged_tls, staged_keyring, staged_revocations, trust)) => {
             let commit_result =
                 state
                     .ledger
                     .commit_reload(staged_keyring, staged_revocations, || {
+                        let mut current =
+                            state.trust.write().map_err(|_| ReloadError::LockPoisoned)?;
+                        let epoch = current.0.checked_add(1).ok_or(ReloadError::TlsConfig)?;
                         if let Some(cert_key) = staged_tls {
                             state
                                 .tls
                                 .resolver()
                                 .swap(cert_key)
                                 .map_err(|err| map_tls_error(&err))?;
+                        }
+                        if let Some(tls) = trust {
+                            *current = (epoch, tls.config().clone());
                         }
                         Ok(())
                     });
@@ -393,7 +399,12 @@ pub(crate) fn record_worker_failure(state: &ProxyState) {
     handle_reload_failure(state, ReloadError::WorkerFailed);
 }
 
-type StagedReload = (Option<StagedTlsCert>, Option<IssuerKeyring>, RevocationSet);
+type StagedReload = (
+    Option<StagedTlsCert>,
+    Option<IssuerKeyring>,
+    RevocationSet,
+    Option<ballast_crypto::tls::TlsServerConfig>,
+);
 
 fn stage_all(state: &ProxyState) -> Result<StagedReload, ReloadError> {
     let sources = &state.reload_sources;
@@ -422,7 +433,21 @@ fn stage_all(state: &ProxyState) -> Result<StagedReload, ReloadError> {
         None => RevocationSet::default(),
     };
 
-    Ok((staged_tls, staged_keyring, staged_revocations))
+    let trust = state
+        .client_ca
+        .as_deref()
+        .map(|ca| {
+            ballast_crypto::tls::server_config_with_client_trust(
+                state.tls.resolver().clone(),
+                state.tls.fips_active(),
+                state.tls.pq_policy(),
+                Some(ca),
+                state.client_crl.as_deref(),
+            )
+        })
+        .transpose()
+        .map_err(|_| ReloadError::TlsConfig)?;
+    Ok((staged_tls, staged_keyring, staged_revocations, trust))
 }
 
 fn handle_reload_failure(state: &ProxyState, err: ReloadError) {

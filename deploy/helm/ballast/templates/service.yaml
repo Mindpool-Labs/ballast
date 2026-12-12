@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ballast.name" . }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "ballast.selector" . | nindent 4 }}
+  ports:
+    - name: https
+      port: {{ .Values.service.port }}
+      targetPort: https

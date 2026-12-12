@@ -77,6 +77,7 @@ pub struct AttestationConfig {
     model_id: String,
     model_manifest_sha256: String,
     tls_spki_sha256: String,
+    pq: Option<(String, [u8; 32])>,
     hpke_public_key: Option<[u8; 32]>,
     lora_adapters: Vec<MeasuredAdapterV1>,
     max_concurrency: usize,
@@ -105,6 +106,7 @@ impl AttestationConfig {
             model_id,
             model_manifest_sha256: weights.manifest_sha256().to_string(),
             tls_spki_sha256: tls.spki_sha256().to_string(),
+            pq: None,
             hpke_public_key: None,
             lora_adapters: Vec::new(),
             max_concurrency,
@@ -139,6 +141,7 @@ impl AttestationConfig {
             model_id,
             model_manifest_sha256: expected_weight_sha256,
             tls_spki_sha256: tls.spki_sha256().to_string(),
+            pq: None,
             hpke_public_key: Some(kms_hpke_public_key),
             lora_adapters: Vec::new(),
             max_concurrency,
@@ -160,6 +163,15 @@ impl AttestationConfig {
         self
     }
 
+    /// Binds a boot-generated X-Wing key into the quoted transcript.
+    #[must_use]
+    pub fn with_pq_key(mut self, key: &ballast_crypto::hpke_pq::VerifiedPqHpkeKey) -> Self {
+        self.pq = Some((
+            key.public_key_base64(),
+            ballast_crypto::hpke_pq::pq_hpke_key_binding_digest(key),
+        ));
+        self
+    }
     /// Binds a crate-sealed [`VerifiedHpkeKey`] into the attestation bundle and quote transcript.
     #[must_use]
     pub const fn with_hpke_public_key(mut self, key: &VerifiedHpkeKey) -> Self {
@@ -438,6 +450,12 @@ fn build_signed_bundle(
         &verifying_key_raw,
         config.hpke_public_key.as_ref(),
     )?;
+    let transcript = match &config.pq {
+        Some((_, digest)) => {
+            ballast_core::schema::build_report_data_v4_transcript(&transcript, digest)?
+        }
+        None => transcript,
+    };
     let verified_tee = provider.collect_evidence_for_transcript(&transcript)?;
     if verified_tee.tier() != config.assurance_tier
         || verified_tee.hardware_tee_label() != provider.hardware_tee_label()
@@ -457,6 +475,7 @@ fn build_signed_bundle(
         image_digest: None,
         model_manifest_sha256: config.model_manifest_sha256.clone(),
         tls_spki_sha256: config.tls_spki_sha256.clone(),
+        pq_hpke_public_key_base64: config.pq.as_ref().map(|(key, _)| key.clone()),
         hpke_public_key_base64: config.hpke_public_key.map(|k| STANDARD.encode(k)),
         receipt_verifying_key_base64: verifying_key_base64,
         nonce: nonce_hex.to_string(),

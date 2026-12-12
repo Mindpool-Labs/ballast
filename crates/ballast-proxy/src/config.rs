@@ -95,6 +95,16 @@ pub struct LoraAdapterConfig {
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ProxyConfig {
+    pub sealed_lora_adapters: Vec<SealedLoraAdapter>,
+    pub lora_kms: Option<KmsConfig>,
+    pub probe_listen: Option<std::net::SocketAddr>,
+    pub client_ca_file: Option<PathBuf>,
+    pub client_crl_file: Option<PathBuf>,
+    pub restriction_clearance: Option<(PathBuf, [u8; 32])>,
+    pub restriction_snapshot_file: Option<PathBuf>,
+    pub hpke_policy: Option<ballast_crypto::hpke_pq::HpkePolicy>,
+    pub shutdown_drain_secs: u64,
+    pub upstream_health_grace_secs: u64,
     /// Declared assurance tier. Phase 1 accepts `sovereign-local` only.
     pub assurance_tier: AssuranceTier,
     /// Backend kind, which selects the cache isolation strategy.
@@ -209,6 +219,14 @@ impl ProxyConfig {
             weights_dir,
             expected_weights_sha256: None,
             weight_source: None,
+            probe_listen: None,
+            client_ca_file: None,
+            client_crl_file: None,
+            restriction_snapshot_file: None,
+            restriction_clearance: None,
+            hpke_policy: None,
+            shutdown_drain_secs: 60,
+            upstream_health_grace_secs: 15,
             hpke_mode: HpkeMode::Disabled,
             kv_offload: KvOffloadMode::Disabled,
             require_fips: false,
@@ -228,6 +246,8 @@ impl ProxyConfig {
             embeddings_enabled: false,
             metrics_bearer_token: None,
             lora_adapters: Vec::new(),
+            sealed_lora_adapters: Vec::new(),
+            lora_kms: None,
         }
     }
 
@@ -250,6 +270,22 @@ impl ProxyConfig {
     /// # Errors
     /// Returns [`ProxyError::Config`] naming the first out-of-bounds field.
     pub fn validate(&self) -> Result<(), ProxyError> {
+        if !(1..=600).contains(&self.shutdown_drain_secs)
+            || !(1..=120).contains(&self.upstream_health_grace_secs)
+        {
+            return Err(ProxyError::Config("invalid drain or health grace interval"));
+        }
+        if self.client_ca_file.is_some() && self.probe_listen.is_none() {
+            return Err(ProxyError::Config(
+                "--client-ca-file requires --probe-listen",
+            ));
+        }
+        if self.client_crl_file.is_some() && self.client_ca_file.is_none() {
+            return Err(ProxyError::Config(
+                "--client-crl-file requires --client-ca-file",
+            ));
+        }
+
         if self.model_id.is_empty() || self.model_id.len() > MAX_MODEL_ID_BYTES {
             return Err(ProxyError::Config("model_id must be 1-256 bytes"));
         }
@@ -307,7 +343,25 @@ impl ProxyConfig {
     }
 
     fn validate_lora_adapters(&self) -> Result<(), ProxyError> {
-        if self.lora_adapters.len() > MAX_LORA_ADAPTERS {
+        if self.sealed_lora_adapters.is_empty() != self.lora_kms.is_none() {
+            return Err(ProxyError::Config("sealed adapters require one LoRA KMS"));
+        }
+        if let Some(kms) = &self.lora_kms {
+            if self.assurance_tier == AssuranceTier::SovereignLocal
+                || self.hpke_policy == Some(ballast_crypto::hpke_pq::HpkePolicy::RequirePq)
+            {
+                return Err(ProxyError::Config(
+                    "sealed adapters require a confidential tier and classical KMS wrapping",
+                ));
+            }
+            kms.validate()?;
+        }
+        if self
+            .lora_adapters
+            .len()
+            .saturating_add(self.sealed_lora_adapters.len())
+            > MAX_LORA_ADAPTERS
+        {
             return Err(ProxyError::Config("at most 32 LoRA adapters are permitted"));
         }
         let mut seen = HashSet::with_capacity(self.lora_adapters.len());
@@ -327,7 +381,18 @@ impl ProxyConfig {
                 return Err(ProxyError::Config("duplicate LoRA adapter_id"));
             }
         }
-        if !self.lora_adapters.is_empty()
+        for a in &self.sealed_lora_adapters {
+            validate_adapter_id(&a.adapter_id)?;
+            if a.adapter_id == self.model_id
+                || !seen.insert(&a.adapter_id)
+                || ![&a.archive_sha256, &a.expected_sha256, &a.tee_policy_sha256]
+                    .into_iter()
+                    .all(|d| is_valid_sha256_hex(d))
+            {
+                return Err(ProxyError::Config("invalid sealed adapter or duplicate ID"));
+            }
+        }
+        if !seen.is_empty()
             && matches!(
                 self.assurance_tier,
                 AssuranceTier::ConfidentialCpu | AssuranceTier::ConfidentialGpu
@@ -482,6 +547,54 @@ mod tests {
 
     fn loopback() -> BackendEndpoint {
         BackendEndpoint::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], 8000)))
+    }
+
+    #[test]
+    fn listener_and_sealed_adapter_posture() {
+        let mut cfg = config(AssuranceTier::SovereignLocal, loopback());
+        assert_eq!(
+            (cfg.shutdown_drain_secs, cfg.upstream_health_grace_secs),
+            (60, 15)
+        );
+        cfg.shutdown_drain_secs = 601;
+        assert!(cfg.validate().is_err());
+        cfg.shutdown_drain_secs = 1;
+        cfg.upstream_health_grace_secs = 0;
+        assert!(cfg.validate().is_err());
+        cfg.upstream_health_grace_secs = 120;
+        cfg.client_ca_file = Some("ca".into());
+        assert!(cfg.validate().is_err());
+        cfg.probe_listen = Some(([127, 0, 0, 1], 0).into());
+        assert!(cfg.validate().is_ok());
+        cfg.sealed_lora_adapters.push(super::SealedLoraAdapter {
+            adapter_id: "adapter".into(),
+            archive_path: "archive".into(),
+            ram_dir: "ram".into(),
+            archive_sha256: "a".repeat(64),
+            expected_sha256: "b".repeat(64),
+            tee_policy_sha256: "c".repeat(64),
+        });
+        cfg.lora_kms = Some(KmsConfig::new(
+            "https://localhost".into(),
+            vec![],
+            "d".repeat(64),
+            true,
+        ));
+        for tier in [
+            AssuranceTier::SovereignLocal,
+            AssuranceTier::ConfidentialCpu,
+        ] {
+            cfg.assurance_tier = tier;
+            if tier == AssuranceTier::ConfidentialCpu {
+                cfg.hpke_policy = Some(ballast_crypto::hpke_pq::HpkePolicy::RequirePq);
+            }
+            assert!(matches!(
+                cfg.validate_lora_adapters(),
+                Err(ProxyError::Config(
+                    "sealed adapters require a confidential tier and classical KMS wrapping"
+                ))
+            ));
+        }
     }
 
     #[test]
@@ -759,4 +872,15 @@ mod tests {
         );
         assert!(conf_vllm.validate().is_ok());
     }
+}
+
+/// Pinned inputs for one sealed adapter and its private, empty ramfs directory.
+#[derive(Debug, Clone)]
+pub struct SealedLoraAdapter {
+    pub adapter_id: String,
+    pub archive_path: PathBuf,
+    pub ram_dir: PathBuf,
+    pub archive_sha256: String,
+    pub expected_sha256: String,
+    pub tee_policy_sha256: String,
 }

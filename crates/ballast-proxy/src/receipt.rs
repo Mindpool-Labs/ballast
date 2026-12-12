@@ -527,7 +527,12 @@ pub(crate) async fn settle_blocking(
     usage: Option<crate::chat::UpstreamUsage>,
     response_envelope_sha256: Option<String>,
 ) -> Result<InferenceReceiptV1, ProxyError> {
+    let pending = settlement
+        .ctx
+        .as_ref()
+        .map(|c| c.state.begin_pending_receipt());
     let joined = tokio::task::spawn_blocking(move || {
+        let _pending = pending;
         let result = settlement.finish_with_envelope(outcome, usage, response_envelope_sha256);
         drop(permit);
         result
@@ -678,16 +683,22 @@ impl Drop for Settlement {
             // `issue_receipt` enqueues to OAGS export strictly after durable append succeeds.
             // Offload to a blocking thread whenever a Tokio runtime is active so durable fsync
             // never stalls an async worker (whether dropped before upstream headers or mid-stream).
+            // Register before spawning so shutdown sees queued writes as soon as abort joins.
             let pending_guard = ctx.state.begin_pending_receipt();
+            let outcome = if ctx
+                .state
+                .interrupted
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                ReceiptOutcome::UpstreamError
+            } else {
+                ReceiptOutcome::ClientAborted
+            };
             let issue = move || {
                 let _guard = pending_guard;
-                let _ = ctx.state.issue_receipt(
-                    &ctx.base,
-                    ctx.reserved,
-                    None,
-                    ReceiptOutcome::ClientAborted,
-                    None,
-                );
+                let _ = ctx
+                    .state
+                    .issue_receipt(&ctx.base, ctx.reserved, None, outcome, None);
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let _detached = handle.spawn_blocking(issue);
@@ -834,6 +845,28 @@ mod tests {
         )?;
         Settlement::new(Arc::clone(&state), k.clone(), 155, base()).refund_unused();
         assert_eq!(state.ledger.spent(&k), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_settlement_is_an_upstream_error() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let (state, _issuer, _weights) = offline_state(BackendKind::Vllm, |cfg| {
+            cfg.receipt_log_dir = Some(dir.path().to_owned());
+        })?;
+        state
+            .interrupted
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(Settlement::new(state, key("deadline"), 42, base()));
+        let log = std::fs::read_dir(dir.path())?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .ok_or("missing log")?;
+        let text = std::fs::read_to_string(log)?;
+        let receipt: InferenceReceiptV1 =
+            serde_json::from_str(text.lines().nth(1).ok_or("missing receipt")?)?;
+        assert_eq!(receipt.outcome, ReceiptOutcome::UpstreamError);
         Ok(())
     }
 

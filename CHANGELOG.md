@@ -5,6 +5,12 @@ All notable changes to Ballast are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3]
+
+### Added
+- Preview X-Wing HPKE and hybrid TLS 1.3 policies in `ballast-crypto`.
+- Add a Helm chart and an OCI release workflow that tests the workspace before signing images and CycloneDX attestations.
+
 ## [1.0.2]
 
 ### Fixed

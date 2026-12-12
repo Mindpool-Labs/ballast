@@ -148,6 +148,7 @@ impl fmt::Debug for VerifiedPqHpkeKey {
 /// `aws-lc-rs` 1.19 applies the modulus check only at encapsulation, so this type applies it at
 /// parse time.
 pub struct PqRecipientPublicKey {
+    binding: [u8; 32],
     ek_m: EncapsulationKey<AlgorithmId>,
     pk_x: [u8; X25519_LEN],
 }
@@ -169,7 +170,11 @@ impl PqRecipientPublicKey {
             .map_err(|_| CryptoError::Hpke("ML-KEM-768 public key rejected"))?;
         let probe = generate_x25519()?;
         x25519(&probe, pk_x)?;
-        Ok(Self { ek_m, pk_x: *pk_x })
+        Ok(Self {
+            binding: binding_digest(bytes),
+            ek_m,
+            pk_x: *pk_x,
+        })
     }
 
     /// Validates a crate-minted [`VerifiedPqHpkeKey`] for the sender side.
@@ -246,11 +251,19 @@ impl fmt::Debug for PqRecipientKeypair {
 /// `SHA-256(PQ_HPKE_KEY_BINDING_DOMAIN || I2OSP(0x647a, 2) || I2OSP(1216, 4) || pk)`.
 #[must_use]
 pub fn pq_hpke_key_binding_digest(pk: &VerifiedPqHpkeKey) -> [u8; 32] {
+    binding_digest(pk.0.as_slice())
+}
+/// Returns the binding of a validated client-side public key.
+#[must_use]
+pub fn pq_hpke_key_binding_digest_from_public(pk: &PqRecipientPublicKey) -> [u8; 32] {
+    pk.binding
+}
+fn binding_digest(bytes: &[u8]) -> [u8; 32] {
     let mut ctx = DigestContext::new(&SHA256);
     ctx.update(PQ_HPKE_KEY_BINDING_DOMAIN);
     ctx.update(&HPKE_PQ_KEM_ID.to_be_bytes());
     ctx.update(&PQ_PUBLIC_KEY_LEN_U32.to_be_bytes());
-    ctx.update(pk.0.as_slice());
+    ctx.update(bytes);
     fixed(ctx.finish().as_ref())
 }
 
@@ -410,7 +423,11 @@ impl<R: ResponseRole> PqResponseKey<R> {
         let mut stream_key = Zeroizing::new([0u8; KEY_LEN]);
         export(exporter_secret, STREAM_KEY_CONTEXT, &mut *stream_key)?;
         let mut stream_base_nonce = Zeroizing::new([0u8; NONCE_LEN]);
-        export(exporter_secret, STREAM_NONCE_CONTEXT, &mut *stream_base_nonce)?;
+        export(
+            exporter_secret,
+            STREAM_NONCE_CONTEXT,
+            &mut *stream_base_nonce,
+        )?;
         Ok(Self {
             key,
             base_nonce,
@@ -874,6 +891,10 @@ mod tests {
         let keypair = PqRecipientKeypair::generate()?;
         assert_eq!(keypair.public_key().public_key_bytes().len(), 1216);
         let recipient = PqRecipientPublicKey::from_verified(keypair.public_key())?;
+        assert_eq!(
+            pq_hpke_key_binding_digest_from_public(&recipient),
+            pq_hpke_key_binding_digest(keypair.public_key())
+        );
         let (enc, _sender) = setup_pq_sender(&recipient)?;
         assert_eq!(enc.len(), 1120);
 

@@ -9,7 +9,8 @@ Ballast is a pure-Rust (`#![forbid(unsafe_code)]`) confidential inference perime
 | Untrusted Network / Clients                                                       |
 |   ballast request / ballast chat / OAGS-authorized OpenAI-compatible clients      |
 +-----------------------------------------+-----------------------------------------+
-                                          | TLS 1.3 (FIPS 140-3 aws-lc-rs)
+                                          | FIPS-capable TLS 1.3 (aws-lc-fips-sys,
+                                          | no CMVP validation claimed)
                                           | + SPKI pinning + AttestationBundleV1
                                           v
 +-----------------------------------------------------------------------------------+
@@ -47,7 +48,7 @@ Ballast never fabricates or silently downgrades an `AssuranceTier`. Startup vali
 |---|---|---|---|
 | **`hardware_tee` label** | `"none"` | `"sev-snp"` or `"tdx"` | `"sev-snp-h100"`, `"tdx-h100"`, `"sev-snp-b200"`, `"tdx-b200"` |
 | **Hardware TEE source** | None (software manifest) | Linux `configfs-tsm` (`/sys/kernel/config/tsm/report`) | Linux `configfs-tsm` + `ballast-gpu-collector` (`1..=16` GPUs via SPDM 1.2) |
-| **FIPS 140-3 TLS 1.3** | Optional (`--require-fips`) | Mandatory (forced) | Mandatory (forced) |
+| **FIPS-capable TLS 1.3 (`aws-lc-fips-sys`; no CMVP validation claimed)** | Optional (`--require-fips`) | Mandatory (forced) | Mandatory (forced) |
 | **RFC 9180 HPKE payloads** | Optional (`--enable-hpke` / `--require-hpke`) | Mandatory (`Required`) | Mandatory (`Required`) |
 | **Weight verification** | `MeasuredLocalDir`, `PinnedLocalDir`, or `RamOnlyUnsealed` | `PinnedLocalDir` or `RamOnlyUnsealed` (KMS or local DEK) | `PinnedLocalDir` or `RamOnlyUnsealed` (KMS or local DEK) |
 | **Disk / external KV offload** | Operator-configured | Forbidden (`KvOffloadMode::Disabled`) | Forbidden (`KvOffloadMode::Disabled`) |

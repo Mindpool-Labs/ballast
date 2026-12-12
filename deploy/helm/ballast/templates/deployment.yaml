@@ -1,0 +1,135 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ballast.name" . }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "ballast.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ballast.selector" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "ballast.name" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.initContainers }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: ballast
+          image: {{ include "ballast.image" . | quote }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - serve
+            - --listen
+            - "0.0.0.0:8443"
+            - --assurance-tier
+            - {{ .Values.tier | quote }}
+            - --backend
+            - {{ .Values.backend | quote }}
+            - --model-id
+            - {{ .Values.modelId | quote }}
+            - --upstream-uds
+            - /run/ballast/uds/backend.sock
+            - --tls-cert
+            - /etc/ballast/tls.crt
+            - --tls-key
+            - /etc/ballast/tls.key
+            - --oags-issuer-keys-file
+            - /etc/ballast/issuers.json
+            - --require-hpke
+            {{- if eq .Values.profile "fips" }}
+            - --require-fips
+            {{- end }}
+            {{- if eq .Values.tier "sovereign-local" }}
+            - --weights-path
+            {{- else }}
+            {{- $c := .Values.confidential }}
+            {{- if not (regexMatch "^[0-9a-f]{64}$" $c.expectedWeightSha256) }}
+            {{- fail "confidential.expectedWeightSha256 must contain 64 lowercase hex digits" }}
+            {{- end }}
+            - --expected-weight-sha256
+            - {{ $c.expectedWeightSha256 | quote }}
+            - --sealed-weights-archive
+            - {{ required "confidential.archive is required" $c.archive | quote }}
+            {{- if or $c.kms.url $c.kms.caCert $c.kms.pinSpki }}
+            {{- if or $c.dekFile (not (regexMatch "^[0-9a-f]{64}$" $c.kms.pinSpki)) }}
+            {{- fail "KMS requires a 64 digit lowercase hex pinSpki and no dekFile" }}
+            {{- end }}
+            - --weight-kms-url
+            - {{ required "confidential.kms.url is required" $c.kms.url | quote }}
+            - --weight-kms-ca-cert
+            - {{ required "confidential.kms.caCert is required" $c.kms.caCert | quote }}
+            - --weight-kms-pin-spki
+            - {{ $c.kms.pinSpki | quote }}
+            {{- else }}
+            - --weight-dek-file
+            - {{ required "confidential.dekFile or KMS settings are required" $c.dekFile | quote }}
+            {{- end }}
+            {{- if eq .Values.tier "confidential-gpu" }}
+            - --gpu-attest-socket
+            - {{ required "gpu.socketDir is required" $c.gpu.socketDir | quote }}
+            - --gpu-root-pem
+            - {{ required "gpu.rootPem is required" $c.gpu.rootPem | quote }}
+            - --policy-file
+            - {{ required "gpu.policyFile is required" $c.gpu.policyFile | quote }}
+            - --crl-pem
+            - {{ required "gpu.crlPem is required" $c.gpu.crlPem | quote }}
+            {{- if not (or (has "--amd-ark-pem" .Values.extraArgs) (has "--intel-root-pem" .Values.extraArgs)) }}
+            {{- fail "GPU requires AMD or Intel verification flags in extraArgs" }}
+            {{- end }}
+            {{- end }}
+            - --ram-weights-dir
+            {{- end }}
+            - /weights/model
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: https
+              containerPort: 8443
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /healthz
+              port: https
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: credentials
+              mountPath: /etc/ballast
+              readOnly: true
+            - name: sockets
+              mountPath: /run/ballast
+            - name: weights
+              mountPath: /weights
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- with .Values.sidecars }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: credentials
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: sockets
+          emptyDir:
+            medium: Memory
+        - name: weights
+          {{- toYaml .Values.ramfsWeights | nindent 10 }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

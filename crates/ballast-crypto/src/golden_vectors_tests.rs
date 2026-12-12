@@ -105,6 +105,7 @@ fn golden_attestation_payload() -> AttestationBundlePayloadV1 {
         model_manifest_sha256: "b".repeat(64),
         lora_adapters: Vec::new(),
         tls_spki_sha256: "d".repeat(64),
+        pq_hpke_public_key_base64: None,
         hpke_public_key_base64: None,
         receipt_verifying_key_base64: TEST_VERIFYING_KEY_B64.to_string(),
         nonce: "00112233445566778899aabbccddeeff".to_string(),
@@ -410,5 +411,40 @@ fn golden_vector_multilora_attestation_and_receipt_v1() -> Result<(), Box<dyn Er
     assert_eq!(att_wire, att_bundle);
     let rcp_wire: InferenceReceiptV1 = parse_json_no_duplicate_keys(&serde_json::to_vec(&rcp)?)?;
     assert_eq!(rcp_wire, rcp);
+    Ok(())
+}
+
+#[test]
+fn golden_xwing_and_adapter_transcripts() -> Result<(), Box<dyn Error>> {
+    use ballast_core::schema::{
+        build_hpke_request_aad_v3, build_kms_lora_dek_aad, build_report_data_v4_transcript,
+        pq_response_aad,
+    };
+    let tier = AssuranceTier::SovereignLocal;
+    let hash = [7; 32];
+    let inputs = [
+        build_hpke_request_aad_v3("/v1/responses", "id", "grant", tier, 123, &hash)?,
+        pq_response_aad("id", "grant", tier, &hash, false)?,
+        pq_response_aad("id", "grant", tier, &hash, true)?,
+        build_report_data_v4_transcript(b"v2", &hash)?,
+        build_kms_lora_dek_aad(
+            "nonce",
+            &[9; 64],
+            &"a".repeat(64),
+            "adapter",
+            &"b".repeat(64),
+            &"c".repeat(64),
+        )?,
+    ];
+    let expected = [
+        "35cf408eadcb0000c9f66cf0d67f36aa9696866f8a35d593d2216f8b4ce0dc46",
+        "a76c7d0bb89313ef98755d2ecf70b7323e857397a5ac4607a942c3701bbb0cb9",
+        "17da073bf0361ea9f6f84878307d8a8f1a69b4e4afa5d8dc40989373855e6364",
+        "d23de67056088abc796d7b5d536b2267ad148024b6e548d73f7849672a1dd1e0",
+        "599fa62f3572d9e5739ac07d9a9b882f2a28c850ff9018d7fb33063a47e89d77",
+    ];
+    for (input, expected) in inputs.iter().zip(expected) {
+        assert_eq!(sha256_hex(input), expected);
+    }
     Ok(())
 }

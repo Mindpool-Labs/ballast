@@ -36,7 +36,7 @@ use ballast_crypto::receipt::Ed25519Keypair;
 use ballast_crypto::sealed_weights::{
     unseal_weights_to_ram, FileWeightKeyProvider, RamWeightsGuard,
 };
-use ballast_crypto::tls::{build_tls_server_config, TlsServerConfig};
+use ballast_crypto::tls::{build_tls_server_config_with_pq_policy, PqTlsPolicy, TlsServerConfig};
 use ballast_crypto::weights::{verify_weights_path, VerifiedWeights};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -99,10 +99,24 @@ impl ResolvedModel {
 /// Shared, immutable-after-boot state plus the per-boot mutable ledgers.
 #[derive(Debug)]
 pub struct ProxyState {
+    pub(crate) restrictions: Box<crate::restrictions::Restrictions>,
+    pub(crate) boot_probe: Option<crate::server::Probe>,
+    pub(crate) probe_listen: Option<std::net::SocketAddr>,
+    pub(crate) drain_timeout: Duration,
+    pub(crate) health_grace: Duration,
+    pub(crate) last_healthy: Mutex<Option<std::time::Instant>>,
+    pub(crate) draining: std::sync::atomic::AtomicBool,
+    pub(crate) interrupted: std::sync::atomic::AtomicBool,
+    pub(crate) client_ca: Option<PathBuf>,
+    pub(crate) client_crl: Option<PathBuf>,
+    pub(crate) trust: std::sync::RwLock<(u64, Arc<tokio_rustls::rustls::ServerConfig>)>,
+    pub(crate) require_pq: bool,
+
     pub(crate) assurance_tier: AssuranceTier,
     pub(crate) backend: BackendKind,
     pub(crate) model_id: String,
     pub(crate) lora_adapters: Vec<MeasuredAdapterV1>,
+    ram_adapters: Mutex<Vec<RamWeightsGuard>>,
     pub(crate) upstream: UpstreamClient,
     pub(crate) reload_sources: ReloadSources,
     pub(crate) reload_lock: Mutex<()>,
@@ -134,6 +148,9 @@ pub struct ProxyState {
     pub(crate) metrics: ProxyMetrics,
     pub(crate) hpke_mode: HpkeMode,
     pub(crate) hpke: Option<RecipientKeypair>,
+    pub(crate) pq: Option<Box<ballast_crypto::hpke_pq::PqRecipientKeypair>>,
+    pub(crate) pq_replay_cap: usize,
+    pub(crate) pq_replay: Mutex<std::collections::HashSet<[u8; 32]>>,
     pub(crate) hpke_replay: HpkeReplayCache,
     oips_export: Option<crate::export::SinkConfig>,
     oags_receipt_export: Option<crate::export::SinkConfig>,
@@ -249,6 +266,14 @@ impl ProxyState {
     #[allow(clippy::too_many_lines)]
     fn new_inner(config: ProxyConfig, pre_spawn: bool) -> Result<Self, ProxyError> {
         config.validate()?;
+        let boot_probe = if tokio::runtime::Handle::try_current().is_ok() {
+            config
+                .probe_listen
+                .map(crate::server::Probe::start)
+                .transpose()?
+        } else {
+            None
+        };
         disable_core_dumps()?;
         let tier = config.assurance_tier;
         if pre_spawn {
@@ -258,10 +283,24 @@ impl ProxyState {
         }
 
         let require_fips = config.require_fips || tier != AssuranceTier::SovereignLocal;
-        let tls = build_tls_server_config(
+        let require_pq = config.hpke_policy == Some(ballast_crypto::hpke_pq::HpkePolicy::RequirePq);
+        let pq_policy = if require_pq {
+            PqTlsPolicy::RequirePq
+        } else {
+            PqTlsPolicy::PreferPq
+        };
+        let tls = build_tls_server_config_with_pq_policy(
             &config.tls_cert_pem,
             config.tls_key_pem.as_slice(),
             require_fips,
+            pq_policy,
+        )?;
+        let tls = ballast_crypto::tls::server_config_with_client_trust(
+            tls.resolver().clone(),
+            require_fips,
+            pq_policy,
+            config.client_ca_file.as_deref(),
+            config.client_crl_file.as_deref(),
         )?;
         let provider = select_provider(&config)?;
         let mut startup_challenge = [0u8; 64];
@@ -274,7 +313,10 @@ impl ProxyState {
         let audience = instance_key.verifying_key_sha256_hex();
 
         let (weights, ram_weights) = load_weights(&config, &tls, &provider, &instance_key)?;
-        let lora_adapters = measure_lora_adapters(tier, &config.model_id, &config.lora_adapters)?;
+        let mut lora_adapters =
+            measure_lora_adapters(tier, &config.model_id, &config.lora_adapters)?;
+        let ram_adapters =
+            load_sealed_adapters(&config, &tls, &provider, &instance_key, &mut lora_adapters)?;
         validate_startup(&GuardrailConfig {
             assurance_tier: tier,
             backend: config.backend,
@@ -285,7 +327,17 @@ impl ProxyState {
             verified_weight_sha256: Some(weights.manifest_sha256().to_string()),
         })?;
 
-        let hpke = match config.hpke_mode {
+        let pq = config
+            .hpke_policy
+            .map(|_| ballast_crypto::hpke_pq::PqRecipientKeypair::generate().map(Box::new))
+            .transpose()?;
+        let hpke_mode = match (require_pq, pq.is_some(), config.hpke_mode) {
+            (true, _, _) => HpkeMode::Required,
+            (false, true, HpkeMode::Disabled) => HpkeMode::Optional,
+            (_, _, mode) => mode,
+        };
+        let hpke = match hpke_mode {
+            _ if require_pq => None,
             HpkeMode::Disabled => None,
             HpkeMode::Optional | HpkeMode::Required => Some(RecipientKeypair::generate()?),
         };
@@ -300,6 +352,9 @@ impl ProxyState {
         )?
         .with_runtime_posture(config.backend, config.kv_offload)
         .with_lora_adapters(lora_adapters.clone())?;
+        if let Some(keypair) = &pq {
+            attest_cfg = attest_cfg.with_pq_key(keypair.public_key());
+        }
         if let Some(keypair) = &hpke {
             attest_cfg = attest_cfg.with_hpke_public_key(keypair.public_key());
         }
@@ -351,10 +406,26 @@ impl ProxyState {
         };
 
         Ok(Self {
+            restrictions: Box::new(crate::restrictions::Restrictions::new(
+                config.restriction_snapshot_file,
+                config.restriction_clearance,
+            )),
+            boot_probe,
+            probe_listen: config.probe_listen,
+            drain_timeout: Duration::from_secs(config.shutdown_drain_secs),
+            health_grace: Duration::from_secs(config.upstream_health_grace_secs),
+            last_healthy: Mutex::new(None),
+            draining: false.into(),
+            interrupted: false.into(),
+            client_ca: config.client_ca_file,
+            client_crl: config.client_crl_file,
+            trust: std::sync::RwLock::new((0, tls.config().clone())),
+            require_pq,
             assurance_tier: tier,
             backend: config.backend,
             model_id: config.model_id,
             lora_adapters,
+            ram_adapters: Mutex::new(ram_adapters),
             upstream: UpstreamClient::new(config.upstream, config.upstream_timeout),
             reload_sources,
             reload_lock: Mutex::new(()),
@@ -387,7 +458,10 @@ impl ProxyState {
             embeddings_enabled: config.embeddings_enabled,
             metrics_bearer_token: config.metrics_bearer_token,
             metrics: ProxyMetrics::default(),
-            hpke_mode: config.hpke_mode,
+            hpke_mode,
+            pq,
+            pq_replay_cap: 1_048_576,
+            pq_replay: Mutex::default(),
             hpke,
             hpke_replay: HpkeReplayCache::new(),
             oips_export: config.oips_export,
@@ -440,6 +514,9 @@ impl ProxyState {
     /// Deterministically wipes any unsealed RAM weights guard held by this state.
     pub fn wipe_ram_weights(&self) {
         #[cfg(unix)]
+        if let Ok(mut adapters) = self.ram_adapters.lock() {
+            adapters.clear();
+        }
         if let Ok(mut guard) = self.ram_weights.lock() {
             let _ = guard.take();
         }
@@ -447,17 +524,16 @@ impl ProxyState {
 
     /// Waits up to `timeout` for all in-flight blocking receipt writes to complete.
     pub async fn wait_pending_receipts(&self, timeout: Duration) {
-        let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
-            return;
-        };
+        let _ = tokio::time::timeout(timeout, self.flush_pending_receipts()).await;
+    }
+
+    pub(crate) async fn flush_pending_receipts(&self) {
         loop {
             let notified = self.receipts_drained.notified();
             if self.pending_receipts.load(Ordering::Acquire) == 0 {
                 return;
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return;
-            }
+            notified.await;
         }
     }
 
@@ -491,7 +567,11 @@ impl ProxyState {
     /// Returns the shared rustls server configuration for the TLS listener.
     #[must_use]
     pub fn tls_config(&self) -> Arc<tokio_rustls::rustls::ServerConfig> {
-        Arc::clone(self.tls.config())
+        self.trust
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            .clone()
     }
 
     /// Returns the immutable lowercase hex SHA-256 of the boot TLS leaf SPKI.
@@ -605,6 +685,56 @@ impl ProxyState {
         self.max_concurrency
             .saturating_sub(self.inflight.available_permits())
     }
+}
+
+fn load_sealed_adapters(
+    config: &ProxyConfig,
+    tls: &TlsServerConfig,
+    provider: &Arc<dyn AttestationProvider>,
+    instance: &Arc<Ed25519Keypair>,
+    measured: &mut Vec<MeasuredAdapterV1>,
+) -> Result<Vec<RamWeightsGuard>, ProxyError> {
+    let mut guards = Vec::new();
+    for a in &config.sealed_lora_adapters {
+        let mut kms = config
+            .lora_kms
+            .clone()
+            .ok_or(ProxyError::Config("missing LoRA KMS"))?;
+        kms.require_fips = true;
+        let builder = build_kms_bundle_builder(
+            config.assurance_tier,
+            config.model_id.clone(),
+            tls.clone(),
+            a.expected_sha256.clone(),
+            config.attestation_max_concurrency,
+            config.attestation_timeout,
+            config.backend,
+            config.kv_offload,
+            provider.clone(),
+            instance.clone(),
+        );
+        let mut keys = HttpAttestedKeyProvider::new(kms, a.expected_sha256.clone(), builder)?;
+        keys.lora = Some(crate::kms::LoraBinding {
+            adapter_id: a.adapter_id.clone(),
+            archive_sha256: a.archive_sha256.clone(),
+            tee_policy_sha256: a.tee_policy_sha256.clone(),
+        });
+        let guard = ballast_crypto::sealed_weights::unseal_lora_to_ram(
+            &a.archive_path,
+            &a.ram_dir,
+            &keys,
+            &a.archive_sha256,
+            &a.expected_sha256,
+        )?;
+        measured.push(MeasuredAdapterV1 {
+            adapter_id: a.adapter_id.clone(),
+            manifest_sha256: guard.verified().manifest_sha256().to_owned(),
+        });
+        guards.push(guard);
+    }
+    measured.sort_by(|a, b| a.adapter_id.cmp(&b.adapter_id));
+    validate_measured_adapters(&config.model_id, measured)?;
+    Ok(guards)
 }
 
 fn measure_lora_adapters(
@@ -961,7 +1091,7 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../ballast-crypto/tests/fixtures");
         let cert = std::fs::read(fixtures.join("test-leaf-cert.pem"))?;
         let key = std::fs::read(fixtures.join("test-leaf-key.pem"))?;
-        let tls = build_tls_server_config(&cert, &key, false)?;
+        let tls = ballast_crypto::tls::build_tls_server_config(&cert, &key, false)?;
         let instance_key = Arc::new(Ed25519Keypair::generate()?);
         let kms_hpke = RecipientKeypair::generate()?;
         let expected_sha = "c".repeat(64);

@@ -243,6 +243,29 @@ fn decode_signature(value: &str) -> Result<Vec<u8>> {
         .map_err(|_| CryptoError::Base64("signature"))
 }
 
+fn clearance_message(audience: &str, digest: &str) -> Vec<u8> {
+    format!("ballast:restriction-clearance:v1\0{audience}\0{digest}").into_bytes()
+}
+/// Signs a local decision to discard older restrictions for this boot and exact snapshot.
+#[must_use]
+pub fn sign_restriction_clearance(
+    owner: &Ed25519Keypair,
+    audience: &str,
+    digest: &str,
+) -> [u8; 64] {
+    owner.sign_message(&clearance_message(audience, digest))
+}
+/// # Errors
+/// Rejects a signature from another owner, snapshot or boot.
+pub fn verify_restriction_clearance(
+    key: &[u8; 32],
+    audience: &str,
+    digest: &str,
+    signature: &[u8],
+) -> Result<()> {
+    verify_message(key, &clearance_message(audience, digest), signature)
+}
+
 fn verify_message(verifying_key: &[u8], message: &[u8], signature: &[u8]) -> Result<()> {
     if verifying_key.len() != PUBLIC_KEY_LEN {
         return Err(CryptoError::KeyRejected);
@@ -317,6 +340,7 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: hex64('c'),
             tls_spki_sha256: hex64('d'),
+            pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: verifying_key_base64,
             nonce: "00112233445566778899aabbccddeeff".to_owned(),

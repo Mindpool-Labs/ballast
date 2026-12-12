@@ -20,6 +20,11 @@ use zeroize::Zeroizing;
 /// Plaintext padding bucket. Non-final frames are padded up to a multiple of this size.
 const PAD_BUCKET: usize = 64;
 
+#[derive(Debug)]
+pub(crate) enum StreamKey {
+    Classical(StreamSenderContext),
+    Pq(ballast_crypto::hpke_pq::PqStreamSealer),
+}
 /// Admitted response key and sender context for one HPKE stream. Built before replay admission.
 #[derive(Debug)]
 pub(crate) struct HpkeStreamReply {
@@ -28,7 +33,7 @@ pub(crate) struct HpkeStreamReply {
     pub(crate) tier: AssuranceTier,
     pub(crate) request_enc: [u8; 32],
     pub(crate) response_enc: [u8; 32],
-    pub(crate) sender: StreamSenderContext,
+    pub(crate) sender: StreamKey,
     pub(crate) observed_at_unix: u64,
 }
 
@@ -53,7 +58,7 @@ impl HpkeStreamReply {
             tier,
             request_enc,
             response_enc,
-            sender,
+            sender: StreamKey::Classical(sender),
             observed_at_unix,
         })
     }
@@ -95,7 +100,7 @@ pub(crate) fn pad_frame_with_limit(frame: &[u8], max_frame: usize) -> Zeroizing<
 /// Seals the chunks of one HPKE stream and tracks its transcript digest.
 #[derive(Debug)]
 pub(crate) struct HpkeStreamSealer {
-    sender: StreamSenderContext,
+    sender: StreamKey,
     aad_prefix: Vec<u8>,
     digest: HpkeStreamDigest,
 }
@@ -106,12 +111,22 @@ impl HpkeStreamSealer {
     /// # Errors
     /// Returns [`ProxyError`] when a bound identifier cannot be length-prefixed.
     pub(crate) fn new(reply: HpkeStreamReply) -> Result<Self, ProxyError> {
-        let aad_prefix = build_hpke_stream_aad_prefix(
-            &reply.request_id,
-            &reply.grant_id,
-            reply.tier,
-            &reply.request_enc,
-        )?;
+        let aad_prefix = if matches!(reply.sender, StreamKey::Pq(_)) {
+            ballast_core::schema::pq_response_aad(
+                &reply.request_id,
+                &reply.grant_id,
+                reply.tier,
+                &reply.request_enc,
+                true,
+            )?
+        } else {
+            build_hpke_stream_aad_prefix(
+                &reply.request_id,
+                &reply.grant_id,
+                reply.tier,
+                &reply.request_enc,
+            )?
+        };
         Ok(Self {
             sender: reply.sender,
             aad_prefix,
@@ -128,7 +143,10 @@ impl HpkeStreamSealer {
         plaintext: &[u8],
         fin: bool,
     ) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
-        let (seq, ciphertext) = self.sender.seal_chunk(&self.aad_prefix, plaintext, fin)?;
+        let (seq, ciphertext) = match &mut self.sender {
+            StreamKey::Classical(s) => s.seal_chunk(&self.aad_prefix, plaintext, fin)?,
+            StreamKey::Pq(s) => s.seal_chunk(&self.aad_prefix, plaintext, fin)?,
+        };
         self.digest.update(seq, fin, &ciphertext)?;
         let chunk = HpkeStreamChunkV1 {
             schema_version: HPKE_STREAM_SCHEMA_VERSION.to_string(),

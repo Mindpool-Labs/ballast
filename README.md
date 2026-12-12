@@ -1,36 +1,45 @@
-# Ballast (`v0.4.0`)
+# Ballast (`v1.0.3`)
 
-**Hardware-agnostic Rust confidential inference plane for `vLLM`, `SGLang`, `MLX`, and `llama.cpp`.**
+Ballast exposes an OpenAI-compatible API for vLLM, SGLang, MLX and llama.cpp.
+The Rust process terminates TLS 1.3. The inference engine stays on a local
+`0600` Unix socket or an explicitly enabled loopback channel. Ballast leaves
+GPU kernels unchanged and enforces `#![forbid(unsafe_code)]` in workspace code.
 
-Ballast is a thin, pure-Rust network perimeter and attestation plane that wraps local inference engines over `0o600` Unix domain sockets or loopback-only channels — exposing zero Python to the network while enforcing FIPS 140-3 TLS 1.3, RFC 9180 HPKE end-to-end payload encryption, hardware TEE attestation, content-free OIPS placement signals, and offline-verifiable OAGS governance receipts.
+[SDK cookbooks](docs/COOKBOOKS.md) · [Container images](deploy/docker/README.md) ·
+[Helm chart](deploy/helm/ballast/README.md) · [CPU benchmarks](docs/BENCHMARKS.md)
 
-## Why Ballast
+## Choose an assurance tier
 
-In sailing, **ballast** is the weighted foundation below the waterline that stabilizes a vessel under load. Across the Mindpool Labs Apache-2.0 stack:
-
-- **OIPS + Bowline** — content-free AI placement and cache-aware routing policy.
-- **Tack** — sub-100 ms calibrated System 1 local judgment.
-- **Keel** — verified System 2 vertical SLM execution.
-- **OAGS + Task Runtime + Enclave + Control Plane** — local agent execution authority, isolated microVMs, and self-hosted attested key release.
-- **Ballast** — the hardened Rust confidential inference plane stabilizing owned GPU, Apple Silicon, bare-metal Linux, and confidential TEE model serving.
-
-Ballast does **not** rewrite GPU kernels or link proprietary GPU user-space libraries via FFI. It wraps upstream compute engines (`vLLM`, `SGLang`, `MLX`, `llama.cpp`) behind one audited `#![forbid(unsafe_code)]` Rust boundary.
-
-## Feature Matrix (`v0.4.0`)
-
-| Capability | Details |
+| Tier | What the client can verify |
 |---|---|
-| **Honest 3-Tier Assurance** | `sovereign-local`, `confidential-cpu` (AMD SEV-SNP / Intel TDX via `configfs-tsm`), `confidential-gpu` (dual CPU + 1–16 NVIDIA Hopper H100 / Blackwell B200 GPUs via DMTF SPDM 1.2) |
-| **Inference Endpoints** | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` (opt-in via `--enable-embeddings`), `GET /v1/models`, `GET /healthz`, `GET /v1/oips/signal`, `GET /.well-known/attestation` |
-| **RFC 9180 HPKE Encryption** | `DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM` for single-shot (`application/vnd.ballast.hpke+json`) and SSE streaming (`event: hpke_chunk`, `HpkeStreamChunkV1`) with route-bound AAD and replay protection |
-| **TLS 1.3 & FIPS 140-3** | TLS 1.3-only `rustls` + `aws-lc-rs`; `--features fips` enables validated FIPS 140-3 crypto (`--require-fips`, forced on confidential tiers) |
-| **Weight Integrity & RAM Unsealing** | Streaming SHA-256 manifest verification (`verify-weights`), `BLSTW01` AES-256-GCM sealed archives (`seal-weights`), local DEK or two-step SPKI-pinned HPKE KMS release into swap-free `ramfs` |
-| **OAGS Governance & Receipts** | Scoped `OagsInferenceGrantV1` admission (`X-OAGS-Grant`), atomic token budget reservation, hash-chained Ed25519 `InferenceReceiptV1` (`X-OAGS-Receipt`), optional durable fsynced JSONL log and TLS 1.3 exporter |
-| **OIPS Locality Signals** | Strictly content-free `OipsLocalitySignalV1` (`X-OIPS-Locality`, `GET /v1/oips/signal`, optional non-blocking TLS 1.3 exporter) |
-| **Backend Cache Isolation** | `vllm`: HMAC-SHA-256 `cache_salt`; `llama-cpp`: `cache_prompt: false`; `sglang` & `mlx`: single-tenant process lock |
-| **Verifying CLI Client** | `ballast request` / `ballast chat` perform remote attestation, SPKI-pinned TLS 1.3, HPKE encryption, stream/single-shot decryption, and receipt verification before printing output |
-| **GPU Attestation Collector** | `ballast-gpu-collector` serves `GpuAttestRequestV1` → `GpuAttestBatchResponseV1` over a `0o600` UDS with `SO_PEERCRED` same-UID enforcement and SHA-256-pinned helper execution |
-| **Local Backend Supervision** | Opt-in `ballast serve --spawn-bin` (`sovereign-local` only) with sanitized env, `0o600` socket creation (`umask 0o077`), readiness checks, and process-group teardown |
+| `sovereign-local` | Signed software evidence and measured weights. No hardware TEE claim. |
+| `confidential-cpu` | AMD SEV-SNP or Intel TDX evidence via Linux `configfs-tsm`. |
+| `confidential-gpu` | CPU evidence plus DMTF SPDM 1.2 evidence for 1–16 NVIDIA H100 or B200 GPUs. |
+
+Confidential tiers fail closed if required hardware evidence, active FIPS TLS,
+weight pins or memory safeguards are missing. Ballast never selects a lower tier
+on failure. Build with `cargo build --release --locked -p ballast --features fips`
+for a FIPS-capable binary using `aws-lc-fips-sys`. This makes no claim of CMVP
+validation for Ballast or its images.
+
+## Features in v1.0.3
+
+| Capability | Behavior |
+|---|---|
+| OpenAI API | `POST /v1/chat/completions`, `/v1/completions` and `/v1/responses` support SSE. Use `store: false` for Responses. Enable non-streaming `/v1/embeddings` with `--enable-embeddings`. Grants filter `GET /v1/models`. |
+| Payload encryption | RFC 9180 HPKE Base with X25519, HKDF-SHA256 and AES-256-GCM supports single-shot messages and ordered `HpkeStreamChunkV1` SSE chunks. `RequestAad::V2` binds requests to their route. |
+| SDK access | `ballast client-proxy` verifies remote attestation, pins TLS, applies the grant, handles HPKE and verifies receipts for loopback clients. |
+| Multi-LoRA | Repeat `--lora-adapter ID=DIR:SHA256` for up to 32 measured adapters. Receipts bind `adapter_manifest_sha256`. vLLM gets a separate KV `cache_salt` for each tenant and resolved model or adapter. |
+| Operations | `--metrics-token-file` protects content-free Prometheus 0.0.4 metrics at `/metrics`, including histograms `ballast_request_duration_seconds` and `ballast_ttft_seconds`, plus `ballast_policy_generation` and `ballast_config_reloads_total`. |
+| Rotation | Send `SIGHUP` for atomic, zero-downtime credential and issuer key rotation. TLS certificate renewal must keep the same public key. Use `--fail-closed-on-reload-error` to pause admission on failure. |
+| Audit | OAGS grants authorize requests. Hash-chained Ed25519 receipts support up to 10,000 ledger segments. Use `verify-ledger`, `export-evidence` and `verify-evidence` offline. OIPS locality signals are content-free and advisory. |
+| Weights | Ballast computes SHA-256 manifests over files. It can unseal AES-256-GCM `BLSTW01` archives into Linux `ramfs` with a local key or pinned key service. |
+
+### Post-quantum HPKE and TLS (library preview)
+
+`ballast-crypto` adds X-Wing HPKE (KEM `0x647a`) with exporter-derived
+response and stream keys, and TLS 1.3 policies for `X25519MLKEM768`.
+These are development library APIs. The v1.0.3 CLI examples use classical HPKE.
 
 ## Quickstart
 
@@ -70,9 +79,9 @@ mkdir -m 0700 -p /tmp/ballast-run
   --spawn-bin /usr/local/bin/vllm \
   --spawn-arg serve \
   --spawn-arg "{BALLAST_WEIGHTS_DIR}" \
-  --spawn-arg --served-model-name \
+  --spawn-arg=--served-model-name \
   --spawn-arg meta-llama-3-8b \
-  --spawn-arg --uds \
+  --spawn-arg=--uds \
   --spawn-arg "{BALLAST_UPSTREAM_UDS}"
 ```
 
@@ -164,7 +173,7 @@ See [examples/confidential-gpu/README.md](examples/confidential-gpu/README.md) f
 - `ballast seal-weights --source-dir <DIR> --out-archive <FILE> --dek-file <FILE>` — Encrypt a weight directory into a `BLSTW01` AES-256-GCM archive.
 - `ballast verify-receipt --receipt <FILE> --pubkey <BASE64>` — Verify an `InferenceReceiptV1` JSON document offline.
 - `ballast attest --url <HTTPS_URL> [PKI/SPKI/policy flags]` — Fetch and verify `/.well-known/attestation`.
-- `ballast request --endpoint <chat|completions|embeddings> --url <HTTPS_URL> [flags]` — Attest, send an HPKE-encrypted (or `--plaintext` on `sovereign-local`) request, verify the signed receipt, and emit verified output.
+- `ballast request --endpoint <chat|completions|embeddings|responses> --url <HTTPS_URL> [flags]` — Attest, send an HPKE-encrypted (or `--plaintext` on `sovereign-local`) request, verify the signed receipt, and emit verified output.
 - `ballast chat --url <HTTPS_URL> [flags]` — Convenience alias for `ballast request --endpoint chat`.
 - `ballast serve [flags]` — Run the TLS 1.3 inference perimeter (with optional `--spawn-bin` supervision on `sovereign-local`).
 
@@ -187,11 +196,11 @@ Linux-only production collector serving `gpu-attest.sock` (`0o600` UDS) with `SO
 ```text
 crates/
   ballast-core/           Assurance tiers, fail-closed guardrails, endpoint checks, schemas, zeroized secrets
-  ballast-crypto/         FIPS 140-3 TLS 1.3, RFC 9180 HPKE, Ed25519 receipts, HMAC salts, BLSTW01 sealed weights
+  ballast-crypto/         FIPS-capable TLS 1.3, RFC 9180 HPKE, Ed25519 receipts, HMAC salts, BLSTW01 sealed weights
   ballast-attest/         /.well-known/attestation, Linux configfs-tsm, DMTF SPDM 1.2, Intel PCS, offline PKI/CRL & TeePolicy
   ballast-proxy/          0o600 UDS/loopback TLS 1.3 perimeter, OAGS grants/budgets, OIPS signals, HPKE SSE streaming
   ballast-gpu-collector/  Reference Linux NVIDIA CC GPU SPDM collector over 0o600 UDS (CommandBridgeTransport)
-  ballast/                CLI binary (serve, request, chat, attest, seal-weights, verify-weights, verify-receipt, keygen, info)
+  ballast/                Server, client proxy, request and offline verification commands
 ```
 
 ## Documentation & Examples

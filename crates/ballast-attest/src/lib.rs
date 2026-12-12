@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#![forbid(unsafe_code)]
+
 //! Attestation provider traits and bounded-concurrency `/.well-known/attestation` service.
 
 #[cfg(test)]

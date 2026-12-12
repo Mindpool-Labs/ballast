@@ -16,7 +16,7 @@ This directory contains production deployment manifests and operational runbooks
 
 ### Prerequisites
 
-1. Build `ballast` with FIPS 140-3 support (`--features fips`) and install binaries as `root` (`0o755`):
+1. Build `ballast` with `--features fips` for FIPS-capable TLS 1.3 (`aws-lc-fips-sys`; no CMVP validation claimed) and install binaries as `root` (`0o755`):
    - `/usr/local/bin/ballast`
    - `/usr/local/bin/ballast-gpu-collector` (`confidential-gpu` hosts only)
 2. Create the unprivileged service user and state directories:
