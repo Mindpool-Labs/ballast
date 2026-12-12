@@ -33,7 +33,7 @@ impl VerifiedFips {
     }
 }
 
-/// Post-quantum key exchange policy for the TLS 1.3 server.
+/// Post-quantum key exchange policy for TLS 1.3 clients and servers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PqTlsPolicy {
     /// Keep the provider's key exchange groups and offer `X25519MLKEM768` first when present.
@@ -41,6 +41,7 @@ pub enum PqTlsPolicy {
     PreferPq,
     /// Accept only `X25519MLKEM768`. Session resumption, tickets, and early data are off.
     RequirePq,
+    /// Accept only `MLKEM1024`.
     RequirePqL5,
 }
 
@@ -94,6 +95,27 @@ fn kx_groups_for_policy(
         PqTlsPolicy::RequirePqL5 => vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
         PqTlsPolicy::RequirePq => vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
     }
+}
+
+/// Builds a client provider with the requested TLS key exchange groups.
+/// Prefer the hybrid group and offer level 5 before classical fallbacks.
+#[must_use]
+pub fn client_crypto_provider_for_policy(policy: PqTlsPolicy) -> CryptoProvider {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if policy == PqTlsPolicy::PreferPq {
+        provider.kx_groups.retain(|group| {
+            !matches!(
+                group.name(),
+                NamedGroup::X25519MLKEM768 | NamedGroup::MLKEM1024
+            )
+        });
+        provider.kx_groups.insert(0, kx_group::MLKEM1024);
+        provider.kx_groups.insert(0, kx_group::X25519MLKEM768);
+    } else {
+        provider.kx_groups = kx_groups_for_policy(&provider, policy);
+    }
+    provider
 }
 
 /// Opaque validated TLS certificate chain and matching private key staged for swap.
@@ -852,6 +874,36 @@ mod tests {
                 is_post_quantum: false,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn client_policy_limits_key_exchange() -> std::result::Result<(), Box<dyn Error>> {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let preferred = client_crypto_provider_for_policy(PqTlsPolicy::PreferPq);
+        assert_eq!(
+            preferred.kx_groups.first().map(|g| g.name()),
+            Some(NamedGroup::X25519MLKEM768)
+        );
+        let strict = client_crypto_provider_for_policy(PqTlsPolicy::RequirePqL5);
+        let l5 = client_config_with_groups(strict.kx_groups)?;
+        let hybrid = build_tls_server_config_with_pq_policy(
+            LEAF_PEM,
+            LEAF_KEY_PEM,
+            false,
+            PqTlsPolicy::RequirePq,
+        )?;
+        assert!(connect(&l5, &hybrid).is_err());
+
+        let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+        classical.kx_groups = vec![kx_group::SECP256R1];
+        let resolver =
+            ReloadableCertResolver::from_pem(LEAF_PEM, LEAF_KEY_PEM, Arc::new(classical))?;
+        let server = server_config_with_resolver(Arc::new(resolver), false)?;
+        assert!(connect(&l5, &server).is_err());
+        let default_client = client_config_with_groups(preferred.kx_groups)?;
+        connect(&default_client, &server)?;
+        connect(&default_client, &hybrid)?;
         Ok(())
     }
 

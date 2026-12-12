@@ -316,7 +316,6 @@ impl fmt::Debug for AttestCollateralBytes {
 /// Parameters for [`attest_server`].
 #[derive(Debug, Clone)]
 pub(crate) struct AttestSessionParams<'a> {
-    pub policy: &'a ballast_crypto::receipt::VerificationPolicy,
     pub base_url: &'a str,
     pub nonce: Option<&'a str>,
     pub pin_spki: Option<&'a str>,
@@ -370,6 +369,13 @@ pub(crate) struct VerifiedResponse {
 pub(crate) async fn attest_server(
     params: &AttestSessionParams<'_>,
 ) -> Result<VerifiedAttestationSession, RequestClientError> {
+    if params.plaintext
+        && params.attest_options.policy.tls == ballast_crypto::tls::PqTlsPolicy::RequirePqL5
+    {
+        return Err(RequestClientError::InvalidArgument(
+            "--plaintext conflicts with require-pq-l5",
+        ));
+    }
     if params.plaintext && params.require_hpke_flag {
         return Err(RequestClientError::InvalidArgument(
             "--plaintext conflicts with --require-hpke",
@@ -404,7 +410,7 @@ pub(crate) async fn attest_server(
         tls_roots.clone(),
         params.pin_spki,
         params.io_timeout,
-        params.policy.tls,
+        attest_opts.policy.tls,
     )
     .await?;
 
@@ -427,7 +433,7 @@ pub(crate) async fn attest_server(
         ));
     }
 
-    params.policy.check(&bundle)?;
+    attest_opts.policy.check(&bundle)?;
     let use_pq = !params.plaintext
         && (bundle.pq_hpke_public_key_base64.is_some()
             || bundle.mlkem1024_public_key_base64.is_some());
@@ -459,7 +465,7 @@ pub(crate) async fn attest_server(
         })?;
 
     Ok(VerifiedAttestationSession {
-        tls_policy: params.policy.tls,
+        tls_policy: attest_opts.policy.tls,
         base_url,
         bundle,
         tls_roots,
@@ -1009,7 +1015,6 @@ pub(crate) async fn execute_request_chunks(
 
     let io_timeout = Duration::from_secs(cfg.timeout_secs);
     let session = attest_server(&AttestSessionParams {
-        policy: &ballast_crypto::receipt::VerificationPolicy::default(),
         base_url: &base_url,
         nonce: cfg.nonce,
         pin_spki: cfg.pin_spki,

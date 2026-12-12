@@ -264,10 +264,12 @@ pub struct VerifyEvidenceArgs {
     pub expected_head_sha256: Option<String>,
 }
 
-/// Shared attestation verification flags used by `ballast attest`, `ballast request`, and `ballast chat`.
+/// Shared attestation verification flags for all live clients.
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AttestVerificationFlags {
+    #[command(flatten)]
+    pub pq: PqVerificationFlags,
     /// Optional 32-128 character lowercase hex nonce (generated randomly if omitted).
     #[arg(long)]
     pub nonce: Option<String>,
@@ -395,8 +397,6 @@ pub struct ChatArgs {
 /// Arguments for `ballast client-proxy`.
 #[derive(Debug, Args)]
 pub struct ClientProxyArgs {
-    #[command(flatten)]
-    pub pq: PqVerificationFlags,
     /// Progressive mode releases tool-free deltas before receipt verification.
     #[arg(long,default_value="buffered",value_parser=["buffered","progressive"])]
     pub stream_mode: String,
@@ -980,6 +980,7 @@ fn build_attest_verify_options(
         Some(TcbCollateralPolicy::AcceptUnevaluated)
     );
     let options = AttestVerifyOptions {
+        policy: flags.pq.policy(),
         require_hpke,
         require_pki: flags.require_pki,
         min_tier: flags.min_tier.map(Into::into),
@@ -1084,14 +1085,14 @@ pub async fn run_client_proxy(args: &ClientProxyArgs) -> Result<(), CliError> {
         eprintln!("tcb: unevaluated");
     }
     if !(1..=11_534_336).contains(&args.max_request_bytes)
-        || (args.plaintext && args.pq.pq_tls_policy == "require-pq-l5")
+        || (args.plaintext
+            && attest_options.policy.tls == ballast_crypto::tls::PqTlsPolicy::RequirePqL5)
     {
         return Err(CliError::InvalidArgument(
             "invalid request limit or plaintext policy",
         ));
     }
     let cfg = ClientProxyConfig {
-        policy: args.pq.policy(),
         progressive: args.stream_mode == "progressive",
         max_bytes: args.max_request_bytes,
         listen: args.listen,
@@ -1226,6 +1227,7 @@ fn load_client_proxy_attest_inputs(
         Some(TcbCollateralPolicy::AcceptUnevaluated)
     );
     let options = AttestVerifyOptions {
+        policy: flags.pq.policy(),
         require_hpke,
         require_pki: flags.require_pki,
         min_tier: flags.min_tier.map(Into::into),

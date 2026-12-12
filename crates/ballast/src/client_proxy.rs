@@ -76,7 +76,6 @@ pub enum ClientProxyError {
 /// Configuration for [`ClientProxyState::prepare`] and [`run_client_proxy`].
 #[derive(Clone)]
 pub(crate) struct ClientProxyConfig {
-    pub policy: ballast_crypto::receipt::VerificationPolicy,
     pub progressive: bool,
     pub max_bytes: usize,
     pub listen: SocketAddr,
@@ -98,7 +97,6 @@ pub(crate) struct ClientProxyConfig {
 impl fmt::Debug for ClientProxyConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientProxyConfig")
-            .field("policy", &self.policy)
             .field("progressive", &self.progressive)
             .field("max_bytes", &self.max_bytes)
             .field("listen", &self.listen)
@@ -139,7 +137,6 @@ impl fmt::Debug for GrantSource {
 /// Shared runtime state for `ballast client-proxy`.
 #[derive(Debug)]
 pub(crate) struct ClientProxyState {
-    policy: ballast_crypto::receipt::VerificationPolicy,
     progressive: bool,
     max_bytes: usize,
     upstream_origin: String,
@@ -207,7 +204,6 @@ impl ClientProxyState {
 
         let timeout = Duration::from_secs(cfg.timeout_secs);
         let initial_session = attest_server(&AttestSessionParams {
-            policy: &cfg.policy,
             base_url: &upstream_origin,
             nonce: cfg.nonce.as_deref(),
             pin_spki: cfg.pin_spki.as_deref(),
@@ -224,7 +220,6 @@ impl ClientProxyState {
 
         let max_conns = cfg.max_concurrency.saturating_mul(2).max(16);
         Ok(Arc::new(Self {
-            policy: cfg.policy,
             progressive: cfg.progressive,
             max_bytes: cfg.max_bytes,
             upstream_origin,
@@ -288,7 +283,6 @@ impl ClientProxyState {
         }
 
         let refreshed = match attest_server(&AttestSessionParams {
-            policy: &self.policy,
             base_url: &self.upstream_origin,
             nonce: None,
             pin_spki: self.pin_spki.as_deref(),
@@ -1871,7 +1865,6 @@ mod tests {
         grant_env: Option<String>,
     ) -> ClientProxyConfig {
         ClientProxyConfig {
-            policy: ballast_crypto::receipt::VerificationPolicy::default(),
             progressive: false,
             max_bytes: MAX_CLIENT_REQUEST_BYTES,
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),

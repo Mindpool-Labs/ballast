@@ -1728,6 +1728,9 @@ fn cli_request_and_chat_help_expose_flags_without_raw_argv_secrets() -> Result<(
     let req_help = String::from_utf8(req_out.stdout)?;
     for flag in [
         "--url",
+        "--pq-tls-policy",
+        "--require-hybrid",
+        "--pin-mldsa87-key-sha256",
         "--endpoint",
         "--model",
         "--prompt-file",
@@ -1764,25 +1767,22 @@ fn cli_request_and_chat_help_expose_flags_without_raw_argv_secrets() -> Result<(
     Ok(())
 }
 
-async fn spawn_request_e2e_server(
-) -> Result<(SocketAddr, String, String, tokio::task::JoinHandle<()>), Box<dyn Error>> {
+fn request_grant(
+    issuer: &Ed25519Keypair,
+    audience: &str,
+    grant_id: &str,
+) -> Result<String, Box<dyn Error>> {
     use ballast_core::schema::GRANT_SCHEMA_VERSION;
     use ballast_crypto::receipt::sign_grant_envelope;
 
-    let tls = build_tls_server_config(LEAF_PEM, LEAF_KEY_PEM, false)?;
-    let spki = tls.spki_sha256().to_owned();
-    let signer = Arc::new(Ed25519Keypair::generate()?);
-    let issuer = Ed25519Keypair::generate()?;
-    let server_hpke = Arc::new(RecipientKeypair::generate()?);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
 
-    let grant_id = "grt_cli_req_1".to_owned();
     let raw_grant = serde_json::to_vec(&serde_json::json!({
         "schema_version": GRANT_SCHEMA_VERSION,
         "grant_id": grant_id,
         "tenant_id": "tenant-cli",
         "issuer_id": "issuer-cli",
-        "audience": signer.verifying_key_sha256_hex(),
+        "audience": audience,
         "allowed_models": ["meta-llama-3-8b"],
         "min_assurance_tier": "sovereign-local",
         "max_prompt_tokens": 4096,
@@ -1791,8 +1791,18 @@ async fn spawn_request_e2e_server(
         "not_before_unix": now.saturating_sub(60),
         "expires_at_unix": now.saturating_add(3600),
     }))?;
-    let grant_token = sign_grant_envelope(&issuer, &raw_grant)?;
+    Ok(sign_grant_envelope(issuer, &raw_grant)?)
+}
 
+async fn spawn_request_e2e_server(
+) -> Result<(SocketAddr, String, String, tokio::task::JoinHandle<()>), Box<dyn Error>> {
+    let tls = build_tls_server_config(LEAF_PEM, LEAF_KEY_PEM, false)?;
+    let spki = tls.spki_sha256().to_owned();
+    let signer = Arc::new(Ed25519Keypair::generate()?);
+    let issuer = Ed25519Keypair::generate()?;
+    let server_hpke = Arc::new(RecipientKeypair::generate()?);
+    let grant_id = "grt_cli_req_1".to_owned();
+    let grant_token = request_grant(&issuer, &signer.verifying_key_sha256_hex(), &grant_id)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let acceptor = TlsAcceptor::from(Arc::clone(tls.config()));
@@ -2396,5 +2406,206 @@ fn verify_ledger_cli_validates_real_chained_ledger_and_rejects_tampering(
         .output()?;
     assert!(!bad.status.success());
     assert_eq!(bad.stdout, b"");
+    Ok(())
+}
+
+const PROBE_TOKEN: &str = "test-metrics-token-for-loopback-only";
+
+async fn l5_handshakes(probe: SocketAddr) -> Result<u64, Box<dyn Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(probe).await?;
+    stream.write_all(format!("GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROBE_TOKEN}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await?;
+    let count = response
+        .lines()
+        .find_map(|line| line.strip_prefix("ballast_pq_tls_handshakes_total{group=\"MLKEM1024\"} "))
+        .ok_or("missing MLKEM1024 counter")?;
+    Ok(count.parse()?)
+}
+
+async fn l5_upstream(listener: TcpListener) {
+    while let Ok((stream, _)) = listener.accept().await {
+        tokio::spawn(async move {
+            let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                let body = match req.uri().path() {
+                    "/v1/models" => {
+                        serde_json::json!({"object":"list","data":[{"id":"meta-llama-3-8b","object":"model"}]})
+                    }
+                    "/v1/chat/completions" => serde_json::json!({
+                        "id":"cmpl-1","object":"chat.completion","created":1,"model":"meta-llama-3-8b",
+                        "choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+                    }),
+                    _ => {
+                        return Response::builder()
+                            .status(404)
+                            .body(Full::new(Bytes::new()))
+                    }
+                };
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(body.to_string())))
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+
+async fn start_l5_server(
+    dir: &Path,
+    issuer: &Ed25519Keypair,
+    upstream_addr: SocketAddr,
+) -> Result<(tokio::process::Child, SocketAddr, SocketAddr), Box<dyn Error>> {
+    std::fs::create_dir(dir.join("weights"))?;
+    std::fs::write(dir.join("weights/layer.safetensors"), b"model-weights")?;
+    std::fs::write(dir.join("ca.pem"), CA_PEM)?;
+    std::fs::write(dir.join("leaf.pem"), LEAF_PEM)?;
+    let key = tempfile::NamedTempFile::new_in(dir)?;
+    std::fs::write(key.path(), LEAF_KEY_PEM)?;
+    let token = tempfile::NamedTempFile::new_in(dir)?;
+    std::fs::write(token.path(), PROBE_TOKEN)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let probe = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+    drop(listener);
+    let mut server = tokio::process::Command::new(ballast_bin())
+        .current_dir(dir)
+        .kill_on_drop(true)
+        .args([
+            "serve",
+            "--listen",
+            &addr.to_string(),
+            "--probe-listen",
+            &probe.to_string(),
+            "--tls-cert",
+            "leaf.pem",
+            "--tls-key",
+            key.path().to_str().ok_or("invalid test key path")?,
+            "--backend",
+            "vllm",
+            "--upstream-loopback",
+            &upstream_addr.to_string(),
+            "--allow-loopback-upstream",
+            "--model-id",
+            "meta-llama-3-8b",
+            "--weights-path",
+            "weights",
+            "--oags-issuer-id",
+            "issuer-cli",
+            "--oags-issuer-pubkey",
+            &issuer.verifying_key_base64(),
+            "--pq-tls-policy",
+            "require-pq-l5",
+            "--metrics-token-file",
+        ])
+        .arg(token.path())
+        .spawn()?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = server.try_wait()? {
+                return Err(format!("serve exited with {status}").into());
+            }
+            if matches!(l5_handshakes(probe).await, Ok(0)) {
+                return Ok::<_, Box<dyn Error>>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    Ok((server, addr, probe))
+}
+
+#[tokio::test]
+async fn cli_l5_attest_and_request() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let issuer = Ed25519Keypair::generate()?;
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = upstream.local_addr()?;
+    let backend = tokio::spawn(l5_upstream(upstream));
+    let (mut server, addr, probe) = start_l5_server(dir, &issuer, upstream_addr).await?;
+    let url = format!("https://localhost:{}", addr.port());
+    let endpoint = format!("{url}/.well-known/attestation");
+    let attest = || {
+        let mut cmd = tokio::process::Command::new(ballast_bin());
+        cmd.current_dir(dir)
+            .args(["attest", "--url", &endpoint, "--ca-cert", "ca.pem"]);
+        cmd
+    };
+    let first = attest().output().await?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let bundle: AttestationBundleV1 = serde_json::from_slice(&first.stdout)?;
+    let digest = |key: &str| -> Result<String, Box<dyn Error>> {
+        Ok(ballast_crypto::sha256_hex(&STANDARD.decode(key)?))
+    };
+    let pin = digest(
+        bundle
+            .mldsa87_verifying_key_base64
+            .as_deref()
+            .ok_or("missing ML-DSA key")?,
+    )?;
+    let flags = [
+        "--pq-tls-policy",
+        "require-pq-l5",
+        "--require-hybrid",
+        "--pin-mldsa87-key-sha256",
+    ];
+    let verified = attest().args(flags).arg(&pin).output().await?;
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert_eq!(l5_handshakes(probe).await?, 2);
+    let audience = digest(&bundle.receipt_verifying_key_base64)?;
+    for (command, expected_count) in [("request", 4), ("chat", 6)] {
+        let grant = request_grant(&issuer, &audience, &format!("grt_cli_l5_{command}"))?;
+        let mut args = vec![
+            command.into(),
+            "--url".into(),
+            url.clone(),
+            "--model".into(),
+            "meta-llama-3-8b".into(),
+            "--prompt-stdin".into(),
+            "--max-tokens".into(),
+            "32".into(),
+            "--ca-cert".into(),
+            dir.join("ca.pem").to_string_lossy().into_owned(),
+        ];
+        if command == "chat" {
+            args.extend(flags.map(String::from));
+            args.push(pin.clone());
+        }
+        let out = run_cli_async(args, Some(grant), Some(b"test".to_vec())).await?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8(out.stdout)?.contains("hello"));
+        assert_eq!(l5_handshakes(probe).await?, expected_count);
+    }
+    let rejected = attest()
+        .args(["--pq-tls-policy", "require-pq"])
+        .output()
+        .await?;
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("HandshakeFailure"),
+        "{}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    assert_eq!(l5_handshakes(probe).await?, 6);
+    let wrong_pin = attest().args(flags).arg("0".repeat(64)).output().await?;
+    assert!(!wrong_pin.status.success() && wrong_pin.stdout.is_empty());
+    server.kill().await?;
+    backend.abort();
     Ok(())
 }

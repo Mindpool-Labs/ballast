@@ -306,15 +306,9 @@ fn build_tls13_client_config(
     roots: RootCertStore,
     policy: ballast_crypto::tls::PqTlsPolicy,
 ) -> Result<Arc<ClientConfig>, AttestClientError> {
-    use ballast_crypto::tls::PqTlsPolicy;
-    use rustls::crypto::aws_lc_rs::kx_group;
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    match policy {
-        PqTlsPolicy::PreferPq => {}
-        PqTlsPolicy::RequirePq => provider.kx_groups = vec![kx_group::X25519MLKEM768],
-        PqTlsPolicy::RequirePqL5 => provider.kx_groups = vec![kx_group::MLKEM1024],
-    }
-    let provider = Arc::new(provider);
+    let provider = Arc::new(ballast_crypto::tls::client_crypto_provider_for_policy(
+        policy,
+    ));
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| AttestClientError::TlsConfig(err.to_string()))?
@@ -336,6 +330,7 @@ pub(crate) struct PinnedTlsConnection {
 /// Connects over TLS 1.3-only HTTPS (no session resumption, no 0-RTT early data), validates the
 /// certificate chain and hostname against `roots`, and checks the leaf SPKI SHA-256 digest in
 /// constant time before returning.
+#[cfg(test)]
 pub(crate) async fn connect_pinned(
     url: &str,
     roots: RootCertStore,
@@ -520,6 +515,7 @@ pub(crate) fn load_offline_pki_config(
 /// Verification policy options for [`fetch_and_verify_attestation_with_options`].
 #[derive(Debug, Clone, Default)]
 pub struct AttestVerifyOptions {
+    pub policy: ballast_crypto::receipt::VerificationPolicy,
     /// Require the bundle to carry a valid 32-byte X25519 HPKE public key.
     pub require_hpke: bool,
     /// Require offline vendor PKI + `TeePolicy` verification even on `confidential-cpu`.
@@ -613,7 +609,7 @@ pub(crate) async fn fetch_and_verify_attestation_with_timeout(
 
     let ca_path = ca_cert.ok_or(AttestClientError::MissingCaCert)?;
     let roots = load_root_store(ca_path)?;
-    let conn = connect_pinned(url, roots, pin_spki, io_timeout).await?;
+    let conn = connect_with_policy(url, roots, pin_spki, io_timeout, options.policy.tls).await?;
 
     tokio::time::timeout(io_timeout, async {
         let live_peer_spki_sha256 = conn.peer_spki_sha256;
@@ -722,6 +718,7 @@ fn verify_bundle_checks_with_options(
 
     let verifying_key_bytes = parse_verifying_key_base64(&bundle.receipt_verifying_key_base64)?;
     verify_attestation(&verifying_key_bytes, bundle)?;
+    options.policy.check(bundle)?;
     if bundle.weight_verification == WeightVerificationMode::KmsBootstrapPinned {
         return Err(AttestClientError::BootstrapBundleRejected);
     }
@@ -962,7 +959,7 @@ mod tests {
         DEFAULT_REQUEST_TIMEOUT,
     };
     use ballast_core::AssuranceTier;
-    use ballast_crypto::receipt::Ed25519Keypair;
+    use ballast_crypto::receipt::{Ed25519Keypair, VerificationPolicy};
     use ballast_crypto::tls::build_tls_server_config;
     use ballast_crypto::weights::verify_weights_path;
     use http_body_util::Full;
@@ -1216,6 +1213,59 @@ mod tests {
         };
         let sig = sign_attestation(signer, &payload)?;
         Ok(payload.into_signed(sig))
+    }
+
+    #[test]
+    fn attestation_policy_rejects_missing_pq_evidence() -> Result<(), Box<dyn Error>> {
+        use ballast_crypto::receipt::{sign_attestation, MlDsa87Keypair};
+        use ballast_crypto::tls::PqTlsPolicy;
+        let signer = Ed25519Keypair::generate()?;
+        let nonce = "ab".repeat(16);
+        let spki = "a".repeat(64);
+        let classical = signed_test_bundle(
+            &signer,
+            AssuranceTier::SovereignLocal,
+            "none",
+            &nonce,
+            &spki,
+            None,
+            None,
+        )?;
+        let mut options = AttestVerifyOptions::default();
+        options.policy.require_hybrid = true;
+        let verify = |bundle: &AttestationBundleV1, opts: &AttestVerifyOptions| {
+            verify_bundle_checks_with_options(
+                bundle,
+                &nonce,
+                &spki,
+                None,
+                opts,
+                classical.issued_at_unix,
+            )
+        };
+        assert!(matches!(
+            verify(&classical, &options),
+            Err(AttestClientError::Crypto(CryptoError::KeyRejected))
+        ));
+
+        let pq = MlDsa87Keypair::generate()?;
+        let mut payload = classical.payload();
+        payload.mldsa87_verifying_key_base64 = Some(STANDARD.encode(pq.public_key()));
+        let signature = sign_attestation(&signer, &payload)?;
+        let pq_signature = pq.sign(&payload.signing_bytes()?, true)?;
+        let mut hybrid = payload.into_signed(signature);
+        hybrid.mldsa87_signature_base64 = Some(pq_signature);
+        verify(&hybrid, &options)?;
+        options.policy.require_hybrid = false;
+        options.policy.tls = PqTlsPolicy::RequirePqL5;
+        assert!(matches!(
+            verify(&hybrid, &options),
+            Err(AttestClientError::Crypto(CryptoError::KeyRejected))
+        ));
+        hybrid.mldsa87_signature_base64 = None;
+        options.policy.tls = PqTlsPolicy::PreferPq;
+        assert!(verify(&hybrid, &options).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1928,6 +1978,7 @@ mod tests {
             let bundle = payload.into_signed(sig);
 
             let opts = AttestVerifyOptions {
+                policy: VerificationPolicy::default(),
                 require_hpke: true,
                 require_pki: true,
                 min_tier: Some(AssuranceTier::ConfidentialCpu),
@@ -1973,6 +2024,7 @@ mod tests {
                 None,
             )?;
             let opts = AttestVerifyOptions {
+                policy: VerificationPolicy::default(),
                 require_hpke: true,
                 require_pki: false,
                 min_tier: Some(AssuranceTier::ConfidentialGpu),
@@ -1981,10 +2033,8 @@ mod tests {
             verify_bundle_checks_with_options(&gpu_bundle, &nonce, &spki, None, &opts, now)?;
 
             let uneval_opts = AttestVerifyOptions {
-                require_hpke: true,
-                require_pki: false,
-                min_tier: Some(AssuranceTier::ConfidentialGpu),
                 pki_config: Some(golden_pki_config(true)?),
+                ..opts
             };
             verify_bundle_checks_with_options(&gpu_bundle, &nonce, &spki, None, &uneval_opts, now)?;
         }
@@ -1999,6 +2049,7 @@ mod tests {
             Some([0x55u8; 32]),
         )?;
         let gpu_opts = AttestVerifyOptions {
+            policy: VerificationPolicy::default(),
             require_hpke: true,
             require_pki: true,
             min_tier: Some(AssuranceTier::ConfidentialGpu),
@@ -2047,10 +2098,8 @@ mod tests {
             None,
         )?;
         let revoked_opts = AttestVerifyOptions {
-            require_hpke: true,
-            require_pki: true,
-            min_tier: Some(AssuranceTier::ConfidentialGpu),
             pki_config: Some(revoked_pki),
+            ..gpu_opts
         };
         assert!(matches!(
             verify_bundle_checks_with_options(&valid_gpu, &nonce, &spki, None, &revoked_opts, now),
@@ -2372,6 +2421,7 @@ mod tests {
             policy,
         )?;
         let pcs_opts = AttestVerifyOptions {
+            policy: VerificationPolicy::default(),
             require_hpke: true,
             require_pki: true,
             min_tier: Some(AssuranceTier::ConfidentialCpu),
@@ -2584,6 +2634,7 @@ mod tests {
             policy,
         )?;
         Ok(AttestVerifyOptions {
+            policy: VerificationPolicy::default(),
             require_hpke: true,
             require_pki: true,
             min_tier: Some(AssuranceTier::ConfidentialGpu),
