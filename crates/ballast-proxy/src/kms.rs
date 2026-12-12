@@ -1091,6 +1091,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: expected_weight_sha256.to_string(),
             tls_spki_sha256: LEAF_SPKI_SHA256.to_string(),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(hpke_key.public_key_base64()),
             receipt_verifying_key_base64: signer.verifying_key_base64(),

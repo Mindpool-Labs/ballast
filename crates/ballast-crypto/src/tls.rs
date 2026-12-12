@@ -41,6 +41,7 @@ pub enum PqTlsPolicy {
     PreferPq,
     /// Accept only `X25519MLKEM768`. Session resumption, tickets, and early data are off.
     RequirePq,
+    RequirePqL5,
 }
 
 /// Key exchange group negotiated on a TLS connection.
@@ -90,6 +91,7 @@ fn kx_groups_for_policy(
             }
             groups
         }
+        PqTlsPolicy::RequirePqL5 => vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
         PqTlsPolicy::RequirePq => vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
     }
 }
@@ -426,7 +428,7 @@ pub fn server_config_with_client_trust(
         builder.with_no_client_auth()
     };
     let mut config = auth.with_cert_resolver(cert_resolver);
-    if ca.is_some() || pq_policy == PqTlsPolicy::RequirePq {
+    if ca.is_some() || pq_policy != PqTlsPolicy::PreferPq {
         // A resumed session would bypass a fresh hybrid key exchange.
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
@@ -853,6 +855,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn l5_only_accepts_mlkem1024() -> std::result::Result<(), Box<dyn Error>> {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let server = build_tls_server_config_with_pq_policy(
+            LEAF_PEM,
+            LEAF_KEY_PEM,
+            false,
+            PqTlsPolicy::RequirePqL5,
+        )?;
+        assert_eq!(server.config().send_tls13_tickets, 0);
+        assert_eq!(server.config().max_early_data_size, 0);
+        let (_, conn) = connect(
+            &client_config_with_groups(vec![kx_group::MLKEM1024])?,
+            &server,
+        )?;
+        assert_eq!(
+            tls_kex_summary(&conn).map(|s| s.group_name),
+            Some("MLKEM1024")
+        );
+        let other = client_config_with_groups(vec![kx_group::X25519MLKEM768, kx_group::X25519])?;
+        assert!(connect(&other, &server).is_err());
+        Ok(())
+    }
     #[test]
     fn require_pq_accepts_hybrid_client_and_rejects_classical_client(
     ) -> std::result::Result<(), Box<dyn Error>> {

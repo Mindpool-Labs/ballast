@@ -118,7 +118,7 @@ where
                         };
                         let service = with_epoch(app.clone(), state.clone(), epoch);
                         tasks.spawn(serve_connection(
-                            TlsAcceptor::from(config), tcp, service, permit, state.tls.http2_enabled().then_some(H2_IDLE_TIMEOUT), rx,
+                            TlsAcceptor::from(config), tcp, service, permit, state.tls.http2_enabled().then_some(H2_IDLE_TIMEOUT), rx,state.clone(),
                         ));
                     }
                 },
@@ -218,11 +218,27 @@ async fn serve_connection(
     _slot: OwnedSemaphorePermit,
     h2_idle: Option<Duration>,
     mut rx: tokio::sync::watch::Receiver<(u64, bool)>,
+    state: Arc<ProxyState>,
 ) {
     let Ok(Ok(tls)) = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await else {
         tracing::debug!("TLS handshake did not complete; connection closed");
         return;
     };
+    match ballast_crypto::tls::tls_kex_summary(tls.get_ref().1).map(|k| k.group_name) {
+        Some("MLKEM1024") => {
+            state
+                .metrics
+                .tls_l5
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some("X25519MLKEM768") => {
+            state
+                .metrics
+                .tls_hybrid
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        _ => {}
+    }
     let service = TowerToHyperService::new(app);
     match (tls.get_ref().1.alpn_protocol(), h2_idle) {
         (Some(b"h2"), Some(idle)) => {
@@ -464,6 +480,7 @@ mod tests {
             slot,
             Some(Duration::from_millis(500)),
             state.shutdown.subscribe(),
+            state.clone(),
         ));
         let tls = client.await??;
         let (sender, conn) = hyper::client::conn::http2::handshake::<
@@ -556,6 +573,7 @@ mod tests {
                 slot,
                 Some(H2_IDLE_TIMEOUT),
                 state.shutdown.subscribe(),
+                state.clone(),
             ));
             timeout(Duration::from_secs(3), entered.notified()).await?;
             state.shutdown.send_modify(|v| v.1 = true);

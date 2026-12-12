@@ -2,7 +2,7 @@
 
 //! Fail-closed streaming verification for durable JSONL OAGS inference receipt ledgers.
 
-use crate::receipt::{parse_verifying_key_base64, verify_attestation, verify_receipt};
+use crate::receipt::{parse_verifying_key_base64, verify_attestation};
 use crate::{constant_time_eq, sha256_hex, CryptoError, Result};
 use ballast_core::schema::{parse_json_no_duplicate_keys, AttestationBundleV1, InferenceReceiptV1};
 use ballast_core::AssuranceTier;
@@ -35,6 +35,7 @@ pub struct VerifiedLedgerSummary {
 /// Optional external checkpoint assertions to detect trailing receipt truncation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LedgerCheckpoint {
+    pub policy: crate::receipt::VerificationPolicy,
     /// Fail closed if `last_seq < expected_min_seq`.
     pub expected_min_seq: Option<u64>,
     /// Fail closed if `head_sha256` does not match this 64-character lowercase hex digest.
@@ -471,7 +472,11 @@ impl LedgerChainVerifier {
 
             verify_receipt_against_boot_bundle(&receipt, boot_bundle)?;
 
-            verify_receipt(&self.verifying_key, &receipt)?;
+            crate::receipt::verify_bound_receipt(
+                &self.verifying_key,
+                &receipt,
+                boot_bundle.mldsa87_verifying_key_base64.as_deref(),
+            )?;
 
             self.expected_prev = Some(sha256_hex(&line));
             self.receipt_count = self.expected_seq;
@@ -504,6 +509,7 @@ impl LedgerChainVerifier {
             .boot_bundle
             .ok_or(CryptoError::Ledger("ledger is empty"))?;
 
+        checkpoint.policy.check(&boot_bundle)?;
         if let Some(min_seq) = checkpoint.expected_min_seq {
             if self.receipt_count < min_seq {
                 return Err(CryptoError::Ledger(
@@ -619,6 +625,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: "a".repeat(64),
             tls_spki_sha256: "b".repeat(64),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: keypair.verifying_key_base64(),
@@ -812,6 +820,7 @@ mod tests {
         // External checkpoint defeats trailing-receipt deletion.
         let (two, head2) = build_ledger(&kp, 2)?;
         let cp_ok = LedgerCheckpoint {
+            policy: crate::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(2),
             expected_head_sha256: head2,
         };
@@ -900,6 +909,7 @@ mod tests {
         let seg2 = fixture.paths.get(2).ok_or("seg2")?;
 
         let cp = LedgerCheckpoint {
+            policy: crate::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(6),
             expected_head_sha256: fixture.head,
         };
@@ -1078,6 +1088,7 @@ mod tests {
             &[&seg0, &seg1],
             &pubkey,
             &LedgerCheckpoint {
+                policy: crate::receipt::VerificationPolicy::default(),
                 expected_min_seq: Some(4),
                 expected_head_sha256: Some(h4),
             },

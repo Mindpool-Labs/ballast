@@ -1088,6 +1088,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: "a".repeat(64),
             tls_spki_sha256: "b".repeat(64),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: keypair.verifying_key_base64(),
@@ -1242,6 +1244,8 @@ mod tests {
             image_digest: Some("sha256:deadbeef".to_string()),
             model_manifest_sha256: "a".repeat(64),
             tls_spki_sha256: "b".repeat(64),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(STANDARD.encode([2u8; 32])),
             receipt_verifying_key_base64: kp.verifying_key_base64(),
@@ -1319,6 +1323,7 @@ mod tests {
         let (ledger_bytes, head) = write_signed_ledger(&ledger_path, &kp, 3)?;
 
         let checkpoint = LedgerCheckpoint {
+            policy: crate::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(3),
             expected_head_sha256: head.clone(),
         };
@@ -1522,6 +1527,7 @@ mod tests {
 
         // Checkpoint mismatch fails closed.
         let bad_cp = LedgerCheckpoint {
+            policy: crate::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(2),
             expected_head_sha256: None,
         };
@@ -1550,6 +1556,7 @@ mod tests {
 
         let bad_cp_out = tmp.path().join("bad_cp.json");
         let bad_cp = LedgerCheckpoint {
+            policy: crate::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(1),
             expected_head_sha256: None,
         };
@@ -1718,6 +1725,7 @@ mod tests {
         let seg2 = fixture.seg_paths.get(2).ok_or("seg2")?.as_path();
 
         let checkpoint = LedgerCheckpoint {
+            policy: crate::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(6),
             expected_head_sha256: fixture.head.clone(),
         };
@@ -1821,6 +1829,7 @@ mod tests {
         let seg2 = fixture.seg_paths.get(2).ok_or("seg2")?.as_path();
 
         let cp = LedgerCheckpoint {
+            policy: crate::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(6),
             expected_head_sha256: fixture.head.clone(),
         };
@@ -1904,6 +1913,7 @@ mod tests {
         write_seg(&seg1, &[&r2_line])?;
 
         let cp = LedgerCheckpoint {
+            policy: crate::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(2),
             expected_head_sha256: Some(h2),
         };

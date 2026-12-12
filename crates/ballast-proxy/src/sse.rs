@@ -7,8 +7,7 @@
 //! event itself, so the same code path serves plaintext and HPKE streams.
 
 use crate::chat::{
-    check_json_depth, is_valid_tool_call_id, usage_from, usage_json, UpstreamUsage,
-    MAX_RESPONSE_FORMAT_DEPTH,
+    check_json_depth, is_valid_tool_call_id, usage_from, UpstreamUsage, MAX_RESPONSE_FORMAT_DEPTH,
 };
 use crate::json_guard::ZeroizingValue;
 use crate::responses::{
@@ -52,6 +51,7 @@ const MAX_RESPONSE_ITEM_ID_BYTES: usize = 128;
 /// Endpoint-specific frame shape. Each kind has its own allowlisted choice fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SseKind {
+    Messages,
     /// `chat.completion.chunk` frames carry a `delta` object.
     Chat,
     /// Text completion frames carry a `text` string.
@@ -67,7 +67,7 @@ impl SseKind {
     /// Returns the largest inbound SSE frame accepted before `\n\n` or `\r\n\r\n`.
     pub(crate) const fn max_inbound_frame_bytes(self) -> usize {
         match self {
-            Self::Chat | Self::Completion => MAX_SSE_FRAME_BYTES,
+            Self::Messages | Self::Chat | Self::Completion => MAX_SSE_FRAME_BYTES,
             Self::Responses { .. } => MAX_RESPONSES_SSE_FRAME_BYTES,
         }
     }
@@ -75,7 +75,7 @@ impl SseKind {
     /// Returns the largest sanitized outbound SSE frame emitted before HPKE padding.
     pub(crate) const fn max_outbound_frame_bytes(self) -> usize {
         match self {
-            Self::Chat | Self::Completion => MAX_STREAM_PLAINTEXT_FRAME,
+            Self::Messages | Self::Chat | Self::Completion => MAX_STREAM_PLAINTEXT_FRAME,
             Self::Responses { .. } => MAX_RESPONSES_PLAINTEXT_FRAME,
         }
     }
@@ -256,7 +256,7 @@ impl SseSanitizer {
             return Ok(());
         };
         if data.as_str() == "[DONE]" {
-            if matches!(self.kind, SseKind::Responses { .. }) {
+            if matches!(self.kind, SseKind::Messages | SseKind::Responses { .. }) {
                 return Err(SseError::Malformed);
             }
             self.done = true;
@@ -267,7 +267,28 @@ impl SseSanitizer {
                 .map_err(|_| SseError::Malformed)?,
         );
         let object = value.as_object().ok_or(SseError::Malformed)?;
+        if self.allowed_tools.is_empty() && contains_tool(&value, false) {
+            return Err(SseError::Malformed);
+        }
         let out = match self.kind {
+            SseKind::Messages => {
+                let name = event_name.ok_or(SseError::Malformed)?;
+                let clean = ZeroizingValue(
+                    crate::apps::event(name, &value, &mut self.usage)
+                        .map_err(|_| SseError::Malformed)?,
+                );
+                if name == "message_stop" {
+                    self.done = true;
+                    return Ok(());
+                }
+                if name == "content_block_delta" {
+                    self.seen_token_delta = true;
+                }
+                let mut out = Zeroizing::new(format!("event: {name}\ndata: ").into_bytes());
+                serde_json::to_writer(&mut *out, &clean.0).map_err(|_| SseError::Malformed)?;
+                out.extend_from_slice(b"\n\n");
+                out
+            }
             SseKind::Chat | SseKind::Completion => match self.build_chat_frame(object)? {
                 Some(out) => out,
                 None => return Ok(()),
@@ -424,7 +445,7 @@ fn chunk_has_token_delta(kind: SseKind, value: &Value) -> bool {
                 .get("tool_calls")
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty());
-            has_content || has_tools
+            has_content || has_tools || delta.get("reasoning_content").is_some_and(Value::is_string)
         }),
         SseKind::Completion => choices.iter().any(|choice| {
             choice
@@ -432,7 +453,7 @@ fn chunk_has_token_delta(kind: SseKind, value: &Value) -> bool {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty())
         }),
-        SseKind::Responses { .. } => false,
+        SseKind::Messages | SseKind::Responses { .. } => false,
     }
 }
 
@@ -448,7 +469,7 @@ fn parse_sse_lines(kind: SseKind, frame: &[u8]) -> Result<Option<ParsedRawSse<'_
             if name.trim() == "error" {
                 return Err(SseError::UpstreamErrorEvent);
             }
-            if !matches!(kind, SseKind::Responses { .. }) {
+            if !matches!(kind, SseKind::Messages | SseKind::Responses { .. }) {
                 return Err(SseError::Malformed);
             }
             if name.trim() == "response.failed" {
@@ -502,6 +523,98 @@ fn frame_boundary_from(buf: &[u8], start: usize) -> Option<(usize, usize)> {
     })
 }
 
+/// Detects tool execution fields before stripping any untrusted delta fields.
+#[must_use]
+pub fn has_tool_delta(v: &Value) -> bool {
+    contains_tool(v, true)
+}
+fn contains_tool(v: &Value, strict: bool) -> bool {
+    match v {
+        Value::Object(o) => o.iter().any(|(k, v)| {
+            // Legacy streams may include an empty tool list. It is stripped on output.
+            if !strict && k == "tool_calls" && v.as_array().is_some_and(Vec::is_empty) {
+                return false;
+            }
+            matches!(
+                k.as_str(),
+                "tool_calls" | "function_call" | "tool_use" | "input_json_delta"
+            ) || (k == "type"
+                && v.as_str().is_some_and(|t| {
+                    matches!(t, "function_call" | "tool_use" | "input_json_delta")
+                        || t.starts_with("response.function_call")
+                }))
+                || contains_tool(v, strict)
+        }),
+        Value::Array(a) => a.iter().any(|v| contains_tool(v, strict)),
+        _ => false,
+    }
+}
+
+/// Rebuilds a tool-free message or completion event at the local release boundary.
+/// Named response events have already passed the server's stateful sanitizer.
+#[must_use]
+pub fn clean_delta(path: &str, name: Option<&str>, v: &Value) -> Option<Zeroizing<Vec<u8>>> {
+    let object = v.as_object()?;
+    let mut out = Zeroizing::new(Vec::new());
+    let clean = match (path, name) {
+        ("/v1/chat/completions" | "/v1/completions", None) => {
+            let kind = if path == "/v1/completions" {
+                SseKind::Completion
+            } else {
+                SseKind::Chat
+            };
+            ZeroizingValue(
+                sanitize_chunk(
+                    kind,
+                    object,
+                    &mut None,
+                    &[],
+                    &mut std::collections::BTreeMap::new(),
+                )
+                .ok()?,
+            )
+        }
+        ("/v1/messages", Some(name)) => {
+            ZeroizingValue(crate::apps::event(name, v, &mut None).ok()?)
+        }
+        ("/v1/responses", Some(name))
+            if name.starts_with("response.")
+                && !name.contains(['\r', '\n'])
+                && v.get("type")?.as_str()? == name =>
+        {
+            let mut filtered = ZeroizingValue(json!({}));
+            let fields = filtered.0.as_object_mut()?;
+            for key in [
+                "type",
+                "sequence_number",
+                "output_index",
+                "item_id",
+                "content_index",
+                "delta",
+                "text",
+                "item",
+                "part",
+                "response",
+                "logprobs",
+            ] {
+                if let Some(value) = object.get(key) {
+                    fields.insert(key.into(), value.clone());
+                }
+            }
+            filtered
+        }
+        _ => return None,
+    };
+    if let Some(n) = name {
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(n.as_bytes());
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"data: ");
+    serde_json::to_writer(&mut *out, &clean.0).ok()?;
+    out.extend_from_slice(b"\n\n");
+    Some(out)
+}
 fn sanitize_chunk(
     kind: SseKind,
     object: &Map<String, Value>,
@@ -537,7 +650,10 @@ fn sanitize_chunk(
     out.insert("choices".to_string(), Value::Array(sanitized));
     if let Some(found) = object.get("usage").and_then(usage_from) {
         *usage = Some(found);
-        out.insert("usage".to_string(), usage_json(found));
+        out.insert(
+            "usage".to_string(),
+            crate::chat::detailed_usage(object, found).map_err(|_| SseError::Malformed)?,
+        );
     }
     Ok(Value::Object(out))
 }
@@ -569,6 +685,12 @@ fn sanitize_choice(
                 "content".to_string(),
                 content.map_or(Value::Null, |c| Value::String(c.to_string())),
             );
+            if let Some(d) = delta {
+                crate::chat::copy_string(d, "reasoning_content", &mut delta_out);
+                if d.contains_key("function_call") {
+                    return Err(SseError::Malformed);
+                }
+            }
             if let Some(raw_calls) = delta
                 .and_then(|d| d.get("tool_calls"))
                 .and_then(Value::as_array)
@@ -605,7 +727,7 @@ fn sanitize_choice(
                 "finish_reason": finish_reason,
             }))
         }
-        SseKind::Responses { .. } => Err(SseError::Malformed),
+        SseKind::Messages | SseKind::Responses { .. } => Err(SseError::Malformed),
     }
 }
 

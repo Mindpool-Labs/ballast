@@ -151,6 +151,7 @@ pub struct ProxyState {
     pub(crate) metrics: ProxyMetrics,
     pub(crate) hpke_mode: HpkeMode,
     pub(crate) hpke: Option<RecipientKeypair>,
+    pub(crate) l5: Option<ballast_crypto::hpke_pq::MlKem1024Keypair>,
     pub(crate) pq: Option<Box<ballast_crypto::hpke_pq::PqRecipientKeypair>>,
     pub(crate) pq_replay_cap: usize,
     pub(crate) pq_replay: Mutex<std::collections::HashSet<[u8; 32]>>,
@@ -286,11 +287,13 @@ impl ProxyState {
         }
 
         let require_fips = config.require_fips || tier != AssuranceTier::SovereignLocal;
-        let require_pq = config.hpke_policy == Some(ballast_crypto::hpke_pq::HpkePolicy::RequirePq);
-        let pq_policy = if require_pq {
+        let l5_mode = config.tls_policy == PqTlsPolicy::RequirePqL5;
+        let require_pq =
+            l5_mode || config.hpke_policy == Some(ballast_crypto::hpke_pq::HpkePolicy::RequirePq);
+        let pq_policy = if require_pq && !l5_mode {
             PqTlsPolicy::RequirePq
         } else {
-            PqTlsPolicy::PreferPq
+            config.tls_policy
         };
         let tls = build_tls_server_config_with_pq_policy(
             &config.tls_cert_pem,
@@ -313,7 +316,14 @@ impl ProxyState {
 
         let boot_unix = now_unix()?;
         let boot_secret = BootSecret::generate()?;
-        let instance_key = Arc::new(Ed25519Keypair::generate()?);
+        let mut instance_key = Ed25519Keypair::generate()?;
+        if config.hybrid_signing || l5_mode {
+            instance_key.hybrid = Some(ballast_crypto::receipt::MlDsa87Keypair::generate()?);
+        }
+        let instance_key = Arc::new(instance_key);
+        let l5 = l5_mode
+            .then(ballast_crypto::hpke_pq::MlKem1024Keypair::generate)
+            .transpose()?;
         let audience = instance_key.verifying_key_sha256_hex();
 
         let (weights, ram_weights) = load_weights(&config, &tls, &provider, &instance_key)?;
@@ -333,6 +343,7 @@ impl ProxyState {
 
         let pq = config
             .hpke_policy
+            .filter(|_| !l5_mode)
             .map(|_| ballast_crypto::hpke_pq::PqRecipientKeypair::generate().map(Box::new))
             .transpose()?;
         let hpke_mode = match (require_pq, pq.is_some(), config.hpke_mode) {
@@ -356,6 +367,9 @@ impl ProxyState {
         )?
         .with_runtime_posture(config.backend, config.kv_offload)
         .with_lora_adapters(lora_adapters.clone())?;
+        if let Some(key) = &l5 {
+            attest_cfg = attest_cfg.with_mlkem(key);
+        }
         if let Some(keypair) = &pq {
             attest_cfg = attest_cfg.with_pq_key(keypair.public_key());
         }
@@ -473,6 +487,7 @@ impl ProxyState {
             metrics_bearer_token: config.metrics_bearer_token,
             metrics: ProxyMetrics::default(),
             hpke_mode,
+            l5,
             pq,
             pq_replay_cap: 1_048_576,
             pq_replay: Mutex::default(),

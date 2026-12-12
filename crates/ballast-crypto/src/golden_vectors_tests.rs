@@ -105,6 +105,8 @@ fn golden_attestation_payload() -> AttestationBundlePayloadV1 {
         model_manifest_sha256: "b".repeat(64),
         lora_adapters: Vec::new(),
         tls_spki_sha256: "d".repeat(64),
+        mldsa87_verifying_key_base64: None,
+        mlkem1024_public_key_base64: None,
         pq_hpke_public_key_base64: None,
         hpke_public_key_base64: None,
         receipt_verifying_key_base64: TEST_VERIFYING_KEY_B64.to_string(),
@@ -292,6 +294,7 @@ fn golden_vector_evidence_bundle_v1() -> Result<(), Box<dyn Error>> {
         &ledger_path,
         TEST_VERIFYING_KEY_B64,
         &LedgerCheckpoint {
+            policy: crate::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(1),
             expected_head_sha256: Some(GOLDEN_HEAD_SHA256.to_string()),
         },
@@ -446,5 +449,76 @@ fn golden_xwing_and_adapter_transcripts() -> Result<(), Box<dyn Error>> {
     for (input, expected) in inputs.iter().zip(expected) {
         assert_eq!(sha256_hex(input), expected);
     }
+    Ok(())
+}
+
+#[test]
+fn hybrid_bundle_and_receipt_vector() -> Result<(), Box<dyn Error>> {
+    use crate::receipt::{
+        verify_bound_receipt, MlDsa87Keypair, VerificationPolicy, MAX_RECEIPT_HEADER_BYTES,
+    };
+    let ed = test_keypair()?;
+    let pq = MlDsa87Keypair::generate()?;
+    let mut payload = golden_attestation_payload();
+    payload.mldsa87_verifying_key_base64 = Some(STANDARD.encode(pq.public_key()));
+    let mut bundle = payload
+        .clone()
+        .into_signed(sign_attestation(&ed, &payload)?);
+    bundle.mldsa87_signature_base64 = Some(pq.sign(&payload.signing_bytes()?, true)?);
+    let vk = ed.verifying_key_bytes();
+    verify_attestation(&vk, &bundle)?;
+    let mut policy = VerificationPolicy {
+        pin: Some(sha256_hex(pq.public_key())),
+        ..VerificationPolicy::default()
+    };
+    policy.check(&bundle)?;
+    policy.pin = Some("0".repeat(64));
+    assert!(policy.check(&bundle).is_err());
+    let p = golden_receipt_payload();
+    let mut r = p.clone().into_signed(sign_receipt(&ed, &p)?);
+    let pk = bundle.mldsa87_verifying_key_base64.as_deref();
+    assert!(verify_bound_receipt(&vk, &r, pk).is_err());
+    r.mldsa87_signature_base64 = Some(pq.sign(&p.signing_bytes()?, false)?);
+    verify_bound_receipt(&vk, &r, pk)?;
+    assert!(verify_receipt(&vk, &r).is_err());
+    assert_eq!(MAX_RECEIPT_HEADER_BYTES, 12288);
+    assert!(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&r)?).len() <= MAX_RECEIPT_HEADER_BYTES);
+    r.mldsa87_signature_base64 = bundle.mldsa87_signature_base64.take();
+    assert!(verify_bound_receipt(&vk, &r, pk).is_err());
+    assert!(verify_attestation(&vk, &bundle).is_err());
+    let transcript =
+        ballast_core::schema::build_report_data_v5_transcript(b"prior", &[1; 2592], &[2; 1568])?;
+    assert_eq!(hex::encode(crate::receipt::sha512_chunks(&[&transcript])),"89de98f990d19c3f5d2e746e70af3c3367245cce996ab94807118a718a40622037facd1040a1a42baa50929b433fb42ee4d8a2a96a0b5c65ee190ca8f445400f");
+    Ok(())
+}
+#[test]
+fn level_five_roundtrip_and_cross_suite_rejection() -> Result<(), Box<dyn Error>> {
+    use crate::hpke_pq::{
+        setup_mlkem1024_sender, setup_pq_recipient, MlKem1024Keypair, PqRecipientKeypair,
+    };
+    let kp = MlKem1024Keypair::generate()?;
+    let (enc, sender) = setup_mlkem1024_sender(kp.public_key())?;
+    assert_eq!(enc.len(), 1568);
+    assert_eq!(STANDARD.encode(&enc).len(), 2092);
+    let aad = |kem| {
+        ballast_core::schema::build_pq_request_aad(
+            kem,
+            "/v1/messages",
+            "req",
+            "grant",
+            AssuranceTier::SovereignLocal,
+            42,
+            &crate::sha256(&enc),
+        )
+    };
+    let (ct, reply) = sender.seal(&aad(0x42)?, b"test")?;
+    assert!(kp.recipient(&enc)?.open(&aad(0x647a)?, &ct).is_err());
+    assert!(setup_pq_recipient(&enc, &PqRecipientKeypair::generate()?).is_err());
+    assert!(kp.recipient(&[0; 1120]).is_err());
+    assert!(aad(3).is_err());
+    let (plain, server) = kp.recipient(&enc)?.open(&aad(0x42)?, &ct)?;
+    assert_eq!(plain.as_slice(), b"test");
+    let sealed = server.seal_response(b"response", b"ok")?;
+    assert_eq!(reply.open_response(b"response", &sealed)?.as_slice(), b"ok");
     Ok(())
 }

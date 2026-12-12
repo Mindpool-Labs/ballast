@@ -463,7 +463,21 @@ impl ProxyState {
                 return Err(err.into());
             }
         };
-        let receipt = payload.into_signed(signature);
+        let pq = self
+            .instance_key
+            .hybrid
+            .as_ref()
+            .map(|key| {
+                key.sign(
+                    &payload
+                        .signing_bytes()
+                        .map_err(|e| ballast_crypto::CryptoError::Schema(e.to_string()))?,
+                    false,
+                )
+            })
+            .transpose()?;
+        let mut receipt = payload.into_signed(signature);
+        receipt.mldsa87_signature_base64 = pq;
         let line = match serde_json::to_vec(&receipt) {
             Ok(line) => line,
             Err(err) => {
@@ -1039,6 +1053,7 @@ mod tests {
         let last_bytes = serde_json::to_vec(&last)?;
         let expected_head = sha256_hex(&last_bytes)?;
         let checkpoint = ballast_crypto::ledger::LedgerCheckpoint {
+            policy: ballast_crypto::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(6),
             expected_head_sha256: Some(expected_head),
         };
@@ -1207,6 +1222,7 @@ mod tests {
         let pubkey = state.instance_key.verifying_key_base64();
         let expected_head = sha256_hex(&serde_json::to_vec(&r2)?)?;
         let cp = ballast_crypto::ledger::LedgerCheckpoint {
+            policy: ballast_crypto::receipt::VerificationPolicy::default(),
             expected_min_seq: Some(2),
             expected_head_sha256: Some(expected_head),
         };

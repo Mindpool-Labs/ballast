@@ -38,6 +38,8 @@ const fn route_str(route: Route) -> &'static str {
         Route::Completions => "completions",
         Route::Embeddings => "embeddings",
         Route::Responses => "responses",
+        Route::Messages => "messages",
+        Route::Rerank => "rerank",
     }
 }
 
@@ -122,7 +124,11 @@ struct RouteTransportHistograms {
     embeddings_hpke: LatencyHistogram,
     embeddings_plaintext: LatencyHistogram,
     responses_hpke: LatencyHistogram,
+    messages_hpke: LatencyHistogram,
+    rerank_hpke: LatencyHistogram,
     responses_plaintext: LatencyHistogram,
+    messages_plaintext: LatencyHistogram,
+    rerank_plaintext: LatencyHistogram,
 }
 
 impl RouteTransportHistograms {
@@ -135,7 +141,11 @@ impl RouteTransportHistograms {
             (Route::Embeddings, true) => &self.embeddings_hpke,
             (Route::Embeddings, false) => &self.embeddings_plaintext,
             (Route::Responses, true) => &self.responses_hpke,
+            (Route::Messages, true) => &self.messages_hpke,
+            (Route::Rerank, true) => &self.rerank_hpke,
             (Route::Responses, false) => &self.responses_plaintext,
+            (Route::Messages, false) => &self.messages_plaintext,
+            (Route::Rerank, false) => &self.rerank_plaintext,
         }
     }
 
@@ -153,7 +163,11 @@ impl RouteTransportHistograms {
             (Route::Embeddings, true),
             (Route::Embeddings, false),
             (Route::Responses, true),
+            (Route::Messages, true),
+            (Route::Rerank, true),
             (Route::Responses, false),
+            (Route::Messages, false),
+            (Route::Rerank, false),
         ] {
             self.get(route, hpke).write_prometheus(
                 out,
@@ -172,7 +186,9 @@ struct StreamingHistograms {
     completions_hpke: LatencyHistogram,
     completions_plaintext: LatencyHistogram,
     responses_hpke: LatencyHistogram,
+    messages_hpke: LatencyHistogram,
     responses_plaintext: LatencyHistogram,
+    messages_plaintext: LatencyHistogram,
 }
 
 impl StreamingHistograms {
@@ -183,8 +199,10 @@ impl StreamingHistograms {
             (Route::Completions, true) => Some(&self.completions_hpke),
             (Route::Completions, false) => Some(&self.completions_plaintext),
             (Route::Responses, true) => Some(&self.responses_hpke),
+            (Route::Messages, true) => Some(&self.messages_hpke),
             (Route::Responses, false) => Some(&self.responses_plaintext),
-            (Route::Embeddings, _) => None,
+            (Route::Messages, false) => Some(&self.messages_plaintext),
+            (Route::Embeddings | Route::Rerank, _) => None,
         }
     }
 
@@ -200,7 +218,9 @@ impl StreamingHistograms {
             (Route::Completions, true),
             (Route::Completions, false),
             (Route::Responses, true),
+            (Route::Messages, true),
             (Route::Responses, false),
+            (Route::Messages, false),
         ] {
             if let Some(hist) = self.get(route, hpke) {
                 hist.write_prometheus(out, "ballast_ttft_seconds", route, hpke);
@@ -224,6 +244,12 @@ pub(crate) const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; cha
 /// Lock-free per-boot operational counters.
 #[derive(Debug, Default)]
 pub(crate) struct ProxyMetrics {
+    pub progressive: AtomicU64,
+    pub images: AtomicU64,
+    pub xwing: AtomicU64,
+    pub kem: AtomicU64,
+    pub tls_hybrid: AtomicU64,
+    pub tls_l5: AtomicU64,
     rejected: AtomicU64,
     grants_rejected: AtomicU64,
     requests_chat_hpke: AtomicU64,
@@ -233,7 +259,11 @@ pub(crate) struct ProxyMetrics {
     requests_embeddings_hpke: AtomicU64,
     requests_embeddings_plaintext: AtomicU64,
     requests_responses_hpke: AtomicU64,
+    requests_messages_hpke: AtomicU64,
+    requests_rerank_hpke: AtomicU64,
     requests_responses_plaintext: AtomicU64,
+    requests_messages_plaintext: AtomicU64,
+    requests_rerank_plaintext: AtomicU64,
     receipts_succeeded: AtomicU64,
     receipts_upstream_error: AtomicU64,
     receipts_client_aborted: AtomicU64,
@@ -284,7 +314,11 @@ impl ProxyMetrics {
             (Route::Embeddings, true) => &self.requests_embeddings_hpke,
             (Route::Embeddings, false) => &self.requests_embeddings_plaintext,
             (Route::Responses, true) => &self.requests_responses_hpke,
+            (Route::Messages, true) => &self.requests_messages_hpke,
+            (Route::Rerank, true) => &self.requests_rerank_hpke,
             (Route::Responses, false) => &self.requests_responses_plaintext,
+            (Route::Messages, false) => &self.requests_messages_plaintext,
+            (Route::Rerank, false) => &self.requests_rerank_plaintext,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -367,6 +401,39 @@ impl ProxyMetrics {
             max_concurrency,
         );
         self.write_request_and_receipt_counters(&mut out);
+        for name in [
+            "ballast_progressive_stream_requests_total",
+            "ballast_multimodal_requests_total",
+            "ballast_pq_hpke_requests_total",
+            "ballast_pq_tls_handshakes_total",
+        ] {
+            let _ = writeln!(out, "# TYPE {name} counter");
+        }
+        for (name, counter) in [
+            (
+                "ballast_progressive_stream_requests_total",
+                &self.progressive,
+            ),
+            ("ballast_multimodal_requests_total", &self.images),
+            (
+                "ballast_pq_hpke_requests_total{suite=\"xwing-mlkem768-x25519\"}",
+                &self.xwing,
+            ),
+            (
+                "ballast_pq_hpke_requests_total{suite=\"ml-kem-1024\"}",
+                &self.kem,
+            ),
+            (
+                "ballast_pq_tls_handshakes_total{group=\"X25519MLKEM768\"}",
+                &self.tls_hybrid,
+            ),
+            (
+                "ballast_pq_tls_handshakes_total{group=\"MLKEM1024\"}",
+                &self.tls_l5,
+            ),
+        ] {
+            let _ = writeln!(out, "{name} {}", counter.load(Ordering::Relaxed));
+        }
         self.write_latency_histograms(&mut out);
         out
     }
@@ -432,7 +499,11 @@ impl ProxyMetrics {
                 &self.requests_embeddings_plaintext,
             ),
             ("responses", "hpke", &self.requests_responses_hpke),
+            ("messages", "hpke", &self.requests_messages_hpke),
+            ("rerank", "hpke", &self.requests_rerank_hpke),
             ("responses", "plaintext", &self.requests_responses_plaintext),
+            ("messages", "plaintext", &self.requests_messages_plaintext),
+            ("rerank", "plaintext", &self.requests_rerank_plaintext),
         ] {
             let _ = writeln!(
                 out,
@@ -440,6 +511,9 @@ impl ProxyMetrics {
                 counter.load(Ordering::Relaxed)
             );
         }
+        self.write_receipts(out);
+    }
+    fn write_receipts(&self, out: &mut String) {
         let _ = writeln!(out, "# HELP ballast_receipts_issued_total Total signed OAGS inference receipts issued by outcome.");
         let _ = writeln!(out, "# TYPE ballast_receipts_issued_total counter");
         for (outcome, counter) in [

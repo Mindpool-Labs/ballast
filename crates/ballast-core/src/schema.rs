@@ -503,7 +503,9 @@ impl<'de> Deserialize<'de> for NoDupCheck {
     }
 }
 
-fn check_safe_int(field: &'static str, value: u64) -> Result<(), SchemaError> {
+/// # Errors
+/// Rejects integers outside the supported JSON range.
+pub fn check_safe_int(field: &'static str, value: u64) -> Result<(), SchemaError> {
     if value > MAX_SAFE_JSON_INT {
         return Err(SchemaError::IntegerOutOfRange { field });
     }
@@ -633,6 +635,10 @@ pub struct AttestationBundlePayloadV1 {
     pub model_manifest_sha256: String,
     pub tls_spki_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa87_verifying_key_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mlkem1024_public_key_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_hpke_public_key_base64: Option<String>,
     pub hpke_public_key_base64: Option<String>,
     pub receipt_verifying_key_base64: String,
@@ -666,6 +672,22 @@ impl AttestationBundlePayloadV1 {
     /// # Errors
     /// Returns [`SchemaError`] on malformed fields.
     pub fn validate(&self) -> Result<(), SchemaError> {
+        for (key, len) in [
+            (&self.mldsa87_verifying_key_base64, 2592),
+            (&self.mlkem1024_public_key_base64, 1568),
+        ] {
+            if key
+                .as_ref()
+                .is_some_and(|s| !STANDARD.decode(s).is_ok_and(|b| b.len() == len))
+                || (self.mlkem1024_public_key_base64.is_some()
+                    && self.mldsa87_verifying_key_base64.is_none())
+            {
+                return Err(SchemaError::InvalidField {
+                    field: "pq_key",
+                    reason: "invalid hybrid key",
+                });
+            }
+        }
         if self.pq_hpke_public_key_base64.as_ref().is_some_and(|s| {
             s.len() != 1624
                 || !STANDARD
@@ -737,7 +759,10 @@ impl AttestationBundlePayloadV1 {
                 reason: "confidential-gpu requires pinned or RAM-only unsealed weights",
             });
         }
-        if self.hpke_public_key_base64.is_none() && self.pq_hpke_public_key_base64.is_none() {
+        if self.hpke_public_key_base64.is_none()
+            && self.pq_hpke_public_key_base64.is_none()
+            && self.mlkem1024_public_key_base64.is_none()
+        {
             return Err(SchemaError::InvalidField {
                 field: "hpke_public_key_base64",
                 reason: "confidential-gpu requires an attested HPKE public key",
@@ -825,6 +850,8 @@ impl AttestationBundlePayloadV1 {
             image_digest: self.image_digest,
             model_manifest_sha256: self.model_manifest_sha256,
             tls_spki_sha256: self.tls_spki_sha256,
+            mldsa87_verifying_key_base64: self.mldsa87_verifying_key_base64,
+            mlkem1024_public_key_base64: self.mlkem1024_public_key_base64,
             pq_hpke_public_key_base64: self.pq_hpke_public_key_base64,
             hpke_public_key_base64: self.hpke_public_key_base64,
             receipt_verifying_key_base64: self.receipt_verifying_key_base64,
@@ -832,6 +859,7 @@ impl AttestationBundlePayloadV1 {
             issued_at_unix: self.issued_at_unix,
             tee_quote_base64: self.tee_quote_base64,
             signature_base64,
+            mldsa87_signature_base64: None,
             gpu_attestation: self.gpu_attestation,
             additional_gpu_attestations: self.additional_gpu_attestations,
             lora_adapters: self.lora_adapters,
@@ -853,6 +881,10 @@ pub struct AttestationBundleV1 {
     pub model_manifest_sha256: String,
     pub tls_spki_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa87_verifying_key_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mlkem1024_public_key_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_hpke_public_key_base64: Option<String>,
     pub hpke_public_key_base64: Option<String>,
     pub receipt_verifying_key_base64: String,
@@ -860,6 +892,8 @@ pub struct AttestationBundleV1 {
     pub issued_at_unix: u64,
     pub tee_quote_base64: Option<String>,
     pub signature_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa87_signature_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_attestation: Option<GpuAttestationEvidenceV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -882,6 +916,8 @@ impl AttestationBundleV1 {
             image_digest: self.image_digest.clone(),
             model_manifest_sha256: self.model_manifest_sha256.clone(),
             tls_spki_sha256: self.tls_spki_sha256.clone(),
+            mldsa87_verifying_key_base64: self.mldsa87_verifying_key_base64.clone(),
+            mlkem1024_public_key_base64: self.mlkem1024_public_key_base64.clone(),
             pq_hpke_public_key_base64: self.pq_hpke_public_key_base64.clone(),
             hpke_public_key_base64: self.hpke_public_key_base64.clone(),
             receipt_verifying_key_base64: self.receipt_verifying_key_base64.clone(),
@@ -1138,6 +1174,7 @@ impl InferenceReceiptPayloadV1 {
             response_envelope_sha256: self.response_envelope_sha256,
             issued_at_unix: self.issued_at_unix,
             signature_base64,
+            mldsa87_signature_base64: None,
             adapter_manifest_sha256: self.adapter_manifest_sha256,
         }
     }
@@ -1167,6 +1204,8 @@ pub struct InferenceReceiptV1 {
     pub response_envelope_sha256: Option<String>,
     pub issued_at_unix: u64,
     pub signature_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa87_signature_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_manifest_sha256: Option<String>,
 }
@@ -1779,13 +1818,13 @@ pub enum ToolChoiceV1 {
     Named(ToolChoiceNamedV1),
 }
 
-/// Strict text & tool-call `OpenAI` chat message (rejects multimodal arrays and unknown fields).
+/// Strict chat message with text, inline images, or tool calls.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatMessage {
     pub role: ChatMessageRole,
     #[serde(default)]
-    pub content: Option<String>,
+    pub content: Option<ChatContentV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1881,6 +1920,8 @@ impl fmt::Debug for ResponseFormatV1 {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatCompletionRequestV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<Effort>,
     pub model: String,
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
@@ -2131,11 +2172,19 @@ pub enum ResponsesFunctionCallOutputType {
     FunctionCallOutput,
 }
 
-/// Allowlisted content part inside a Responses API message item (`type: "input_text"` only).
+/// Text or inline image in a Responses message.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResponsesContentPartV1 {
-    InputText { text: String },
+    InputImage {
+        #[serde(deserialize_with = "inline_image")]
+        image_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<Detail>,
+    },
+    InputText {
+        text: String,
+    },
 }
 
 impl Drop for ResponsesContentPartV1 {
@@ -2143,6 +2192,7 @@ impl Drop for ResponsesContentPartV1 {
         use zeroize::Zeroize;
         match self {
             Self::InputText { text } => text.zeroize(),
+            Self::InputImage { image_url, .. } => image_url.zeroize(),
         }
     }
 }
@@ -2150,6 +2200,7 @@ impl Drop for ResponsesContentPartV1 {
 impl fmt::Debug for ResponsesContentPartV1 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InputImage { .. } => f.write_str("InputImage([REDACTED])"),
             Self::InputText { .. } => f
                 .debug_struct("ResponsesContentPartV1::InputText")
                 .field("text", &"[REDACTED]")
@@ -2432,6 +2483,8 @@ pub struct ResponsesTextConfigV1 {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponsesRequestV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<Reasoning>,
     pub model: String,
     pub input: ResponsesInputV1,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2637,6 +2690,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn gpu_attestation_and_v3_transcript_enforce_c3_invariants(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let valid_gpu = GpuAttestationEvidenceV1 {
@@ -2679,6 +2733,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: hex64('a'),
             tls_spki_sha256: hex64('b'),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
@@ -2704,6 +2760,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: hex64('a'),
             tls_spki_sha256: hex64('b'),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(STANDARD.encode([2u8; 32])),
             receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
@@ -2773,6 +2831,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: hex64('a'),
             tls_spki_sha256: hex64('b'),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(STANDARD.encode([2u8; 32])),
             receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
@@ -3041,6 +3101,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: hex64('a'),
             tls_spki_sha256: hex64('b'),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: STANDARD.encode([1u8; 32]),
@@ -3214,19 +3276,19 @@ impl HpkeRequestEnvelopeV2 {
     /// Rejects noncanonical or malformed X-Wing fields.
     pub fn validate(&self) -> Result<(), SchemaError> {
         if self.schema_version != HPKE_SCHEMA_VERSION_V2
-            || self.kem_id != 0x647a
+            || !matches!(self.kem_id, 0x647a | 0x0042)
             || !is_valid_tenant_id(&self.request_id)
-            || self.enc_base64.len() != 1496
+            || self.enc_base64.len() != if self.kem_id == 0x0042 { 2092 } else { 1496 }
             || !STANDARD
                 .decode(&self.enc_base64)
-                .is_ok_and(|b| b.len() == 1120)
+                .is_ok_and(|b| b.len() == if self.kem_id == 0x0042 { 1568 } else { 1120 })
             || !STANDARD
                 .decode(&self.ciphertext_base64)
                 .is_ok_and(|b| b.len() >= 16)
         {
             return Err(SchemaError::InvalidField {
                 field: "hpke",
-                reason: "invalid X-Wing envelope",
+                reason: "invalid PQ envelope",
             });
         }
         check_safe_int("exp_unix", self.exp_unix)
@@ -3243,7 +3305,20 @@ pub fn build_hpke_request_aad_v3(
     exp: u64,
     hash: &[u8; 32],
 ) -> Result<Vec<u8>, SchemaError> {
-    if path.is_empty() {
+    build_pq_request_aad(0x647a, path, id, grant, tier, exp, hash)
+}
+/// # Errors
+/// Rejects unknown suites and invalid route fields.
+pub fn build_pq_request_aad(
+    kem: u16,
+    path: &str,
+    id: &str,
+    grant: &str,
+    tier: AssuranceTier,
+    exp: u64,
+    hash: &[u8; 32],
+) -> Result<Vec<u8>, SchemaError> {
+    if !matches!(kem, 0x647a | 0x0042) || path.is_empty() {
         return Err(SchemaError::InvalidField {
             field: "endpoint_path",
             reason: "empty endpoint",
@@ -3254,7 +3329,7 @@ pub fn build_hpke_request_aad_v3(
         push_len_prefixed(&mut out, field.as_bytes())?;
     }
     out.extend_from_slice(&exp.to_be_bytes());
-    out.extend_from_slice(&0x647au16.to_be_bytes());
+    out.extend_from_slice(&kem.to_be_bytes());
     push_len_prefixed(&mut out, hash)?;
     Ok(out)
 }
@@ -3278,4 +3353,179 @@ pub fn pq_response_aad(
     }
     push_len_prefixed(&mut out, hash)?;
     Ok(out)
+}
+
+/// # Errors
+/// Rejects malformed keys or oversized transcripts.
+pub fn build_report_data_v5_transcript(
+    prior: &[u8],
+    dsa: &[u8],
+    kem: &[u8],
+) -> Result<Vec<u8>, SchemaError> {
+    if dsa.len() != 2592 || !matches!(kem.len(), 0 | 1568) {
+        return Err(SchemaError::InvalidField {
+            field: "pq_key",
+            reason: "invalid key length",
+        });
+    }
+    let mut out = b"ballast:report-data:v5\0".to_vec();
+    push_len_prefixed(&mut out, prior)?;
+    out.push(if kem.is_empty() { 1 } else { 2 });
+    push_len_prefixed(&mut out, dsa)?;
+    push_len_prefixed(&mut out, kem)?;
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Reasoning {
+    pub effort: Option<Effort>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Detail {
+    Auto,
+    Low,
+    High,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, zeroize::Zeroize)]
+#[serde(untagged)]
+pub enum ChatContentV1 {
+    Text(String),
+    Parts(Vec<ChatContentPartV1>),
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, zeroize::Zeroize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatContentPartV1 {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrl },
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, zeroize::Zeroize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageUrl {
+    #[serde(deserialize_with = "inline_image")]
+    pub url: String,
+    #[zeroize(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Detail>,
+}
+#[derive(PartialEq, Eq, Serialize, Deserialize, zeroize::ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct RerankRequestV1 {
+    pub model: String,
+    pub query: String,
+    pub documents: Vec<String>,
+    pub top_n: Option<usize>,
+    pub return_documents: Option<bool>,
+}
+#[derive(Serialize, Deserialize, zeroize::ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct MessagesRequestV1 {
+    pub model: String,
+    pub max_tokens: u64,
+    pub messages: Vec<MessagesItem>,
+    pub system: Option<String>,
+    pub stream: Option<bool>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub stop_sequences: Option<Vec<String>>,
+    #[zeroize(skip)]
+    pub thinking: Option<Thinking>,
+}
+#[derive(Serialize, Deserialize, zeroize::Zeroize)]
+#[serde(deny_unknown_fields)]
+pub struct MessagesItem {
+    pub role: String,
+    pub content: MessagesContent,
+}
+#[derive(Serialize, Deserialize, zeroize::Zeroize)]
+#[serde(untagged)]
+pub enum MessagesContent {
+    Text(String),
+    Blocks(Vec<MessagesContentBlockV1>),
+}
+#[derive(Serialize, Deserialize, zeroize::Zeroize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MessagesContentBlockV1 {
+    Text { text: String },
+    Image { source: ImageSource },
+}
+#[derive(Serialize, Deserialize, zeroize::Zeroize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageSource {
+    pub r#type: String,
+    pub media_type: String,
+    pub data: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Thinking {
+    pub r#type: String,
+    pub budget_tokens: u64,
+}
+impl fmt::Debug for MessagesRequestV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MessagesRequestV1([REDACTED])")
+    }
+}
+impl fmt::Debug for RerankRequestV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RerankRequestV1([REDACTED])")
+    }
+}
+impl fmt::Debug for ChatContentV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ChatContentV1([REDACTED])")
+    }
+}
+impl fmt::Debug for ChatContentPartV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ChatContentPartV1([REDACTED])")
+    }
+}
+impl fmt::Debug for ImageUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ImageUrl([REDACTED])")
+    }
+}
+impl fmt::Debug for MessagesContentBlockV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MessagesContentBlockV1([REDACTED])")
+    }
+}
+impl fmt::Debug for MessagesContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MessagesContent([REDACTED])")
+    }
+}
+impl fmt::Debug for MessagesItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MessagesItem([REDACTED])")
+    }
+}
+impl fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ImageSource([REDACTED])")
+    }
+}
+impl fmt::Debug for Thinking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Thinking([REDACTED])")
+    }
+}
+
+fn inline_image<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let mut url = String::deserialize(d)?;
+    if !url.starts_with("data:image/") {
+        zeroize::Zeroize::zeroize(&mut url);
+        return Err(serde::de::Error::custom("expected inline image"));
+    }
+    Ok(url)
 }

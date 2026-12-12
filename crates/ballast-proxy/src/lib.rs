@@ -12,6 +12,7 @@
 //! Chat, text completions, and embeddings share one admission path. Streams may be plaintext or
 //! HPKE-encrypted SSE with a durable signed receipt.
 
+mod apps;
 mod chat;
 mod circuit;
 mod completions;
@@ -22,6 +23,7 @@ mod error;
 pub mod export;
 mod grant;
 mod hpke_stream;
+mod images;
 mod json_guard;
 pub mod kms;
 mod ledger;
@@ -51,5 +53,6 @@ pub use kms::KmsConfig;
 pub use reload::{reload_from_disk, IssuerKeyring, PolicySnapshot, ReloadError, RevocationSet};
 pub use router::build_router;
 pub use server::serve_tls;
+pub use sse::{clean_delta, has_tool_delta};
 pub use state::{PendingProxyState, ProxyState};
 pub use upstream::verify_upstream_model;

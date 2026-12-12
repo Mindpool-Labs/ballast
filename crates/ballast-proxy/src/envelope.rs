@@ -180,6 +180,7 @@ pub(crate) enum ReplyKey {
         ballast_crypto::hpke_pq::PqResponseKey<ballast_crypto::hpke_pq::ResponseSealer>,
         String,
         u64,
+        u16,
     ),
 }
 /// Everything the response sealer needs. Built once per admitted HPKE request.
@@ -210,7 +211,7 @@ impl HpkeReply {
     pub(crate) fn seal(self, plaintext: &[u8]) -> Result<SealedResponse, ProxyError> {
         let mut sender = match self.sender {
             ReplyKey::Classical(sender) => sender,
-            ReplyKey::Pq(key, enc_base64, exp_unix) => {
+            ReplyKey::Pq(key, enc_base64, exp_unix, kem_id) => {
                 let aad = ballast_core::schema::pq_response_aad(
                     &self.request_id,
                     &self.grant_id,
@@ -223,7 +224,7 @@ impl HpkeReply {
                 input.extend_from_slice(&ciphertext);
                 let envelope = ballast_core::schema::HpkeResponseEnvelopeV2 {
                     schema_version: ballast_core::schema::HPKE_SCHEMA_VERSION_V2.to_owned(),
-                    kem_id: 0x647a,
+                    kem_id,
                     request_id: self.request_id,
                     exp_unix,
                     enc_base64,

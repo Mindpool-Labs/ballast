@@ -608,6 +608,69 @@ mod tests {
     }
 
     #[test]
+    fn confidential_v5_quotes_match_offline_report_binding(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::test_support::{signing_key, MockSnpCpuProvider, MockTdxCpuProvider, TEST_NOW};
+        use aws_lc_rs::signature::{
+            ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING,
+        };
+        use ballast_crypto::{
+            hpke::RecipientKeypair,
+            hpke_pq::{MlKem1024Keypair, PqRecipientKeypair},
+            receipt::MlDsa87Keypair,
+        };
+
+        let (tls, weights, _dir) = test_tls_and_weights()?;
+        let mut signer = Ed25519Keypair::generate()?;
+        signer.hybrid = Some(MlDsa87Keypair::generate()?);
+        // The bootstrap entry point calls build_signed_bundle without starting a listener.
+        let config = AttestationConfig::from_kms_bootstrap_pinned(
+            AssuranceTier::ConfidentialCpu,
+            "test-model".into(),
+            &tls,
+            weights.manifest_sha256().to_owned(),
+            RecipientKeypair::generate()?
+                .public_key()
+                .public_key_bytes(),
+            DEFAULT_MAX_CONCURRENCY,
+            DEFAULT_REQUEST_TIMEOUT,
+        )?
+        .with_pq_key(PqRecipientKeypair::generate()?.public_key())
+        .with_mlkem(&MlKem1024Keypair::generate()?);
+        for stale in [None, Some([0u8; 64])] {
+            let snp = MockSnpCpuProvider {
+                vcek: signing_key("amd-vcek-key.der", &ECDSA_P384_SHA384_FIXED_SIGNING)
+                    .ok_or("VCEK fixture")?,
+                override_report_data: stale,
+            };
+            let tdx = MockTdxCpuProvider {
+                pck: signing_key("intel-pck-key.der", &ECDSA_P256_SHA256_FIXED_SIGNING)
+                    .ok_or("PCK fixture")?,
+                override_report_data: stale,
+            };
+            for provider in [&snp as &dyn AttestationProvider, &tdx] {
+                let bundle = service::build_kms_bootstrap_bundle(
+                    &config,
+                    provider,
+                    &signer,
+                    &valid_nonce(),
+                    TEST_NOW,
+                )?;
+                assert!(bundle.mldsa87_signature_base64.is_some());
+                assert!(bundle.mlkem1024_public_key_base64.is_some());
+                // Both signatures cover even the stale quote. Only report binding rejects it.
+                let verified = verify_attestation(&signer.verifying_key_bytes(), &bundle);
+                if stale.is_some() {
+                    assert!(verified.is_err());
+                } else {
+                    verified?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn service_binds_canonical_v2_report_data_with_and_without_hpke_key(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (tls, weights, _dir) = test_tls_and_weights()?;

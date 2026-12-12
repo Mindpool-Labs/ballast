@@ -33,6 +33,7 @@ const fn route_from_sse_kind(kind: SseKind) -> Route {
         SseKind::Chat => Route::Chat,
         SseKind::Completion => Route::Completions,
         SseKind::Responses { .. } => Route::Responses,
+        SseKind::Messages => Route::Messages,
     }
 }
 
@@ -87,6 +88,7 @@ impl StreamLatencyTracker {
 /// Everything one stream needs besides its body.
 #[derive(Debug)]
 pub(crate) struct StreamSetup {
+    pub(crate) digest_plaintext: bool,
     pub(crate) kind: SseKind,
     pub(crate) include_usage: bool,
     pub(crate) allowed_tools: Vec<String>,
@@ -108,6 +110,7 @@ pub(crate) struct StreamState<B> {
     settlement: Option<Settlement>,
     permit: Option<OwnedSemaphorePermit>,
     pending: VecDeque<Bytes>,
+    digest: Option<ballast_crypto::receipt::PlainStreamDigest>,
     sealed_plaintext_bytes: usize,
     upstream_done: bool,
     finished: bool,
@@ -138,6 +141,9 @@ where
             settlement: Some(setup.settlement),
             permit: Some(setup.permit),
             pending: VecDeque::new(),
+            digest: setup
+                .digest_plaintext
+                .then(ballast_crypto::receipt::PlainStreamDigest::default),
             sealed_plaintext_bytes: 0,
             upstream_done: false,
             finished: false,
@@ -177,10 +183,22 @@ where
         let (Some(settlement), permit) = (self.settlement.take(), self.permit.take()) else {
             return;
         };
-        let terminal = terminal_plaintext(outcome);
+        let terminal = if self.latency.route == Route::Messages
+            && outcome != ReceiptOutcome::Succeeded
+        {
+            Zeroizing::new(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"upstream_error\",\"message\":\"upstream stream failed\"}}\n\n".to_vec())
+        } else if self.latency.route == Route::Messages {
+            Zeroizing::new(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_vec())
+        } else {
+            terminal_plaintext(outcome)
+        };
         match self.sealer.take() {
             None => {
-                let result = settle_blocking(settlement, permit, outcome, usage, None).await;
+                let hash = self.digest.take().map(|mut d| {
+                    d.update(&terminal);
+                    d.finish()
+                });
+                let result = settle_blocking(settlement, permit, outcome, usage, hash).await;
                 let mut out = Zeroizing::new(Vec::new());
                 match result
                     .ok()
@@ -227,6 +245,9 @@ where
             None => {
                 if self.sanitizer.seen_token_delta() {
                     self.latency.record_ttft_once();
+                }
+                if let Some(d) = &mut self.digest {
+                    d.update(&frame);
                 }
                 self.pending.push_back(Bytes::copy_from_slice(&frame));
                 return;
@@ -414,6 +435,7 @@ mod tests {
         let settlement = Settlement::new(Arc::clone(state), key, 100, base);
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
         Ok(StreamSetup {
+            digest_plaintext: false,
             kind,
             include_usage,
             allowed_tools: Vec::new(),
@@ -478,6 +500,51 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn progressive_plaintext_receipt_binds_exact_frames() -> TestResult {
+        let (state, _, _w) = offline_state(BackendKind::Vllm, |_| {})?;
+        let mut options = setup(&state, SseKind::Chat, None, true)?;
+        options.digest_plaintext = true;
+        let out = drain(StreamState::new(
+            body(&[FRAME, USAGE, "data: [DONE]\n\n"]),
+            options,
+        ))
+        .await;
+        let (frames, receipt) = std::str::from_utf8(&out)?
+            .split_once("event: oags_receipt\ndata: ")
+            .ok_or("receipt")?;
+        let receipt: InferenceReceiptV1 = serde_json::from_str(receipt.trim())?;
+        assert_eq!(
+            receipt.response_envelope_sha256,
+            Some(ballast_crypto::sha256_hex(frames.as_bytes()))
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn messages_stop_precedes_receipt() -> TestResult {
+        let (state, _, _w) = offline_state(BackendKind::Vllm, |_| {})?;
+        let setup = setup(&state, SseKind::Messages, None, true)?;
+        let st=StreamState::new(body(&[
+ "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"id\":\"r\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+ "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"a\"}}\n\n",
+ "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+ "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"]),setup);
+        let result = events(&drain(st).await);
+        assert_eq!(
+            result.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(),
+            [
+                "message_start",
+                "content_block_delta",
+                "message_delta",
+                "message_stop",
+                "oags_receipt"
+            ]
+        );
+        let r: InferenceReceiptV1 =
+            serde_json::from_str(&result.last().ok_or("missing receipt")?.1)?;
+        assert_eq!(r.completion_tokens, Some(5));
+        Ok(())
+    }
     #[tokio::test]
     async fn hpke_stream_opens_chunk_by_chunk_and_binds_the_digest_in_the_receipt() -> TestResult {
         let (state, _issuer, _w) = offline_state(BackendKind::Vllm, |_| {})?;

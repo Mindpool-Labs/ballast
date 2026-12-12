@@ -322,6 +322,8 @@ fn ledger_and_evidence_parsers_reject_adversarial_inputs() -> Result<(), Box<dyn
         model_manifest_sha256: hex_b.clone(),
         lora_adapters: Vec::new(),
         tls_spki_sha256: hex_a.clone(),
+        mldsa87_verifying_key_base64: None,
+        mlkem1024_public_key_base64: None,
         pq_hpke_public_key_base64: None,
         hpke_public_key_base64: None,
         receipt_verifying_key_base64: vk_b64.clone(),

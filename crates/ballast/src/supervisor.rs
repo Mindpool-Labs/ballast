@@ -949,7 +949,11 @@ async fn serve_phase(
     sighup: tokio::signal::unix::Signal,
 ) -> Result<(), SupervisorError> {
     let Some(ready) = session.ready.take() else {
-        return finish_before_serve(session, Abort::Failed(SupervisorError::Internal)).await;
+        return Box::pin(finish_before_serve(
+            session,
+            Abort::Failed(SupervisorError::Internal),
+        ))
+        .await;
     };
     let state = Arc::new(ready);
     let reload_handle = spawn_sighup_reloader(Arc::clone(&state), sighup);
@@ -1082,12 +1086,12 @@ pub async fn run_supervised_serve(
     )
     .await
     {
-        return finish_before_serve(session, abort).await;
+        return Box::pin(finish_before_serve(session, abort)).await;
     }
     let listener = match TcpListener::bind(listen).await {
         Ok(listener) => listener,
         Err(err) => {
-            return finish_before_serve(session, Abort::Failed(err.into())).await;
+            return Box::pin(finish_before_serve(session, Abort::Failed(err.into()))).await;
         }
     };
     Box::pin(serve_phase(session, signals, listener, sighup)).await

@@ -27,6 +27,7 @@ const MAX_TOOL_CALLS_PER_MESSAGE: usize = 32;
 pub(crate) const MAX_TOOL_CALL_ID_BYTES: usize = 128;
 /// Maximum number of tool calls retained when sanitizing an upstream response.
 pub(crate) const MAX_SANITIZED_TOOL_CALLS: usize = 64;
+use ballast_core::schema::{ChatContentPartV1, ChatContentV1};
 use ballast_core::{backend_isolation_mode, BackendIsolationMode, BackendKind};
 use ballast_crypto::keys::{derive_cache_salt, BootSecret};
 use serde_json::{json, Map, Value};
@@ -72,7 +73,11 @@ pub(crate) fn plan_chat(
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
+    if req.reasoning_effort.is_some() && requested.is_none() {
+        return Err(PlanRejection::Invalid("reasoning_requires_token_limit"));
+    }
     let effective = effective_max_tokens(requested, grant)?;
+    let mut images = crate::images::Images::default();
     if req.messages.is_empty() {
         return Err(PlanRejection::Invalid("messages must not be empty"));
     }
@@ -113,7 +118,7 @@ pub(crate) fn plan_chat(
     let mut message_bytes: usize = 0;
     let mut framing_units: usize = req.messages.len();
     for msg in &req.messages {
-        let (msg_val, msg_len, msg_calls) = validate_and_serialize_message(msg)?;
+        let (msg_val, msg_len, msg_calls) = validate_and_serialize_message(msg, &mut images)?;
         message_bytes = message_bytes.saturating_add(msg_len);
         framing_units = framing_units.saturating_add(msg_calls);
         sanitized_messages.push(msg_val);
@@ -130,8 +135,13 @@ pub(crate) fn plan_chat(
         return Err(PlanRejection::Invalid("prompt exceeds the byte limit"));
     }
     let prompt_bound = prompt_upper_bound(framing_units, content_bytes, limits)
+        .and_then(|n| n.checked_add(images.tokens))
         .filter(|bound| *bound <= grant.max_prompt_tokens)
         .ok_or(PlanRejection::Invalid("prompt exceeds grant prompt budget"))?;
+    let effective = effective.min(grant.max_total_tokens_budget.saturating_sub(prompt_bound));
+    if effective == 0 {
+        return Err(PlanRejection::Invalid("grant exhausted"));
+    }
     let reserved = prompt_bound
         .checked_add(effective)
         .ok_or(PlanRejection::Invalid("reservation overflows"))?;
@@ -140,6 +150,9 @@ pub(crate) fn plan_chat(
     let include_usage = client_includes_usage(req.stream_options);
     let mut fields = Map::new();
     fields.insert("model".to_string(), Value::String(req.model.clone()));
+    if let Some(e) = req.reasoning_effort {
+        fields.insert("reasoning_effort".into(), json!(e));
+    }
     fields.insert("messages".to_string(), Value::Array(sanitized_messages));
     fields.insert("max_tokens".to_string(), Value::from(effective));
     fields.insert("stream".to_string(), Value::Bool(stream));
@@ -182,7 +195,8 @@ pub(crate) fn plan_chat(
         adapter_manifest_sha256: None,
         stream,
         reserved,
-        fields,
+        fields: crate::route::UpstreamFields(fields),
+        multimodal: images.tokens != 0,
         shape: Shape::Chat,
         include_usage,
         allowed_tools,
@@ -388,6 +402,7 @@ fn compute_allowed_tools(
 
 fn validate_and_serialize_message(
     msg: &ChatMessage,
+    images: &mut crate::images::Images,
 ) -> Result<(Value, usize, usize), PlanRejection> {
     let mut bytes: usize = 0;
     if let Some(name) = msg.name.as_deref() {
@@ -442,22 +457,31 @@ fn validate_and_serialize_message(
             }
         }
     }
-    if let Some(content) = msg.content.as_deref() {
-        bytes = bytes.saturating_add(content.len());
+
+    match &msg.content {
+        Some(ChatContentV1::Parts(parts)) => {
+            if parts.is_empty() || parts.len() > 64 {
+                return Err(PlanRejection::Invalid("invalid parts"));
+            }
+            for p in parts {
+                match p {
+                    ChatContentPartV1::Text { text } => bytes = bytes.saturating_add(text.len()),
+                    ChatContentPartV1::ImageUrl { image_url } => {
+                        images.uri(&image_url.url, msg.role == ChatMessageRole::User)?;
+                    }
+                }
+            }
+        }
+        Some(ChatContentV1::Text(text)) => bytes = bytes.saturating_add(text.len()),
+        None => {}
     }
     let mut obj = Map::new();
+    obj.insert("role".into(), json!(role_name(msg.role)));
     obj.insert(
-        "role".to_string(),
-        Value::String(role_name(msg.role).to_string()),
+        "content".into(),
+        serde_json::to_value(&msg.content)
+            .map_err(|_| PlanRejection::Invalid("invalid content"))?,
     );
-    match msg.content.as_deref() {
-        Some(text) => {
-            obj.insert("content".to_string(), Value::String(text.to_string()));
-        }
-        None => {
-            obj.insert("content".to_string(), Value::Null);
-        }
-    }
     if let Some(id) = msg.tool_call_id.as_deref() {
         obj.insert("tool_call_id".to_string(), Value::String(id.to_string()));
     }
@@ -583,7 +607,7 @@ pub(crate) fn sanitize_completion(
     out.insert("choices".to_string(), Value::Array(sanitized_choices));
     let usage = object.get("usage").and_then(usage_from);
     if let Some(found) = usage {
-        out.insert("usage".to_string(), usage_json(found));
+        out.insert("usage".to_string(), detailed_usage(object, found)?);
     }
     let out = ZeroizingValue(Value::Object(out));
     let body = serde_json::to_vec(&out.0).map_err(|_| SanitizeRejection)?;
@@ -610,6 +634,9 @@ fn sanitize_message_choice(
         "content".to_string(),
         content.map_or(Value::Null, |c| Value::String(c.to_string())),
     );
+    if let Some(msg) = message {
+        copy_string(msg, "reasoning_content", &mut msg_out);
+    }
     if let Some(raw_calls) = message
         .and_then(|m| m.get("tool_calls"))
         .and_then(Value::as_array)
@@ -691,6 +718,26 @@ pub(crate) fn copy_string(source: &Map<String, Value>, key: &str, out: &mut Map<
     }
 }
 
+pub(crate) fn detailed_usage(
+    obj: &Map<String, Value>,
+    found: UpstreamUsage,
+) -> Result<Value, SanitizeRejection> {
+    let mut out = usage_json(found);
+    if let Some(n) = obj
+        .get("usage")
+        .and_then(|v| v.pointer("/completion_tokens_details/reasoning_tokens"))
+    {
+        let tokens = n.as_u64().ok_or(SanitizeRejection)?;
+        ballast_core::schema::check_safe_int("reasoning_tokens", tokens)
+            .map_err(|_| SanitizeRejection)?;
+        out.as_object_mut().ok_or(SanitizeRejection)?.insert(
+            "completion_tokens_details".into(),
+            json!({"reasoning_tokens":tokens}),
+        );
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,10 +765,13 @@ mod tests {
 
     fn request(content: &str) -> ChatCompletionRequestV1 {
         ChatCompletionRequestV1 {
+            reasoning_effort: None,
             model: "m".to_string(),
             messages: vec![ChatMessage {
                 role: ChatMessageRole::User,
-                content: Some(content.to_string()),
+                content: Some(ballast_core::schema::ChatContentV1::Text(
+                    content.to_string(),
+                )),
                 tool_call_id: None,
                 tool_calls: None,
                 name: None,
@@ -748,6 +798,98 @@ mod tests {
         max_prompt_bytes: 1 << 20,
     };
 
+    #[test]
+    fn audit_prompt_limits_and_framing() -> Result<(), PlanRejection> {
+        use crate::route::{parse_request, plan_request};
+        let mut g = grant();
+        g.max_prompt_tokens = 10000;
+        let build = |route, value: &Value, max_prompt_bytes| {
+            let parsed = parse_request(route, value.to_string().as_bytes())
+                .ok_or(PlanRejection::Invalid("parse"))?;
+            plan_request(
+                parsed.request,
+                &g,
+                PromptLimits {
+                    max_prompt_bytes,
+                    ..LIMITS
+                },
+                None,
+            )
+        };
+        let rerank = json!({"model":"m","query":"é","documents":vec!["x";256]});
+        assert!(build(Route::Rerank, &rerank, 257).is_err());
+        assert_eq!(
+            build(Route::Rerank, &rerank, 258)?.reserved,
+            256 * (3 + 16) + 64
+        );
+        let messages = json!({"model":"m","system":"é","max_tokens":5,"messages":[
+            {"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},
+            {"role":"assistant","content":"c"}]});
+        assert!(build(Route::Messages, &messages, 4).is_err());
+        assert_eq!(
+            build(Route::Messages, &messages, 5)?.reserved,
+            5 + 4 * 16 + 64 + 5
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_image_limits_and_reasoning_reserve() -> Result<(), PlanRejection> {
+        use crate::route::{parse_request, plan_request};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let data = STANDARD.encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x08\0\0\0\x08\0");
+        let url = format!("data:image/png;base64,{data}");
+        let mut g = grant();
+        g.max_prompt_tokens = 10000;
+        g.max_completion_tokens = 5000;
+        let chat = json!({"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"x"},{"type":"image_url","image_url":{"url":url,"detail":"low"}}]}],"reasoning_effort":"high","max_completion_tokens":1200});
+        let responses = json!({"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}],"reasoning":{"effort":"medium"},"max_output_tokens":1200});
+        let messages = json!({"model":"m","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}]}],"max_tokens":1200,"thinking":{"type":"enabled","budget_tokens":1024}});
+        let build = |route, v: &Value| {
+            let raw = v.to_string();
+            let parsed =
+                parse_request(route, raw.as_bytes()).ok_or(PlanRejection::Invalid("parse"))?;
+            plan_request(parsed.request, &g, LIMITS, None)
+        };
+        for (route, value, extra) in [
+            (Route::Chat, chat, 1),
+            (Route::Responses, responses, 0),
+            (Route::Messages, messages, 0),
+        ] {
+            let result = build(route, &value)?;
+            assert_eq!(
+                result.reserved,
+                1200 + 80 + extra + 4_194_304_u64.div_ceil(784) + 256
+            );
+            let invalid = value.to_string().replace("user", "assistant");
+            assert!(parse_request(route, invalid.as_bytes())
+                .is_some_and(|r| plan_request(r.request, &g, LIMITS, None).is_err()));
+        }
+        let mut r = request("text");
+        r.reasoning_effort = Some(ballast_core::schema::Effort::High);
+        r.max_tokens = None;
+        r.max_completion_tokens = None;
+        assert!(matches!(
+            plan_chat(r, &g, LIMITS),
+            Err(PlanRejection::Invalid("reasoning_requires_token_limit"))
+        ));
+        Ok(())
+    }
+    #[test]
+    fn reasoning_fields_are_sanitized() -> Result<(), SanitizeRejection> {
+        let body=br#"{"choices":[{"message":{"role":"assistant","reasoning_content":"abc","hidden":true}}],"usage":{"prompt_tokens":3,"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":7,"unknown":true}}}"#;
+        let clean = sanitize_completion(body, &[])?;
+        let value: Value = serde_json::from_slice(&clean.body).map_err(|_| SanitizeRejection)?;
+        assert_eq!(
+            value.pointer("/choices/0/message/reasoning_content"),
+            Some(&json!("abc"))
+        );
+        assert_eq!(
+            value.pointer("/usage/completion_tokens_details"),
+            Some(&json!({"reasoning_tokens":7}))
+        );
+        Ok(())
+    }
     #[test]
     fn token_cap_is_clamped_to_grant_and_always_injected() -> Result<(), PlanRejection> {
         let mut req = request("hello");
@@ -989,7 +1131,9 @@ mod tests {
         });
         req.messages.push(ChatMessage {
             role: ChatMessageRole::Tool,
-            content: Some("{\"rows\":[[1]]}".to_string()),
+            content: Some(ballast_core::schema::ChatContentV1::Text(
+                "{\"rows\":[[1]]}".to_string(),
+            )),
             tool_call_id: Some("call_1".to_string()),
             tool_calls: None,
             name: Some("run_sql".to_string()),

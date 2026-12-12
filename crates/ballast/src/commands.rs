@@ -151,6 +151,8 @@ pub struct SealWeightsArgs {
 /// Arguments for `ballast verify-receipt`.
 #[derive(Debug, Args)]
 pub struct VerifyReceiptArgs {
+    #[arg(long)]
+    pub boot_bundle: Option<PathBuf>,
     /// Path to JSON-encoded `InferenceReceiptV1` file.
     #[arg(long)]
     pub receipt: PathBuf,
@@ -159,9 +161,45 @@ pub struct VerifyReceiptArgs {
     pub pubkey: String,
 }
 
-/// Arguments for `ballast verify-ledger`.
+/// Signature and transport requirements for attestation verification.
+#[derive(Debug, Args)]
+pub struct PqVerificationFlags {
+    #[arg(long)]
+    pub require_hybrid: bool,
+    /// SHA-256 of the raw ML-DSA-87 public key. Requires both signatures.
+    #[arg(long,value_parser=parse_pq_pin)]
+    pub pin_mldsa87_key_sha256: Option<String>,
+    #[arg(long,default_value="prefer-pq",value_parser=["prefer-pq","require-pq","require-pq-l5"])]
+    pub pq_tls_policy: String,
+}
+fn parse_pq_pin(s: &str) -> Result<String, &'static str> {
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(s.to_ascii_lowercase())
+    } else {
+        Err("expected 64 hexadecimal digits")
+    }
+}
+fn tls_policy(s: &str) -> ballast_crypto::tls::PqTlsPolicy {
+    use ballast_crypto::tls::PqTlsPolicy;
+    match s {
+        "require-pq-l5" => PqTlsPolicy::RequirePqL5,
+        "require-pq" => PqTlsPolicy::RequirePq,
+        _ => PqTlsPolicy::PreferPq,
+    }
+}
+impl PqVerificationFlags {
+    fn policy(&self) -> ballast_crypto::receipt::VerificationPolicy {
+        ballast_crypto::receipt::VerificationPolicy {
+            require_hybrid: self.require_hybrid,
+            pin: self.pin_mldsa87_key_sha256.clone(),
+            tls: tls_policy(&self.pq_tls_policy),
+        }
+    }
+}
 #[derive(Debug, Args)]
 pub struct VerifyLedgerArgs {
+    #[command(flatten)]
+    pub pq: PqVerificationFlags,
     /// Ordered path(s) to durable JSONL receipt ledger segment(s) (`segment 0`, `segment 1`, ...).
     /// Repeat `--ledger` for rotated segments. Without `--expected-min-seq` or
     /// `--expected-head-sha256`, verification proves a valid prefix only.
@@ -181,6 +219,8 @@ pub struct VerifyLedgerArgs {
 /// Arguments for `ballast export-evidence`.
 #[derive(Debug, Args)]
 pub struct ExportEvidenceArgs {
+    #[command(flatten)]
+    pub pq: PqVerificationFlags,
     /// Ordered path(s) to durable JSONL receipt ledger segment(s) (`segment 0`, `segment 1`, ...).
     /// Repeat `--ledger` for rotated segments. Without `--expected-min-seq` or
     /// `--expected-head-sha256`, verification proves a valid prefix only.
@@ -203,6 +243,8 @@ pub struct ExportEvidenceArgs {
 /// Arguments for `ballast verify-evidence`.
 #[derive(Debug, Args)]
 pub struct VerifyEvidenceArgs {
+    #[command(flatten)]
+    pub pq: PqVerificationFlags,
     /// Path to compliance evidence bundle JSON (`ballast.evidence-bundle.v1`).
     #[arg(long)]
     pub bundle: PathBuf,
@@ -353,6 +395,13 @@ pub struct ChatArgs {
 /// Arguments for `ballast client-proxy`.
 #[derive(Debug, Args)]
 pub struct ClientProxyArgs {
+    #[command(flatten)]
+    pub pq: PqVerificationFlags,
+    /// Progressive mode releases tool-free deltas before receipt verification.
+    #[arg(long,default_value="buffered",value_parser=["buffered","progressive"])]
+    pub stream_mode: String,
+    #[arg(long, default_value_t = crate::client_proxy::MAX_CLIENT_REQUEST_BYTES)]
+    pub max_request_bytes: usize,
     /// Loopback socket address for the local HTTP proxy (`127.0.0.1:<port>` or `[::1]:<port>`).
     #[arg(long)]
     pub listen: SocketAddr,
@@ -395,6 +444,15 @@ pub struct ClientProxyArgs {
         .args(["oags_issuer_id", "oags_issuer_keys_file"])
 ))]
 pub struct ServeArgs {
+    /// Sign bundles and receipts with both keys. Required for the level 5 profile.
+    #[arg(long)]
+    pub hybrid_signing: bool,
+    #[arg(long)]
+    pub allow_plaintext: bool,
+    #[arg(long, default_value_t = 1_048_576)]
+    pub max_request_bytes: usize,
+    #[arg(long,default_value="prefer-pq",value_parser=["prefer-pq","require-pq","require-pq-l5"])]
+    pub pq_tls_policy: String,
     /// Detached Ed25519 approval for clearing restrictions from earlier snapshots.
     #[arg(long,requires_all=["restriction_snapshot_file","restriction_clearance_key"])]
     pub restriction_clearance_file: Option<PathBuf>,
@@ -779,7 +837,22 @@ pub fn run_verify_receipt(args: &VerifyReceiptArgs) -> Result<(), CliError> {
     let bytes = read_file_capped(&args.receipt, MAX_CLI_FILE_BYTES)?;
     let receipt: InferenceReceiptV1 = parse_json_no_duplicate_keys(&bytes)?;
     let verifying_key = ballast_crypto::receipt::parse_verifying_key_base64(args.pubkey.trim())?;
-    verify_receipt(&verifying_key, &receipt)?;
+    if let Some(path) = &args.boot_bundle {
+        let bundle: ballast_core::schema::AttestationBundleV1 =
+            parse_json_no_duplicate_keys(&read_file_capped(path, MAX_CLI_FILE_BYTES)?)?;
+        if bundle.receipt_verifying_key_base64 != args.pubkey.trim() {
+            return Err(CliError::InvalidArgument("boot key mismatch"));
+        }
+        ballast_crypto::receipt::verify_attestation(&verifying_key, &bundle)?;
+        ballast_crypto::receipt::verify_bound_receipt(
+            &verifying_key,
+            &receipt,
+            bundle.mldsa87_verifying_key_base64.as_deref(),
+        )?;
+        ballast_crypto::ledger::verify_receipt_against_boot_bundle(&receipt, &bundle)?;
+    } else {
+        verify_receipt(&verifying_key, &receipt)?;
+    }
 
     let out = VerifyReceiptOutput {
         verified: true,
@@ -801,6 +874,7 @@ pub fn run_verify_receipt(args: &VerifyReceiptArgs) -> Result<(), CliError> {
 /// bad public key, broken hash chain, or invalid signature.
 pub fn run_verify_ledger(args: &VerifyLedgerArgs) -> Result<(), CliError> {
     let checkpoint = LedgerCheckpoint {
+        policy: args.pq.policy(),
         expected_min_seq: args.expected_min_seq,
         expected_head_sha256: args.expected_head_sha256.clone(),
     };
@@ -821,6 +895,7 @@ pub fn run_verify_ledger(args: &VerifyLedgerArgs) -> Result<(), CliError> {
 /// Returns [`CliError`] on any ledger verification, checkpoint, or output file error.
 pub fn run_export_evidence(args: &ExportEvidenceArgs) -> Result<(), CliError> {
     let checkpoint = LedgerCheckpoint {
+        policy: args.pq.policy(),
         expected_min_seq: args.expected_min_seq,
         expected_head_sha256: args.expected_head_sha256.clone(),
     };
@@ -838,6 +913,7 @@ pub fn run_export_evidence(args: &ExportEvidenceArgs) -> Result<(), CliError> {
 /// Returns [`CliError`] on any bundle integrity, schema, ledger mismatch, checkpoint, or signature failure.
 pub fn run_verify_evidence(args: &VerifyEvidenceArgs) -> Result<(), CliError> {
     let checkpoint = LedgerCheckpoint {
+        policy: args.pq.policy(),
         expected_min_seq: args.expected_min_seq,
         expected_head_sha256: args.expected_head_sha256.clone(),
     };
@@ -1007,7 +1083,17 @@ pub async fn run_client_proxy(args: &ClientProxyArgs) -> Result<(), CliError> {
         tracing::warn!("tcb: unevaluated");
         eprintln!("tcb: unevaluated");
     }
+    if !(1..=11_534_336).contains(&args.max_request_bytes)
+        || (args.plaintext && args.pq.pq_tls_policy == "require-pq-l5")
+    {
+        return Err(CliError::InvalidArgument(
+            "invalid request limit or plaintext policy",
+        ));
+    }
     let cfg = ClientProxyConfig {
+        policy: args.pq.policy(),
+        progressive: args.stream_mode == "progressive",
+        max_bytes: args.max_request_bytes,
         listen: args.listen,
         upstream_url: args.upstream_url.clone(),
         client_auth_token_file: args.client_auth_token_file.clone(),
@@ -1429,6 +1515,14 @@ fn configure_sealed_lora(args: &ServeArgs, cfg: &mut ProxyConfig) -> Result<(), 
     Ok(())
 }
 fn configure_listener(args: &ServeArgs, proxy_cfg: &mut ProxyConfig) -> Result<(), CliError> {
+    if args.allow_plaintext && args.pq_tls_policy == "require-pq-l5" {
+        return Err(CliError::InvalidArgument(
+            "plaintext conflicts with require-pq-l5",
+        ));
+    }
+    proxy_cfg.tls_policy = tls_policy(&args.pq_tls_policy);
+    proxy_cfg.hybrid_signing = args.hybrid_signing;
+    proxy_cfg.max_request_body_bytes = args.max_request_bytes;
     proxy_cfg.hpke_policy = args.hpke_policy.as_deref().map(|p| {
         if p == "require-pq" {
             ballast_crypto::hpke_pq::HpkePolicy::RequirePq
@@ -1832,6 +1926,10 @@ pub(crate) fn sovereign_local_test_args(
         restriction_snapshot_file: None,
         restriction_clearance_file: None,
         restriction_clearance_key: None,
+        hybrid_signing: false,
+        allow_plaintext: false,
+        max_request_bytes: 1_048_576,
+        pq_tls_policy: "prefer-pq".into(),
         hpke_policy: None,
         shutdown_drain_secs: 60,
         upstream_health_grace_secs: 15,
@@ -2001,11 +2099,13 @@ mod tests {
         std::fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt)?)?;
 
         run_verify_receipt(&VerifyReceiptArgs {
+            boot_bundle: None,
             receipt: receipt_path.clone(),
             pubkey: kp.verifying_key_base64(),
         })?;
 
         let wrong_key_err = run_verify_receipt(&VerifyReceiptArgs {
+            boot_bundle: None,
             receipt: receipt_path,
             pubkey: other.verifying_key_base64(),
         });
@@ -2019,6 +2119,7 @@ mod tests {
         let tampered_path = tmp.path().join("tampered.json");
         std::fs::write(&tampered_path, serde_json::to_vec_pretty(&tampered)?)?;
         let tamper_err = run_verify_receipt(&VerifyReceiptArgs {
+            boot_bundle: None,
             receipt: tampered_path,
             pubkey: kp.verifying_key_base64(),
         });
@@ -2030,6 +2131,7 @@ mod tests {
         let oversized_path = tmp.path().join("oversized.json");
         std::fs::write(&oversized_path, vec![b' '; 1_048_577])?;
         let oversized_err = run_verify_receipt(&VerifyReceiptArgs {
+            boot_bundle: None,
             receipt: oversized_path,
             pubkey: kp.verifying_key_base64(),
         });
@@ -2043,6 +2145,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn serve_preflight_rejects_confidential_tiers_fail_closed_and_prepares_sovereign_local(
     ) -> Result<(), Box<dyn Error>> {
         use std::os::unix::fs::PermissionsExt;
@@ -2083,6 +2186,10 @@ mod tests {
             restriction_snapshot_file: None,
             restriction_clearance_file: None,
             restriction_clearance_key: None,
+            hybrid_signing: false,
+            allow_plaintext: false,
+            max_request_bytes: 1_048_576,
+            pq_tls_policy: "prefer-pq".into(),
             hpke_policy: None,
             shutdown_drain_secs: 60,
             upstream_health_grace_secs: 15,
@@ -2246,6 +2353,10 @@ mod tests {
             restriction_snapshot_file: None,
             restriction_clearance_file: None,
             restriction_clearance_key: None,
+            hybrid_signing: false,
+            allow_plaintext: false,
+            max_request_bytes: 1_048_576,
+            pq_tls_policy: "prefer-pq".into(),
             hpke_policy: None,
             shutdown_drain_secs: 60,
             upstream_health_grace_secs: 15,
@@ -2372,6 +2483,10 @@ mod tests {
             restriction_snapshot_file: None,
             restriction_clearance_file: None,
             restriction_clearance_key: None,
+            hybrid_signing: false,
+            allow_plaintext: false,
+            max_request_bytes: 1_048_576,
+            pq_tls_policy: "prefer-pq".into(),
             hpke_policy: None,
             shutdown_drain_secs: 60,
             upstream_health_grace_secs: 15,

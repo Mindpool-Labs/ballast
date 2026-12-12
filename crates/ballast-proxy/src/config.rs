@@ -38,7 +38,7 @@ pub const MIN_RECEIPT_SEGMENT_MAX_BYTES: u64 = 1_048_576;
 /// Maximum configurable durable receipt ledger segment size (60 MiB, strictly below 64 MiB).
 pub const MAX_RECEIPT_SEGMENT_MAX_BYTES: u64 = 62_914_560;
 
-const MAX_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MODEL_ID_BYTES: usize = 256;
 
 /// Live HPKE envelope mode for `POST /v1/chat/completions`.
@@ -102,6 +102,8 @@ pub struct ProxyConfig {
     pub client_crl_file: Option<PathBuf>,
     pub restriction_clearance: Option<(PathBuf, [u8; 32])>,
     pub restriction_snapshot_file: Option<PathBuf>,
+    pub tls_policy: ballast_crypto::tls::PqTlsPolicy,
+    pub hybrid_signing: bool,
     pub hpke_policy: Option<ballast_crypto::hpke_pq::HpkePolicy>,
     pub shutdown_drain_secs: u64,
     pub upstream_health_grace_secs: u64,
@@ -236,6 +238,8 @@ impl ProxyConfig {
             client_crl_file: None,
             restriction_snapshot_file: None,
             restriction_clearance: None,
+            tls_policy: ballast_crypto::tls::PqTlsPolicy::PreferPq,
+            hybrid_signing: false,
             hpke_policy: None,
             shutdown_drain_secs: 60,
             upstream_health_grace_secs: 15,
@@ -374,6 +378,7 @@ impl ProxyConfig {
         }
         if let Some(kms) = &self.lora_kms {
             if self.assurance_tier == AssuranceTier::SovereignLocal
+                || self.tls_policy == ballast_crypto::tls::PqTlsPolicy::RequirePqL5
                 || self.hpke_policy == Some(ballast_crypto::hpke_pq::HpkePolicy::RequirePq)
             {
                 return Err(ProxyError::Config(

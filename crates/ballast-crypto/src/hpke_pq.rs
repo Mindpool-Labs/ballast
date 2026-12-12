@@ -314,7 +314,7 @@ pub fn select_recipient_kem(
 /// Sender context for one X-Wing HPKE request. Not `Clone`; dropping it zeroizes key material.
 pub struct PqSenderContext {
     aead: AeadContext,
-    exporter_secret: Zeroizing<[u8; SECRET_LEN]>,
+    exporter_secret: Exporter,
 }
 
 impl PqSenderContext {
@@ -346,7 +346,7 @@ impl fmt::Debug for PqSenderContext {
 /// Recipient context for one X-Wing HPKE request. Not `Clone`; dropping it zeroizes key material.
 pub struct PqRecipientContext {
     aead: AeadContext,
-    exporter_secret: Zeroizing<[u8; SECRET_LEN]>,
+    exporter_secret: Exporter,
 }
 
 impl PqRecipientContext {
@@ -415,7 +415,7 @@ pub struct PqResponseKey<R: ResponseRole> {
 }
 
 impl<R: ResponseRole> PqResponseKey<R> {
-    fn derive(exporter_secret: &[u8; SECRET_LEN]) -> Result<Self> {
+    fn derive(exporter_secret: &Exporter) -> Result<Self> {
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         export(exporter_secret, RESPONSE_KEY_CONTEXT, &mut *key)?;
         let mut base_nonce = Zeroizing::new([0u8; NONCE_LEN]);
@@ -671,7 +671,7 @@ fn xwing_combiner(
 struct KeySchedule {
     key: Zeroizing<[u8; KEY_LEN]>,
     base_nonce: Zeroizing<[u8; NONCE_LEN]>,
-    exporter_secret: Zeroizing<[u8; SECRET_LEN]>,
+    exporter_secret: Exporter,
 }
 
 /// RFC 9180 section 5.1 `KeySchedule` for mode Base (`0x00`) with empty `psk` and `psk_id`.
@@ -705,23 +705,31 @@ fn key_schedule_base(suite_id: &[u8], shared_secret: &[u8], info: &[u8]) -> Resu
     Ok(KeySchedule {
         key,
         base_nonce,
-        exporter_secret,
+        exporter_secret: Exporter::XWing(exporter_secret),
     })
 }
 
+enum Exporter {
+    XWing(Zeroizing<[u8; 32]>),
+    MlKem(Zeroizing<[u8; 48]>),
+}
 /// RFC 9180 section 5.3 `Export(exporter_context, L)`.
-fn export(
-    exporter_secret: &[u8; SECRET_LEN],
-    exporter_context: &[u8],
-    out: &mut [u8],
-) -> Result<()> {
-    labeled_expand(
-        exporter_secret,
-        HPKE_PQ_SUITE_ID,
-        b"sec",
-        exporter_context,
-        out,
-    )
+fn export(secret: &Exporter, context: &[u8], out: &mut [u8]) -> Result<()> {
+    match secret {
+        Exporter::XWing(key) => {
+            labeled_expand(key.as_slice(), HPKE_PQ_SUITE_ID, b"sec", context, out)
+        }
+        Exporter::MlKem(key) => {
+            let label: &[u8] = match context {
+                RESPONSE_KEY_CONTEXT => b"ballast:hpke:mlkem1024:response:key:v1",
+                RESPONSE_NONCE_CONTEXT => b"ballast:hpke:mlkem1024:response:nonce:v1",
+                STREAM_KEY_CONTEXT => b"ballast:hpke:mlkem1024:stream:key:v1",
+                STREAM_NONCE_CONTEXT => b"ballast:hpke:mlkem1024:stream:nonce:v1",
+                _ => return Err(CryptoError::HpkeOpen),
+            };
+            expand384(key.as_slice(), b"sec", label, out)
+        }
+    }
 }
 
 fn split_public_key(bytes: &[u8]) -> Result<(&[u8; MLKEM768_PUBLIC_KEY_LEN], &[u8; X25519_LEN])> {
@@ -846,6 +854,19 @@ mod tests {
     }
 
     #[test]
+    fn mlkem1024_schedule_matches_independent_vector() -> TestResult {
+        let schedule = schedule384(&[0x11; 32])?;
+        assert_eq!(
+            hex::encode(schedule.key.as_slice()),
+            "5a35f0815030adcdcbd33af3adc803c9d7cc794bf067185b7b34092b5c622691"
+        );
+        assert_eq!(
+            hex::encode(schedule.base_nonce.as_slice()),
+            "ae2939bfe02de88c5ef57f9c"
+        );
+        Ok(())
+    }
+    #[test]
     fn key_schedule_matches_independent_xwing_suite_vector() -> TestResult {
         assert_eq!(
             HPKE_PQ_SUITE_ID,
@@ -868,7 +889,10 @@ mod tests {
             hex_vec("76d63334327bef53c045794d")?
         );
         assert_eq!(
-            schedule.exporter_secret.as_slice(),
+            match &schedule.exporter_secret {
+                Exporter::XWing(s) => s.as_slice(),
+                Exporter::MlKem(_) => return Err("wrong suite".into()),
+            },
             hex_vec("17349a5aa094f951e49a7f3c4f33791229c8ecbe6e7304eb123843505ac64831")?
         );
         let response = PqResponseKey::<ResponseSealer>::derive(&schedule.exporter_secret)?;
@@ -1150,4 +1174,102 @@ mod tests {
         assert!(rendered.len() < 200);
         Ok(())
     }
+}
+
+const L5_SUITE: &[u8] = b"HPKE\x00\x42\x00\x02\x00\x02";
+use aws_lc_rs::{hmac, kem::ML_KEM_1024};
+fn mac384(key: &[u8], parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+    let mut ctx = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA384, key));
+    for part in parts {
+        ctx.update(part);
+    }
+    Zeroizing::new(ctx.sign().as_ref().to_vec())
+}
+// All outputs fit one HKDF block.
+fn expand384(key: &[u8], label: &[u8], info: &[u8], out: &mut [u8]) -> Result<()> {
+    let len = u16::try_from(out.len()).map_err(|_| CryptoError::HpkeOpen)?;
+    let block = mac384(
+        key,
+        &[&len.to_be_bytes(), b"HPKE-v1", L5_SUITE, label, info, &[1]],
+    );
+    out.copy_from_slice(block.get(..out.len()).ok_or(CryptoError::HpkeOpen)?);
+    Ok(())
+}
+fn schedule384(ss: &[u8]) -> Result<KeySchedule> {
+    if ss.len() != 32 {
+        return Err(CryptoError::HpkeOpen);
+    }
+    let extract =
+        |salt: &[u8], label: &[u8], ikm: &[u8]| mac384(salt, &[b"HPKE-v1", L5_SUITE, label, ikm]);
+    let mut ctx = vec![0];
+    ctx.extend_from_slice(&extract(&[], b"psk_id_hash", &[]));
+    ctx.extend_from_slice(&extract(&[], b"info_hash", b"ballast:hpke:mlkem1024:v1"));
+    let secret = extract(ss, b"secret", &[]);
+    let mut key = Zeroizing::new([0; 32]);
+    let mut base_nonce = Zeroizing::new([0; 12]);
+    let mut exporter_secret = Zeroizing::new([0; 48]);
+    expand384(&secret, b"key", &ctx, &mut *key)?;
+    expand384(&secret, b"base_nonce", &ctx, &mut *base_nonce)?;
+    expand384(&secret, b"exp", &ctx, &mut *exporter_secret)?;
+    Ok(KeySchedule {
+        key,
+        base_nonce,
+        exporter_secret: Exporter::MlKem(exporter_secret),
+    })
+}
+#[derive(Debug)]
+pub struct MlKem1024Keypair {
+    private: DecapsulationKey<AlgorithmId>,
+    public: Vec<u8>,
+}
+impl MlKem1024Keypair {
+    #[must_use]
+    pub fn public_key(&self) -> &[u8] {
+        &self.public
+    }
+    /// # Errors
+    /// Fails on key generation or encoding failure.
+    pub fn generate() -> Result<Self> {
+        let private =
+            DecapsulationKey::generate(&ML_KEM_1024).map_err(|_| CryptoError::KeyRejected)?;
+        let public = private
+            .encapsulation_key()
+            .and_then(|k| k.key_bytes())
+            .map_err(|_| CryptoError::KeyRejected)?
+            .as_ref()
+            .to_vec();
+        Ok(Self { private, public })
+    }
+    /// # Errors
+    /// Rejects malformed encapsulations.
+    pub fn recipient(&self, enc: &[u8]) -> Result<PqRecipientContext> {
+        if enc.len() != 1568 {
+            return Err(CryptoError::HpkeOpen);
+        }
+        let ss = self
+            .private
+            .decapsulate(Ciphertext::from(enc))
+            .map_err(|_| CryptoError::HpkeOpen)?;
+        let s = schedule384(ss.as_ref())?;
+        Ok(PqRecipientContext {
+            aead: AeadContext::new(*s.key, *s.base_nonce),
+            exporter_secret: s.exporter_secret,
+        })
+    }
+}
+/// # Errors
+/// Rejects invalid recipient keys or encapsulation failure.
+pub fn setup_mlkem1024_sender(pk: &[u8]) -> Result<(Vec<u8>, PqSenderContext)> {
+    let (ct, ss) = EncapsulationKey::new(&ML_KEM_1024, pk)
+        .map_err(|_| CryptoError::KeyRejected)?
+        .encapsulate()
+        .map_err(|_| CryptoError::KeyRejected)?;
+    let s = schedule384(ss.as_ref())?;
+    Ok((
+        ct.as_ref().to_vec(),
+        PqSenderContext {
+            aead: AeadContext::new(*s.key, *s.base_nonce),
+            exporter_secret: s.exporter_secret,
+        },
+    ))
 }

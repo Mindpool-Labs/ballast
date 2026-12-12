@@ -8,10 +8,11 @@
 //! and verifies the signed `InferenceReceiptV1` before writing anything to stdout.
 
 use crate::attest_client::{
-    connect_pinned, parse_https_url, read_file_capped, read_file_capped_zeroizing,
+    connect_with_policy, parse_https_url, read_file_capped, read_file_capped_zeroizing,
     read_reader_capped, wall_clock_unix, AttestClientError, AttestVerifyOptions, ParsedHttpsUrl,
     MAX_CLI_FILE_BYTES,
 };
+use crate::client_proxy::ZeroizingValue;
 use ballast_attest::pcs::parse_rfc3339_utc;
 use ballast_attest::verify::{parse_hardware_tee, parse_pem_certificates, RevocationPolicy};
 use ballast_attest::{
@@ -34,8 +35,7 @@ use ballast_crypto::hpke::{
 };
 use ballast_crypto::ledger::verify_receipt_against_boot_bundle;
 use ballast_crypto::receipt::{
-    parse_verifying_key_base64, sha512_chunks, verify_attestation, verify_receipt,
-    MAX_GRANT_ENVELOPE_BYTES,
+    parse_verifying_key_base64, sha512_chunks, verify_attestation, MAX_GRANT_ENVELOPE_BYTES,
 };
 use ballast_crypto::{constant_time_eq, fill_random, sha256_hex, CryptoError};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -47,6 +47,7 @@ use hyper::client::conn::http1;
 use hyper::{header, HeaderMap, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::RootCertStore;
+use serde_json::Value;
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
@@ -58,8 +59,8 @@ use zeroize::Zeroizing;
 pub(crate) const MAX_CLIENT_SSE_EVENT_BYTES: usize = 128 * 1024;
 /// Maximum single `/v1/responses` SSE event frame buffered by the client (2 MiB).
 pub(crate) const MAX_CLIENT_RESPONSES_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum total decrypted/plaintext streaming output buffered before verification (16 MiB).
-pub(crate) const MAX_CLIENT_STREAM_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total decrypted/plaintext streaming output buffered before verification (32 MiB).
+pub(crate) const MAX_CLIENT_STREAM_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum single-shot response body read by the client (16 MiB).
 pub(crate) const MAX_SINGLE_SHOT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum allowed `--timeout-secs` value.
@@ -86,6 +87,8 @@ pub enum CliEndpoint {
     Embeddings,
     /// `POST /v1/responses`
     Responses,
+    Messages,
+    Rerank,
 }
 
 impl CliEndpoint {
@@ -97,6 +100,8 @@ impl CliEndpoint {
             Self::Completions => "/v1/completions",
             Self::Embeddings => "/v1/embeddings",
             Self::Responses => "/v1/responses",
+            Self::Messages => "/v1/messages",
+            Self::Rerank => "/v1/rerank",
         }
     }
 }
@@ -187,11 +192,13 @@ pub(crate) struct RequestConfig<'a> {
 pub(crate) struct VerifiedOutput {
     chunks: Vec<Zeroizing<Vec<u8>>>,
     total_bytes: usize,
+    progressive: bool,
 }
 
 impl fmt::Debug for VerifiedOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VerifiedOutput")
+            .field("progressive", &self.progressive)
             .field("chunk_count", &self.chunks.len())
             .field("total_bytes", &self.total_bytes)
             .field("chunks", &"[REDACTED]")
@@ -200,6 +207,12 @@ impl fmt::Debug for VerifiedOutput {
 }
 
 impl VerifiedOutput {
+    fn stream(progressive: bool) -> Self {
+        Self {
+            progressive,
+            ..Self::default()
+        }
+    }
     fn from_single(bytes: Zeroizing<Vec<u8>>) -> Self {
         let total_bytes = bytes.len();
         let chunks = if bytes.is_empty() {
@@ -210,6 +223,7 @@ impl VerifiedOutput {
         Self {
             chunks,
             total_bytes,
+            progressive: false,
         }
     }
 
@@ -253,6 +267,7 @@ impl VerifiedOutput {
 /// pinned leaf SPKI, HPKE public key, receipt verifying key, audience digest, and expiry deadline.
 #[derive(Debug, Clone)]
 pub(crate) struct VerifiedAttestationSession {
+    tls_policy: ballast_crypto::tls::PqTlsPolicy,
     pub(crate) base_url: String,
     pub(crate) bundle: AttestationBundleV1,
     pub(crate) tls_roots: RootCertStore,
@@ -301,6 +316,7 @@ impl fmt::Debug for AttestCollateralBytes {
 /// Parameters for [`attest_server`].
 #[derive(Debug, Clone)]
 pub(crate) struct AttestSessionParams<'a> {
+    pub policy: &'a ballast_crypto::receipt::VerificationPolicy,
     pub base_url: &'a str,
     pub nonce: Option<&'a str>,
     pub pin_spki: Option<&'a str>,
@@ -383,11 +399,12 @@ pub(crate) async fn attest_server(
     }
 
     let expected_nonce = resolve_attest_nonce(params.nonce)?;
-    let conn = connect_pinned(
+    let conn = connect_with_policy(
         &attest_url,
         tls_roots.clone(),
         params.pin_spki,
         params.io_timeout,
+        params.policy.tls,
     )
     .await?;
 
@@ -410,7 +427,10 @@ pub(crate) async fn attest_server(
         ));
     }
 
-    let use_pq = !params.plaintext && bundle.pq_hpke_public_key_base64.is_some();
+    params.policy.check(&bundle)?;
+    let use_pq = !params.plaintext
+        && (bundle.pq_hpke_public_key_base64.is_some()
+            || bundle.mlkem1024_public_key_base64.is_some());
     let server_hpke_pubkey = if params.plaintext || use_pq {
         None
     } else {
@@ -439,6 +459,7 @@ pub(crate) async fn attest_server(
         })?;
 
     Ok(VerifiedAttestationSession {
+        tls_policy: params.policy.tls,
         base_url,
         bundle,
         tls_roots,
@@ -627,7 +648,9 @@ fn decode_optional_hpke_key(
         let _ = setup_base_sender(&key).map_err(|_| AttestClientError::InvalidHpkeKey)?;
         Ok(Some(key))
     } else {
-        if pq.is_none() && (bundle.assurance_tier != AssuranceTier::SovereignLocal || require_hpke)
+        if pq.is_none()
+            && bundle.mlkem1024_public_key_base64.is_none()
+            && (bundle.assurance_tier != AssuranceTier::SovereignLocal || require_hpke)
         {
             return Err(AttestClientError::MissingHpkeKey.into());
         }
@@ -833,7 +856,7 @@ fn min_pem_bytes_not_after(pem: &[u8], mut current_min: u64) -> Result<u64, Requ
 
 /// Dispatches one verified inference request pinned to `session` and buffers/verifies the full
 /// response and `InferenceReceiptV1` before returning.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn dispatch_verified_request(
     session: &VerifiedAttestationSession,
     endpoint: CliEndpoint,
@@ -843,6 +866,7 @@ pub(crate) async fn dispatch_verified_request(
     stream: bool,
     io_timeout: Duration,
     verify_receipt: bool,
+    progress: Option<&ProgressSender>,
 ) -> Result<VerifiedResponse, DispatchError> {
     let check_now = wall_clock_unix().map_err(|err| DispatchError::pre_send(err.into()))?;
     if !grant.is_currently_valid(check_now) {
@@ -869,11 +893,12 @@ pub(crate) async fn dispatch_verified_request(
     }
 
     let request_url = format!("{}{}", session.base_url, endpoint.path());
-    let conn = match connect_pinned(
+    let conn = match connect_with_policy(
         &request_url,
         session.tls_roots.clone(),
         Some(&session.bundle.tls_spki_sha256),
         io_timeout,
+        session.tls_policy,
     )
     .await
     {
@@ -925,6 +950,7 @@ pub(crate) async fn dispatch_verified_request(
         bundle: &session.bundle,
         verifying_key: &session.receipt_verifying_key,
         verify_receipt,
+        progress,
     };
 
     let (output, receipt) = tokio::time::timeout(
@@ -983,6 +1009,7 @@ pub(crate) async fn execute_request_chunks(
 
     let io_timeout = Duration::from_secs(cfg.timeout_secs);
     let session = attest_server(&AttestSessionParams {
+        policy: &ballast_crypto::receipt::VerificationPolicy::default(),
         base_url: &base_url,
         nonce: cfg.nonce,
         pin_spki: cfg.pin_spki,
@@ -1005,7 +1032,8 @@ pub(crate) async fn execute_request_chunks(
         &built.body,
         built.stream,
         io_timeout,
-        cfg.verify_receipt,
+        cfg.verify_receipt || session.bundle.mldsa87_verifying_key_base64.is_some(),
+        None,
     )
     .await
     .map_err(|d| d.error)?;
@@ -1063,11 +1091,22 @@ fn prepare_request_body(
     session: &VerifiedAttestationSession,
 ) -> Result<PreparedRequestBody, RequestClientError> {
     if session.use_pq {
-        let pk = crate::attest_client::pq_key(&session.bundle)?
-            .ok_or(AttestClientError::MissingHpkeKey)?;
-        let (enc, sender) = ballast_crypto::hpke_pq::setup_pq_sender(&pk)?;
+        let (kem_id, enc, sender) = if let Some(pk) = &session.bundle.mlkem1024_public_key_base64 {
+            let (enc, sender) = ballast_crypto::hpke_pq::setup_mlkem1024_sender(
+                &STANDARD
+                    .decode(pk)
+                    .map_err(|_| AttestClientError::InvalidHpkeKey)?,
+            )?;
+            (0x42, enc, sender)
+        } else {
+            let pk = crate::attest_client::pq_key(&session.bundle)?
+                .ok_or(AttestClientError::MissingHpkeKey)?;
+            let (enc, sender) = ballast_crypto::hpke_pq::setup_pq_sender(&pk)?;
+            (0x647a, enc.to_vec(), sender)
+        };
         let hash = ballast_crypto::sha256(&enc);
-        let aad = ballast_core::schema::build_hpke_request_aad_v3(
+        let aad = ballast_core::schema::build_pq_request_aad(
+            kem_id,
             endpoint.path(),
             request_id,
             grant_id,
@@ -1078,7 +1117,7 @@ fn prepare_request_body(
         let (ct, key) = sender.seal(&aad, request_plaintext)?;
         let envelope = ballast_core::schema::HpkeRequestEnvelopeV2 {
             schema_version: ballast_core::schema::HPKE_SCHEMA_VERSION_V2.into(),
-            kem_id: 0x647a,
+            kem_id,
             request_id: request_id.into(),
             exp_unix: expires_at_unix,
             enc_base64: STANDARD.encode(enc),
@@ -1115,16 +1154,18 @@ fn prepare_request_body(
             expires_at_unix,
             &response_pubkey,
         )?,
-        CliEndpoint::Completions | CliEndpoint::Embeddings | CliEndpoint::Responses => {
-            build_hpke_request_aad_v2(
-                endpoint.path(),
-                request_id,
-                grant_id,
-                assurance_tier,
-                expires_at_unix,
-                &response_pubkey,
-            )?
-        }
+        CliEndpoint::Completions
+        | CliEndpoint::Embeddings
+        | CliEndpoint::Responses
+        | CliEndpoint::Messages
+        | CliEndpoint::Rerank => build_hpke_request_aad_v2(
+            endpoint.path(),
+            request_id,
+            grant_id,
+            assurance_tier,
+            expires_at_unix,
+            &response_pubkey,
+        )?,
     };
     let (req_enc_vec, ciphertext) = seal_once(server_pk, HPKE_INFO_V1, &aad, request_plaintext)?;
     let request_enc: [u8; 32] = req_enc_vec
@@ -1173,6 +1214,7 @@ enum HpkeClientSession {
 }
 
 struct RequestVerificationContext<'a> {
+    progress: Option<&'a ProgressSender>,
     endpoint: CliEndpoint,
     request_id: &'a str,
     grant_id: &'a str,
@@ -1208,7 +1250,11 @@ async fn send_and_verify_response(
         let _ = http_conn.await;
     });
 
-    let req = Request::builder()
+    let mut builder = Request::builder();
+    if ctx.progress.is_some() {
+        builder = builder.header("x-ballast-stream-mode", "progressive");
+    }
+    let req = builder
         .method(Method::POST)
         .uri(&parsed.path)
         .header(header::HOST, &parsed.host_header)
@@ -1450,9 +1496,12 @@ async fn handle_hpke_stream(
     let (mut opener, aad_prefix) = stream_opener(session, response_enc, ctx)?;
     let mut digest = HpkeStreamDigest::new(&response_enc);
 
-    let mut output = VerifiedOutput::default();
+    let mut output = VerifiedOutput::stream(ctx.progress.is_some());
     let mut seen_responses_terminal = false;
     let mut receipt: Option<InferenceReceiptV1> = None;
+    let mut held = Vec::new();
+    let mut event_count = 0usize;
+    let mut wire_bytes = 0usize;
     let mut sse_reader = SseEventReader::with_limit(max_client_sse_event_bytes(ctx.endpoint));
 
     let mut body = response.into_body();
@@ -1461,8 +1510,16 @@ async fn handle_hpke_stream(
         let Ok(data) = frame.into_data() else {
             continue;
         };
+        wire_bytes = wire_bytes.saturating_add(data.len());
+        if ctx.progress.is_some() && wire_bytes > 32 * 1024 * 1024 {
+            return Err(RequestClientError::StreamOutputTooLarge);
+        }
         let events = sse_reader.push_bytes(&data)?;
         for event in events {
+            event_count = event_count.saturating_add(1);
+            if ctx.progress.is_some() && event_count > 65536 {
+                return Err(RequestClientError::StreamOutputTooLarge);
+            }
             process_hpke_sse_event(
                 ctx.endpoint,
                 event,
@@ -1473,9 +1530,15 @@ async fn handle_hpke_stream(
                 &mut output,
                 &mut receipt,
             )?;
+            if let Some(tx) = ctx.progress {
+                forward_delta(ctx.endpoint, tx, &mut output, &mut held).await?;
+            }
         }
     }
     sse_reader.finish()?;
+    if ctx.progress.is_some() {
+        output.chunks = held;
+    }
 
     if !opener.is_completed() {
         return Err(RequestClientError::InvalidSse(
@@ -1635,6 +1698,17 @@ fn process_hpke_sse_event(
                 "Responses HPKE stream ended before terminal response event",
             ));
         }
+        if endpoint == CliEndpoint::Messages {
+            let event = parse_sse_event(
+                plaintext
+                    .strip_suffix(b"\n\n")
+                    .ok_or(RequestClientError::InvalidSse("missing message stop"))?,
+            )?;
+            if !validate_message_event(&event)? {
+                return Err(RequestClientError::InvalidSse("missing message stop"));
+            }
+            return output.push_chunk(Zeroizing::new(MESSAGE_STOP.to_vec()));
+        }
         if plaintext.as_slice() != b"data: [DONE]\n\n" {
             return Err(RequestClientError::InvalidSse(
                 "terminal hpke_chunk was not data: [DONE]",
@@ -1648,7 +1722,8 @@ fn process_hpke_sse_event(
             ));
         }
         let stripped = strip_leading_sse_comments(&plaintext);
-        let is_terminal_resp = validate_non_final_hpke_frame(endpoint, stripped)?;
+        let is_terminal_resp =
+            validate_non_final_hpke_frame(endpoint, stripped, output.progressive)?;
         if is_terminal_resp {
             *seen_responses_terminal = true;
         }
@@ -1666,9 +1741,11 @@ fn process_hpke_sse_event(
 const fn max_client_sse_event_bytes(endpoint: CliEndpoint) -> usize {
     match endpoint {
         CliEndpoint::Responses => MAX_CLIENT_RESPONSES_SSE_EVENT_BYTES,
-        CliEndpoint::Chat | CliEndpoint::Completions | CliEndpoint::Embeddings => {
-            MAX_CLIENT_SSE_EVENT_BYTES
-        }
+        CliEndpoint::Chat
+        | CliEndpoint::Completions
+        | CliEndpoint::Embeddings
+        | CliEndpoint::Rerank
+        | CliEndpoint::Messages => MAX_CLIENT_SSE_EVENT_BYTES,
     }
 }
 
@@ -1703,8 +1780,11 @@ struct ResponsesEventTypeTag<'a> {
 fn validate_responses_sse_payload(
     expected_event: &str,
     payload: &str,
+    progressive: bool,
 ) -> Result<bool, RequestClientError> {
-    if !is_allowlisted_responses_sse_event(expected_event) {
+    if !(is_allowlisted_responses_sse_event(expected_event)
+        || (progressive && expected_event == "response.failed"))
+    {
         return Err(RequestClientError::InvalidSse(
             "unexpected Responses SSE event name",
         ));
@@ -1721,12 +1801,38 @@ fn validate_responses_sse_payload(
             "Responses SSE event name does not match payload type",
         ));
     }
-    Ok(is_terminal_responses_sse_event(expected_event))
+    Ok(is_terminal_responses_sse_event(expected_event) || expected_event == "response.failed")
 }
 
+const MESSAGE_STOP: &[u8] = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+fn validate_message_event(e: &ParsedSseEvent) -> Result<bool, RequestClientError> {
+    let bad = RequestClientError::InvalidSse("invalid message event");
+    let name = e
+        .event
+        .as_deref()
+        .ok_or(RequestClientError::InvalidSse("missing message event"))?;
+    let data = e.data.as_ref().ok_or(RequestClientError::MissingReceipt)?;
+    let v = ZeroizingValue(parse_json_no_duplicate_keys::<Value>(data.as_bytes())?);
+    if !matches!(
+        name,
+        "message_start"
+            | "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "ping"
+            | "message_delta"
+            | "message_stop"
+    ) || v.get("type").and_then(Value::as_str) != Some(name)
+        || ballast_proxy::has_tool_delta(&v)
+    {
+        return Err(bad);
+    }
+    Ok(name == "message_stop")
+}
 fn validate_non_final_hpke_frame(
     endpoint: CliEndpoint,
     stripped: &[u8],
+    progressive: bool,
 ) -> Result<bool, RequestClientError> {
     let inner = stripped
         .strip_suffix(b"\r\n\r\n")
@@ -1738,6 +1844,12 @@ fn validate_non_final_hpke_frame(
         return Err(RequestClientError::InvalidSse(
             "non-final HPKE chunk contains multiple SSE frames",
         ));
+    }
+    if endpoint == CliEndpoint::Messages {
+        if validate_message_event(&parse_sse_event(inner)?)? {
+            return Err(RequestClientError::InvalidSse("early message stop"));
+        }
+        return Ok(false);
     }
     if endpoint == CliEndpoint::Responses {
         let parsed = parse_sse_event(inner)?;
@@ -1751,7 +1863,7 @@ fn validate_non_final_hpke_frame(
                 "Responses HPKE frame missing data payload",
             ));
         };
-        return validate_responses_sse_payload(ev_name, &payload);
+        return validate_responses_sse_payload(ev_name, &payload, progressive);
     }
     let text = std::str::from_utf8(inner)
         .map_err(|_| RequestClientError::InvalidSse("non-final HPKE frame is not valid UTF-8"))?;
@@ -1797,10 +1909,14 @@ async fn handle_plaintext_stream(
         ));
     }
 
-    let mut output = VerifiedOutput::default();
+    let mut digest = ballast_crypto::receipt::PlainStreamDigest::default();
+    let mut output = VerifiedOutput::stream(ctx.progress.is_some());
     let mut seen_done = false;
     let mut seen_responses_terminal = false;
     let mut receipt: Option<InferenceReceiptV1> = None;
+    let mut held = Vec::new();
+    let mut event_count = 0usize;
+    let mut wire_bytes = 0usize;
     let mut sse_reader = SseEventReader::with_limit(max_client_sse_event_bytes(ctx.endpoint));
 
     let mut body = response.into_body();
@@ -1809,8 +1925,16 @@ async fn handle_plaintext_stream(
         let Ok(data) = frame.into_data() else {
             continue;
         };
+        wire_bytes = wire_bytes.saturating_add(data.len());
+        if ctx.progress.is_some() && wire_bytes > 32 * 1024 * 1024 {
+            return Err(RequestClientError::StreamOutputTooLarge);
+        }
         let events = sse_reader.push_bytes(&data)?;
         for event in events {
+            event_count = event_count.saturating_add(1);
+            if ctx.progress.is_some() && event_count > 65536 {
+                return Err(RequestClientError::StreamOutputTooLarge);
+            }
             process_plaintext_sse_event(
                 ctx.endpoint,
                 event,
@@ -1819,9 +1943,18 @@ async fn handle_plaintext_stream(
                 &mut output,
                 &mut receipt,
             )?;
+            if let Some(tx) = ctx.progress {
+                if let Some(frame) = output.chunks.last() {
+                    digest.update(frame);
+                }
+                forward_delta(ctx.endpoint, tx, &mut output, &mut held).await?;
+            }
         }
     }
     sse_reader.finish()?;
+    if ctx.progress.is_some() {
+        output.chunks = held;
+    }
 
     if !seen_done {
         return Err(RequestClientError::InvalidSse(
@@ -1843,13 +1976,33 @@ async fn handle_plaintext_stream(
             ctx.grant_id,
             ctx.expected_model,
             ctx.bundle,
-            None,
+            ctx.progress.map(|_| digest.finish()).as_deref(),
         )?;
     }
 
     Ok((output, Some(receipt)))
 }
 
+fn push_message(
+    event: ParsedSseEvent,
+    seen_done: &mut bool,
+    output: &mut VerifiedOutput,
+) -> Result<(), RequestClientError> {
+    *seen_done = validate_message_event(&event)?;
+    let name = event
+        .event
+        .as_deref()
+        .ok_or(RequestClientError::MissingReceipt)?;
+    let data = event.data.ok_or(RequestClientError::MissingReceipt)?;
+    let mut frame = Zeroizing::new(format!("event: {name}\n").into_bytes());
+    for line in data.lines() {
+        frame.extend_from_slice(b"data: ");
+        frame.extend_from_slice(line.as_bytes());
+        frame.push(b'\n');
+    }
+    frame.push(b'\n');
+    output.push_chunk(frame)
+}
 fn process_plaintext_sse_event(
     endpoint: CliEndpoint,
     event: ParsedSseEvent,
@@ -1880,6 +2033,9 @@ fn process_plaintext_sse_event(
     if !event.has_non_comment_fields {
         return Ok(());
     }
+    if endpoint == CliEndpoint::Messages {
+        return push_message(event, seen_done, output);
+    }
     if event.event.is_none() && event.data.as_deref().map(String::as_str) == Some("[DONE]") {
         if endpoint == CliEndpoint::Responses && !*seen_responses_terminal {
             return Err(RequestClientError::InvalidSse(
@@ -1907,7 +2063,7 @@ fn process_plaintext_sse_event(
                 "Responses SSE event missing data payload",
             ));
         };
-        if validate_responses_sse_payload(ev_name, &data)? {
+        if validate_responses_sse_payload(ev_name, &data, output.progressive)? {
             *seen_responses_terminal = true;
         }
         let line_count = data.split('\n').count();
@@ -2134,7 +2290,11 @@ pub(crate) fn verify_receipt_checks(
     bundle: &AttestationBundleV1,
     expected_envelope_sha256: Option<&str>,
 ) -> Result<(), RequestClientError> {
-    verify_receipt(verifying_key, receipt)?;
+    ballast_crypto::receipt::verify_bound_receipt(
+        verifying_key,
+        receipt,
+        bundle.mldsa87_verifying_key_base64.as_deref(),
+    )?;
 
     if receipt.request_id != expected_request_id {
         return Err(RequestClientError::ReceiptVerificationFailed(
@@ -2177,6 +2337,9 @@ fn parse_receipt_header(headers: &HeaderMap) -> Result<InferenceReceiptV1, Reque
     let raw = headers
         .get(RECEIPT_HEADER)
         .ok_or(RequestClientError::MissingReceipt)?;
+    if raw.len() > ballast_crypto::receipt::MAX_RECEIPT_HEADER_BYTES {
+        return Err(RequestClientError::InvalidResponseHeader(RECEIPT_HEADER));
+    }
     let raw_str = raw
         .to_str()
         .map_err(|_| RequestClientError::InvalidResponseHeader(RECEIPT_HEADER))?
@@ -2469,7 +2632,7 @@ fn serialize_prompt_request(
             if let Some(sys) = system_prompt {
                 messages.push(ChatMessage {
                     role: ChatMessageRole::System,
-                    content: Some(sys.to_owned()),
+                    content: Some(ballast_core::schema::ChatContentV1::Text(sys.to_owned())),
                     tool_call_id: None,
                     tool_calls: None,
                     name: None,
@@ -2477,12 +2640,13 @@ fn serialize_prompt_request(
             }
             messages.push(ChatMessage {
                 role: ChatMessageRole::User,
-                content: Some(prompt.to_owned()),
+                content: Some(ballast_core::schema::ChatContentV1::Text(prompt.to_owned())),
                 tool_call_id: None,
                 tool_calls: None,
                 name: None,
             });
             let req = ChatCompletionRequestV1 {
+                reasoning_effort: None,
                 model: model_for_payload,
                 messages,
                 max_tokens,
@@ -2523,8 +2687,12 @@ fn serialize_prompt_request(
             };
             serde_json::to_vec(&req).map_err(|err| RequestClientError::Http(err.to_string()))?
         }
+        CliEndpoint::Messages | CliEndpoint::Rerank => {
+            return Err(RequestClientError::InvalidArgument("use --body-file"))
+        }
         CliEndpoint::Responses => {
             let req = ResponsesRequestV1 {
+                reasoning: None,
                 model: model_for_payload,
                 input: ResponsesInputV1::Text(prompt.to_owned()),
                 instructions: system_prompt.map(ToOwned::to_owned),
@@ -2645,10 +2813,36 @@ fn build_body_file_payload(
                 stream: false,
             })
         }
+        CliEndpoint::Messages | CliEndpoint::Rerank => build_app_body(cfg, raw),
         CliEndpoint::Responses => build_responses_body_file_payload(cfg, &raw),
     }
 }
 
+fn build_app_body(
+    cfg: &RequestConfig<'_>,
+    raw: Zeroizing<Vec<u8>>,
+) -> Result<BuiltRequestPayload, RequestClientError> {
+    let v = ZeroizingValue(parse_json_no_duplicate_keys::<Value>(&raw)?);
+    let model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or(RequestClientError::InvalidArgument("missing model"))?
+        .to_owned();
+    let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    if cfg.model.is_some_and(|m| m != model)
+        || (cfg.stream && !stream)
+        || (cfg.endpoint == CliEndpoint::Rerank && stream)
+    {
+        return Err(RequestClientError::InvalidArgument(
+            "inconsistent model or stream flag",
+        ));
+    }
+    Ok(BuiltRequestPayload {
+        body: raw,
+        model,
+        stream,
+    })
+}
 fn build_responses_body_file_payload(
     cfg: &RequestConfig<'_>,
     raw: &[u8],
@@ -2883,6 +3077,54 @@ fn generate_request_id() -> Result<String, RequestClientError> {
     Ok(format!("req_{}", hex::encode(bytes)))
 }
 
+type ProgressSender = tokio::sync::mpsc::Sender<Zeroizing<Vec<u8>>>;
+async fn forward_delta(
+    endpoint: CliEndpoint,
+    tx: &ProgressSender,
+    output: &mut VerifiedOutput,
+    held: &mut Vec<Zeroizing<Vec<u8>>>,
+) -> Result<(), RequestClientError> {
+    let Some(mut frame) = output.chunks.pop() else {
+        return Ok(());
+    };
+    let e = parse_sse_event(&frame)?;
+    let data = e
+        .data
+        .ok_or(RequestClientError::InvalidSse("missing data"))?;
+    let terminal = if data.as_str() == "[DONE]" {
+        true
+    } else {
+        let v = ZeroizingValue(parse_json_no_duplicate_keys::<Value>(data.as_bytes())?);
+        if ballast_proxy::has_tool_delta(&v) || v.get("error").is_some_and(|e| !e.is_null()) {
+            return Err(RequestClientError::InvalidSse("unexpected stream content"));
+        }
+        frame = ballast_proxy::clean_delta(endpoint.path(), e.event.as_deref(), &v)
+            .ok_or(RequestClientError::InvalidSse("invalid progressive event"))?;
+        let choices = v.get("choices").and_then(Value::as_array);
+        if e.event.is_none() && choices.is_none() {
+            return Err(RequestClientError::InvalidSse("missing choices"));
+        }
+        matches!(
+            e.event.as_deref(),
+            Some("response.completed" | "response.incomplete" | "response.failed" | "message_stop")
+        ) || (e.event.as_deref() == Some("message_delta")
+            && v.pointer("/delta/stop_reason")
+                .is_some_and(|r| !r.is_null()))
+            || choices.is_some_and(|c| {
+                c.iter()
+                    .any(|v| v.get("finish_reason").is_some_and(|r| !r.is_null()))
+            })
+    };
+    if terminal {
+        held.push(frame);
+    } else {
+        tx.send(frame)
+            .await
+            .map_err(|_| RequestClientError::InvalidSse("client closed"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2978,6 +3220,44 @@ mod tests {
         Ok(payload.into_signed(sig))
     }
 
+    #[tokio::test]
+    async fn progressive_releases_only_safe_nonterminal_frames() -> Result<(), Box<dyn Error>> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut held = Vec::new();
+        let mut output = VerifiedOutput::stream(true);
+        output.push_chunk(Zeroizing::new(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"a\",\"unknown\":\"b\"}}]}\n\n".to_vec()))?;
+        forward_delta(CliEndpoint::Chat, &tx, &mut output, &mut held).await?;
+        let frame = rx.try_recv()?;
+        let text = std::str::from_utf8(&frame)?;
+        assert!(text.contains("reasoning_content") && !text.contains("unknown"));
+        for (route,frame) in [
+ (CliEndpoint::Chat,"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n"),
+ (CliEndpoint::Completions,"data: [DONE]\n\n"),
+ (CliEndpoint::Responses,"event: response.incomplete\ndata: {\"type\":\"response.incomplete\"}\n\n"),
+ (CliEndpoint::Messages,"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"),
+ (CliEndpoint::Messages,"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")]{
+ output.push_chunk(Zeroizing::new(frame.as_bytes().to_vec()))?;
+ forward_delta(route,&tx,&mut output,&mut held).await?;
+ assert!(rx.try_recv().is_err());
+ }
+        assert_eq!(held.len(), 5);
+        for key in [
+            "tool_calls",
+            "function_call",
+            "tool_use",
+            "input_json_delta",
+        ] {
+            let raw = format!("data: {{\"choices\":[{{\"delta\":{{\"{key}\":[]}}}}]}}\n\n");
+            output.push_chunk(Zeroizing::new(raw.into_bytes()))?;
+            assert!(
+                forward_delta(CliEndpoint::Chat, &tx, &mut output, &mut held)
+                    .await
+                    .is_err()
+            );
+            assert!(rx.try_recv().is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn strip_leading_sse_comments_removes_only_leading_comment_lines() {
         assert_eq!(
@@ -3098,6 +3378,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: "b".repeat(64),
             tls_spki_sha256: "c".repeat(64),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: kp.verifying_key_base64(),
@@ -3421,6 +3703,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: manifest_sha,
             tls_spki_sha256: spki.to_owned(),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: match mode {
                 MockServerMode::SovereignLocalPlaintextSingleShot {

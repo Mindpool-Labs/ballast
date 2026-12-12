@@ -51,6 +51,10 @@ pub(crate) fn plan_responses(
     grant: &OagsInferenceGrantV1,
     limits: PromptLimits,
 ) -> Result<Plan, PlanRejection> {
+    if req.reasoning.is_some_and(|r| r.effort.is_some()) && req.max_output_tokens.is_none() {
+        return Err(PlanRejection::Invalid("reasoning_requires_token_limit"));
+    }
+    let mut images = crate::images::Images::default();
     if req.store == Some(true) {
         return Err(PlanRejection::Invalid("store=true is forbidden"));
     }
@@ -89,7 +93,7 @@ pub(crate) fn plan_responses(
         ));
     }
 
-    let (input_bytes, mut framing_units) = validate_input(&req.input)?;
+    let (input_bytes, mut framing_units) = validate_input(&req.input, &mut images)?;
     let instructions_bytes = match req.instructions.as_deref() {
         Some(instructions) => {
             framing_units = framing_units.saturating_add(1);
@@ -110,6 +114,7 @@ pub(crate) fn plan_responses(
         return Err(PlanRejection::Invalid("prompt exceeds the byte limit"));
     }
     let prompt_bound = prompt_upper_bound(framing_units, content_bytes, limits)
+        .and_then(|n| n.checked_add(images.tokens))
         .filter(|bound| *bound <= grant.max_prompt_tokens)
         .ok_or(PlanRejection::Invalid("prompt exceeds grant prompt budget"))?;
     let reserved = prompt_bound
@@ -141,7 +146,8 @@ pub(crate) fn plan_responses(
         adapter_manifest_sha256: None,
         stream,
         reserved,
-        fields,
+        fields: crate::route::UpstreamFields(fields),
+        multimodal: images.tokens != 0,
         shape: Shape::Responses {
             require_tool_call,
             allow_parallel_tool_calls,
@@ -267,7 +273,10 @@ fn compute_allowed_tools(
     }
 }
 
-fn validate_input(input: &ResponsesInputV1) -> Result<(usize, usize), PlanRejection> {
+fn validate_input(
+    input: &ResponsesInputV1,
+    images: &mut crate::images::Images,
+) -> Result<(usize, usize), PlanRejection> {
     match input {
         ResponsesInputV1::Text(text) => Ok((text.len(), 1)),
         ResponsesInputV1::Items(items) => {
@@ -281,7 +290,7 @@ fn validate_input(input: &ResponsesInputV1) -> Result<(usize, usize), PlanReject
             for item in items {
                 match item {
                     ResponsesInputItemV1::Message(msg) => {
-                        let (msg_bytes, msg_units) = validate_message_bounds(msg)?;
+                        let (msg_bytes, msg_units) = validate_message_bounds(msg, images)?;
                         bytes = bytes.saturating_add(msg_bytes);
                         framing_units = framing_units.saturating_add(msg_units);
                     }
@@ -303,11 +312,14 @@ fn validate_input(input: &ResponsesInputV1) -> Result<(usize, usize), PlanReject
     }
 }
 
-fn validate_message_bounds(msg: &ResponsesMessageItemV1) -> Result<(usize, usize), PlanRejection> {
+fn validate_message_bounds(
+    msg: &ResponsesMessageItemV1,
+    images: &mut crate::images::Images,
+) -> Result<(usize, usize), PlanRejection> {
     match &msg.content {
         ResponsesMessageContentV1::Text(text) => Ok((text.len(), 1)),
         ResponsesMessageContentV1::Parts(parts) => {
-            if parts.is_empty() {
+            if parts.is_empty() || parts.len() > 64 {
                 return Err(PlanRejection::Invalid(
                     "message content parts must not be empty",
                 ));
@@ -315,6 +327,9 @@ fn validate_message_bounds(msg: &ResponsesMessageItemV1) -> Result<(usize, usize
             let mut bytes: usize = 0;
             for part in parts {
                 match part {
+                    ResponsesContentPartV1::InputImage { image_url, .. } => {
+                        images.uri(image_url, msg.role == ResponsesMessageRole::User)?;
+                    }
                     ResponsesContentPartV1::InputText { text } => {
                         bytes = bytes.saturating_add(text.len());
                     }
@@ -334,6 +349,9 @@ fn build_upstream_fields(
     let Value::Object(ref mut fields) = guard.0 else {
         return Err(PlanRejection::Invalid("internal map construction failed"));
     };
+    if let Some(r) = req.reasoning {
+        fields.insert("reasoning".into(), json!(r));
+    }
     fields.insert("model".to_string(), Value::String(req.model.clone()));
     fields.insert("input".to_string(), serialize_input(&req.input));
     if let Some(instructions) = req.instructions.as_deref() {
@@ -405,6 +423,7 @@ fn serialize_message(msg: &ResponsesMessageItemV1) -> Value {
             parts
                 .iter()
                 .map(|part| match part {
+                    ResponsesContentPartV1::InputImage { .. } => json!(part),
                     ResponsesContentPartV1::InputText { text } => json!({
                         "type": "input_text",
                         "text": text,
@@ -732,6 +751,7 @@ mod tests {
 
     fn request(text: &str) -> ResponsesRequestV1 {
         ResponsesRequestV1 {
+            reasoning: None,
             model: "m".to_string(),
             input: ResponsesInputV1::Text(text.to_string()),
             instructions: None,

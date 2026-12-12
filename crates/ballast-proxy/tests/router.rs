@@ -111,7 +111,7 @@ async fn allowlist_rejects_before_dispatch_with_valid_grant() -> TestResult {
     let bad_bodies = [
         json!({ "model": "test-model", "messages": [{"role":"user","content":"x"}], "n": 2 }),
         json!({ "model": "test-model", "messages": [{"role":"user","content":"x"}], "n_predict": 2 }),
-        json!({ "model": "test-model", "messages": [{"role":"user","content":[{"type":"text","text":"x"}]}] }),
+        json!({ "model": "test-model", "messages": [{"role":"user","content":[{"type":"text","text":"x","extra":true}]}] }),
         json!({ "model": "test-model", "messages": [{"role":"user","content":"x"}], "cache_salt": "x", "slot_id": 1 }),
     ];
     for body in &bad_bodies {

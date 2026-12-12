@@ -44,7 +44,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::time::{timeout, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Maximum local request body read into memory (4 MiB).
+/// Default local request body limit (4 MiB).
 pub(crate) const MAX_CLIENT_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// Read deadline for local inbound request headers and bodies.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -76,6 +76,9 @@ pub enum ClientProxyError {
 /// Configuration for [`ClientProxyState::prepare`] and [`run_client_proxy`].
 #[derive(Clone)]
 pub(crate) struct ClientProxyConfig {
+    pub policy: ballast_crypto::receipt::VerificationPolicy,
+    pub progressive: bool,
+    pub max_bytes: usize,
     pub listen: SocketAddr,
     pub upstream_url: String,
     pub client_auth_token_file: PathBuf,
@@ -95,6 +98,9 @@ pub(crate) struct ClientProxyConfig {
 impl fmt::Debug for ClientProxyConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientProxyConfig")
+            .field("policy", &self.policy)
+            .field("progressive", &self.progressive)
+            .field("max_bytes", &self.max_bytes)
             .field("listen", &self.listen)
             .field("upstream_url", &self.upstream_url)
             .field("client_auth_token_file", &self.client_auth_token_file)
@@ -133,6 +139,9 @@ impl fmt::Debug for GrantSource {
 /// Shared runtime state for `ballast client-proxy`.
 #[derive(Debug)]
 pub(crate) struct ClientProxyState {
+    policy: ballast_crypto::receipt::VerificationPolicy,
+    progressive: bool,
+    max_bytes: usize,
     upstream_origin: String,
     client_auth_token: SecretBytes,
     grant_source: GrantSource,
@@ -198,6 +207,7 @@ impl ClientProxyState {
 
         let timeout = Duration::from_secs(cfg.timeout_secs);
         let initial_session = attest_server(&AttestSessionParams {
+            policy: &cfg.policy,
             base_url: &upstream_origin,
             nonce: cfg.nonce.as_deref(),
             pin_spki: cfg.pin_spki.as_deref(),
@@ -214,6 +224,9 @@ impl ClientProxyState {
 
         let max_conns = cfg.max_concurrency.saturating_mul(2).max(16);
         Ok(Arc::new(Self {
+            policy: cfg.policy,
+            progressive: cfg.progressive,
+            max_bytes: cfg.max_bytes,
             upstream_origin,
             client_auth_token,
             grant_source,
@@ -275,6 +288,7 @@ impl ClientProxyState {
         }
 
         let refreshed = match attest_server(&AttestSessionParams {
+            policy: &self.policy,
             base_url: &self.upstream_origin,
             nonce: None,
             pin_spki: self.pin_spki.as_deref(),
@@ -410,6 +424,10 @@ where
 }
 
 enum ProxyBody {
+    Progressive {
+        rx: tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>,
+        _permit: OwnedSemaphorePermit,
+    },
     Static {
         body: Full<Bytes>,
         _permit: Option<OwnedSemaphorePermit>,
@@ -426,6 +444,9 @@ impl Body for ProxyBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         match &mut *self {
+            Self::Progressive { rx, .. } => rx.poll_recv(cx).map(|o| {
+                o.map(|bytes| Ok(Frame::data(Bytes::from_owner(ZeroizingBytesOwner(bytes)))))
+            }),
             Self::Static { body, .. } => Pin::new(body).poll_frame(cx),
             Self::Verified(inner) => Pin::new(inner).poll_frame(cx),
         }
@@ -433,6 +454,7 @@ impl Body for ProxyBody {
 
     fn is_end_stream(&self) -> bool {
         match self {
+            Self::Progressive { rx, .. } => rx.is_closed() && rx.is_empty(),
             Self::Static { body, .. } => body.is_end_stream(),
             Self::Verified(inner) => inner.is_end_stream(),
         }
@@ -471,7 +493,7 @@ impl Body for ZeroizingBody {
     }
 }
 
-struct ZeroizingValue(Value);
+pub(crate) struct ZeroizingValue(pub(crate) Value);
 
 impl Deref for ZeroizingValue {
     type Target = Value;
@@ -539,6 +561,10 @@ async fn handle_local_request(
         (Method::POST, "/v1/embeddings") => {
             handle_inference(&state, CliEndpoint::Embeddings, req).await
         }
+        (Method::POST, "/v1/messages") => {
+            handle_inference(&state, CliEndpoint::Messages, req).await
+        }
+        (Method::POST, "/v1/rerank") => handle_inference(&state, CliEndpoint::Rerank, req).await,
         (Method::POST, "/v1/responses") => {
             handle_inference(&state, CliEndpoint::Responses, req).await
         }
@@ -726,7 +752,7 @@ async fn handle_inference(
         return busy_response();
     };
 
-    let body_bytes = match read_local_body(req).await {
+    let body_bytes = match read_local_body(req, state.max_bytes).await {
         Ok(bytes) => bytes,
         Err(resp) => return resp,
     };
@@ -748,6 +774,17 @@ async fn handle_inference(
         Err(err) => return map_request_client_error(&err),
     };
 
+    if state.progressive && stream && progressive_allowed(endpoint, &body_bytes) {
+        return progressive_response(
+            session,
+            endpoint,
+            grant,
+            requested_model,
+            body_bytes,
+            state.timeout,
+            permit,
+        );
+    }
     let first_attempt = dispatch_verified_request(
         &session,
         endpoint,
@@ -757,6 +794,7 @@ async fn handle_inference(
         stream,
         state.timeout,
         true,
+        None,
     )
     .await;
 
@@ -820,6 +858,7 @@ async fn retry_after_reattest(
         stream,
         state.timeout,
         true,
+        None,
     )
     .await
     {
@@ -885,6 +924,9 @@ fn build_verified_response(
         return error_response(StatusCode::BAD_GATEWAY, "upstream_verification_failed");
     };
     let encoded_receipt = URL_SAFE_NO_PAD.encode(receipt_json);
+    if encoded_receipt.len() > ballast_crypto::receipt::MAX_RECEIPT_HEADER_BYTES {
+        return error_response(StatusCode::BAD_GATEWAY, "upstream_verification_failed");
+    }
     let Ok(receipt_hdr) = HeaderValue::from_str(&encoded_receipt) else {
         return error_response(StatusCode::BAD_GATEWAY, "upstream_verification_failed");
     };
@@ -906,21 +948,23 @@ fn build_verified_response(
 }
 
 async fn read_local_body(
-    req: Request<Incoming>,
+    max_req: Request<Incoming>,
+    max: usize,
 ) -> Result<Zeroizing<Vec<u8>>, Response<ProxyBody>> {
+    let req = max_req;
     let declared = req
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|len| len > MAX_CLIENT_REQUEST_BYTES) {
+    if declared.is_some_and(|len| len > max) {
         return Err(error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             "payload_too_large",
         ));
     }
 
-    let initial_cap = declared.unwrap_or(0).min(MAX_CLIENT_REQUEST_BYTES);
+    let initial_cap = declared.unwrap_or(0).min(max);
     let mut body = req.into_body();
     let read_fut = async {
         let mut buf = Zeroizing::new(Vec::with_capacity(initial_cap));
@@ -931,7 +975,7 @@ async fn read_local_body(
                 let next_len = buf.len().checked_add(data.len()).ok_or_else(|| {
                     error_response(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
                 })?;
-                if next_len > MAX_CLIENT_REQUEST_BYTES {
+                if next_len > max {
                     return Err(error_response(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "payload_too_large",
@@ -974,7 +1018,7 @@ fn pre_parse_request(
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return Err(error_response(StatusCode::BAD_REQUEST, "invalid_request")),
     };
-    if stream && matches!(endpoint, CliEndpoint::Embeddings) {
+    if stream && matches!(endpoint, CliEndpoint::Embeddings | CliEndpoint::Rerank) {
         return Err(error_response(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     Ok((model.to_owned(), stream))
@@ -1110,6 +1154,100 @@ fn read_secure_file_zeroizing(
     Err(ClientProxyError::InvalidArgument(
         "secret token and grant files require a Unix platform with 0o600/UID enforcement",
     ))
+}
+
+fn progressive_allowed(endpoint: CliEndpoint, bytes: &[u8]) -> bool {
+    matches!(
+        endpoint,
+        CliEndpoint::Chat
+            | CliEndpoint::Completions
+            | CliEndpoint::Responses
+            | CliEndpoint::Messages
+    ) && parse_json_no_duplicate_keys::<Value>(bytes).is_ok_and(|v| {
+        let v = ZeroizingValue(v);
+        v.get("stream").and_then(Value::as_bool) == Some(true)
+            && v.get("tools").is_none()
+            && v.get("tool_choice").is_none()
+    })
+}
+fn progressive_response(
+    session: Arc<VerifiedAttestationSession>,
+    endpoint: CliEndpoint,
+    grant: Arc<LoadedGrant>,
+    model: String,
+    body: Zeroizing<Vec<u8>>,
+    limit: Duration,
+    permit: OwnedSemaphorePermit,
+) -> Response<ProxyBody> {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        let result = timeout(
+            limit,
+            dispatch_verified_request(
+                &session,
+                endpoint,
+                &grant,
+                &model,
+                &body,
+                true,
+                limit,
+                true,
+                Some(&tx),
+            ),
+        )
+        .await;
+        if let Ok(Ok(VerifiedResponse {
+            receipt: Some(receipt),
+            output,
+            ..
+        })) = result
+        {
+            if let Ok(bytes) = serde_json::to_vec(&receipt) {
+                let digest = ballast_crypto::sha256_hex(&bytes);
+                for frame in output.into_chunks() {
+                    if tx.send(frame).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = tx
+                    .send(Zeroizing::new(
+                        format!(
+                            ": ballast-receipt-verified seq={} sha256={digest}\n\n",
+                            receipt.seq
+                        )
+                        .into_bytes(),
+                    ))
+                    .await;
+                return;
+            }
+        }
+        tracing::warn!("progressive stream receipt verification failed");
+        let error = if endpoint == CliEndpoint::Messages {
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"ballast_receipt_verification_failed\",\"message\":\"terminal receipt verification failed\"}}\n\n"
+        } else {
+            "data: {\"error\":{\"type\":\"ballast_receipt_verification_failed\",\"message\":\"terminal receipt verification failed\"}}\n\n"
+        };
+        let _ = tx.send(Zeroizing::new(error.as_bytes().to_vec())).await;
+    });
+    let mut response = Response::new(ProxyBody::Progressive {
+        rx,
+        _permit: permit,
+    });
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        "x-ballast-stream-mode",
+        HeaderValue::from_static("progressive"),
+    );
+    headers.insert(
+        "x-ballast-receipt-verified",
+        HeaderValue::from_static("deferred"),
+    );
+    response
 }
 
 #[cfg(test)]
@@ -1333,6 +1471,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: manifest,
             tls_spki_sha256: spki.to_owned(),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(hpke.public_key().public_key_base64()),
             receipt_verifying_key_base64: signer.verifying_key_base64(),
@@ -1731,6 +1871,9 @@ mod tests {
         grant_env: Option<String>,
     ) -> ClientProxyConfig {
         ClientProxyConfig {
+            policy: ballast_crypto::receipt::VerificationPolicy::default(),
+            progressive: false,
+            max_bytes: MAX_CLIENT_REQUEST_BYTES,
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             upstream_url: upstream_url.to_owned(),
             client_auth_token_file: token_path.to_path_buf(),
@@ -1782,7 +1925,7 @@ mod tests {
     async fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> Result<String, Box<dyn Error>> {
         let mut stream = TcpStream::connect(addr).await?;
         stream.write_all(raw).await?;
-        stream.shutdown().await?;
+        // Wait for the HTTP close response. A TCP half-close can cancel the service first.
         let mut out = Vec::new();
         stream.read_to_end(&mut out).await?;
         Ok(String::from_utf8_lossy(&out).into_owned())
@@ -2111,7 +2254,8 @@ mod tests {
         // Raw CONNECT & absolute-form URI -> 400.
         let connect_resp = send_raw_http(
             proxy.addr,
-            format!("CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes(),
+            format!("CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
         )
         .await?;
         assert!(connect_resp.starts_with("HTTP/1.1 400"));
@@ -2119,7 +2263,7 @@ mod tests {
         let abs_resp = send_raw_http(
             proxy.addr,
             format!(
-                "GET http://{host}/v1/models HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\n\r\n"
+                "GET http://{host}/v1/models HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\nConnection: close\r\n\r\n"
             )
             .as_bytes(),
         )
@@ -2273,9 +2417,24 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn tools_and_non_streaming_requests_never_progress() {
+        for raw in [
+            br#"{"stream":true,"tools":[]}"#.as_slice(),
+            br#"{"stream":true,"tool_choice":null}"#,
+            br#"{"stream":false}"#,
+            b"{}",
+        ] {
+            assert!(!progressive_allowed(CliEndpoint::Chat, raw));
+        }
+        assert!(!progressive_allowed(
+            CliEndpoint::Rerank,
+            br#"{"stream":true}"#
+        ));
+    }
     #[tokio::test]
-    async fn client_proxy_hpke_buffered_sse_roundtrip_and_tamper_rejection(
-    ) -> Result<(), Box<dyn Error>> {
+    #[allow(clippy::too_many_lines)]
+    async fn client_proxy_hpke_sse_modes() -> Result<(), Box<dyn Error>> {
         let upstream = spawn_mock_upstream(UpstreamBehavior::Normal).await?;
         let tmp = tempfile::tempdir()?;
         let ca_path = tmp.path().join("ca.pem");
@@ -2289,14 +2448,8 @@ mod tests {
             "sovereign-local",
             wall_clock_unix()?,
         )?;
-        let proxy = start_test_proxy(base_proxy_cfg(
-            &upstream.base_url,
-            &ca_path,
-            &tok_path,
-            None,
-            Some(grant),
-        ))
-        .await?;
+        let cfg = base_proxy_cfg(&upstream.base_url, &ca_path, &tok_path, None, Some(grant));
+        let proxy = start_test_proxy(cfg.clone()).await?;
         let host = format!("127.0.0.1:{}", proxy.addr.port());
         let auth = format!("Bearer {TEST_AUTH_TOKEN}");
         let stream_req = br#"{"model":"meta-llama-3-8b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#.to_vec();
@@ -2365,9 +2518,37 @@ mod tests {
                 json!({ "error": { "type": "upstream_verification_failed" } })
             );
         }
+        let mut progressive = cfg;
+        progressive.progressive = true;
+        let proxy = start_test_proxy(progressive).await?;
+        let host = format!("127.0.0.1:{}", proxy.addr.port());
+        for behavior in [
+            UpstreamBehavior::Normal,
+            UpstreamBehavior::TamperedReceipt,
+            UpstreamBehavior::TruncatedStream,
+        ] {
+            let valid = matches!(behavior, UpstreamBehavior::Normal);
+            upstream.set_behavior(behavior).await;
+            let (st, headers, bytes) = send_local_http(
+                proxy.addr,
+                Method::POST,
+                "/v1/chat/completions",
+                vec![("host", host.clone()), ("authorization", auth.clone())],
+                stream_req.clone(),
+            )
+            .await?;
+            assert_eq!(st, StatusCode::OK);
+            assert!(headers
+                .get("x-ballast-receipt-verified")
+                .is_some_and(|v| v == "deferred"));
+            let text = std::str::from_utf8(&bytes)?;
+            assert!(text.contains("\"content\":\"hi\""));
+            assert_eq!(text.contains("[DONE]"), valid);
+            assert_eq!(text.contains(": ballast-receipt-verified seq="), valid);
+            assert_eq!(text.contains("ballast_receipt_verification_failed"), !valid);
+        }
         Ok(())
     }
-
     #[tokio::test]
     async fn client_proxy_refuses_plaintext_on_confidential_cpu() -> Result<(), Box<dyn Error>> {
         let upstream = spawn_mock_upstream(UpstreamBehavior::ConfidentialCpu).await?;
@@ -2895,6 +3076,8 @@ mod tests {
                                 image_digest: None,
                                 model_manifest_sha256: "b".repeat(64),
                                 tls_spki_sha256: spki,
+                                mldsa87_verifying_key_base64: None,
+                                mlkem1024_public_key_base64: None,
                                 pq_hpke_public_key_base64: None,
                                 hpke_public_key_base64: Some(hpke.public_key().public_key_base64()),
                                 receipt_verifying_key_base64: signer.verifying_key_base64(),

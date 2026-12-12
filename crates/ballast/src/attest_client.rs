@@ -302,8 +302,19 @@ pub(crate) fn load_root_store(ca_cert_path: &Path) -> Result<RootCertStore, Atte
     Ok(store)
 }
 
-fn build_tls13_client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, AttestClientError> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+fn build_tls13_client_config(
+    roots: RootCertStore,
+    policy: ballast_crypto::tls::PqTlsPolicy,
+) -> Result<Arc<ClientConfig>, AttestClientError> {
+    use ballast_crypto::tls::PqTlsPolicy;
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    match policy {
+        PqTlsPolicy::PreferPq => {}
+        PqTlsPolicy::RequirePq => provider.kx_groups = vec![kx_group::X25519MLKEM768],
+        PqTlsPolicy::RequirePqL5 => provider.kx_groups = vec![kx_group::MLKEM1024],
+    }
+    let provider = Arc::new(provider);
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| AttestClientError::TlsConfig(err.to_string()))?
@@ -331,6 +342,22 @@ pub(crate) async fn connect_pinned(
     spki_pin_sha256: Option<&str>,
     io_timeout: Duration,
 ) -> Result<PinnedTlsConnection, AttestClientError> {
+    connect_with_policy(
+        url,
+        roots,
+        spki_pin_sha256,
+        io_timeout,
+        ballast_crypto::tls::PqTlsPolicy::PreferPq,
+    )
+    .await
+}
+pub(crate) async fn connect_with_policy(
+    url: &str,
+    roots: RootCertStore,
+    spki_pin_sha256: Option<&str>,
+    io_timeout: Duration,
+    policy: ballast_crypto::tls::PqTlsPolicy,
+) -> Result<PinnedTlsConnection, AttestClientError> {
     let parsed = parse_https_url(url)?;
     if let Some(pin) = spki_pin_sha256 {
         if !is_valid_sha256_hex(pin) {
@@ -338,7 +365,7 @@ pub(crate) async fn connect_pinned(
         }
     }
 
-    let client_config = build_tls13_client_config(roots)?;
+    let client_config = build_tls13_client_config(roots, policy)?;
     let server_name = ServerName::try_from(parsed.host.clone())
         .map_err(|_| AttestClientError::InvalidUrl("invalid TLS server name"))?;
 
@@ -851,12 +878,31 @@ pub(crate) fn bind_pq(
     bundle: &AttestationBundleV1,
     v2: Vec<u8>,
 ) -> Result<Vec<u8>, AttestClientError> {
-    let Some(pk) = pq_key(bundle)? else {
-        return Ok(v2);
+    let prior = if let Some(pk) = pq_key(bundle)? {
+        ballast_core::schema::build_report_data_v4_transcript(
+            &v2,
+            &ballast_crypto::hpke_pq::pq_hpke_key_binding_digest_from_public(&pk),
+        )?
+    } else {
+        v2
     };
-    Ok(ballast_core::schema::build_report_data_v4_transcript(
-        &v2,
-        &ballast_crypto::hpke_pq::pq_hpke_key_binding_digest_from_public(&pk),
+    let Some(pk) = &bundle.mldsa87_verifying_key_base64 else {
+        return Ok(prior);
+    };
+    let decode = |s: &str| {
+        STANDARD
+            .decode(s)
+            .map_err(|_| AttestClientError::InvalidHpkeKey)
+    };
+    Ok(ballast_core::schema::build_report_data_v5_transcript(
+        &prior,
+        &decode(pk)?,
+        &decode(
+            bundle
+                .mlkem1024_public_key_base64
+                .as_deref()
+                .unwrap_or_default(),
+        )?,
     )?)
 }
 fn decode_bundle_hpke_key(
@@ -876,7 +922,9 @@ fn decode_bundle_hpke_key(
             .map_err(|_| AttestClientError::InvalidHpkeKey)?;
         Ok(Some(key))
     } else {
-        if pq.is_none() && (bundle.assurance_tier != AssuranceTier::SovereignLocal || require_hpke)
+        if pq.is_none()
+            && bundle.mlkem1024_public_key_base64.is_none()
+            && (bundle.assurance_tier != AssuranceTier::SovereignLocal || require_hpke)
         {
             return Err(AttestClientError::MissingHpkeKey);
         }
@@ -1153,6 +1201,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: "b".repeat(64),
             tls_spki_sha256: spki.to_owned(),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: hpke_key
                 .map(ballast_crypto::hpke::VerifiedHpkeKey::public_key_base64),
@@ -1755,6 +1805,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: manifest_sha,
             tls_spki_sha256: spki.to_owned(),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(hpke_key.public_key_base64()),
             receipt_verifying_key_base64: signer.verifying_key_base64(),
@@ -2592,6 +2644,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: manifest_sha,
             tls_spki_sha256: spki.clone(),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: Some(hpke_kp.public_key().public_key_base64()),
             receipt_verifying_key_base64: signer.verifying_key_base64(),

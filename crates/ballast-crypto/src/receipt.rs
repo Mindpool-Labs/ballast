@@ -25,6 +25,7 @@ pub const MAX_GRANT_ENVELOPE_BYTES: usize = 8 * 1024;
 
 /// Ed25519 signing key with its PKCS#8 encoding kept in a zeroized buffer.
 pub struct Ed25519Keypair {
+    pub hybrid: Option<MlDsa87Keypair>,
     pkcs8: SecretBytes,
     pair: Ed25519KeyPair,
     verifying_key: [u8; PUBLIC_KEY_LEN],
@@ -55,6 +56,7 @@ impl Ed25519Keypair {
             fixed(public)
         };
         Ok(Self {
+            hybrid: None,
             pkcs8: SecretBytes::new(pkcs8.to_vec()),
             pair,
             verifying_key,
@@ -131,10 +133,24 @@ pub fn sign_receipt(
 /// # Errors
 /// Returns [`CryptoError`] when the key or signature is malformed, or the signature does not verify.
 pub fn verify_receipt(verifying_key: &[u8], receipt: &InferenceReceiptV1) -> Result<()> {
+    verify_bound_receipt(verifying_key, receipt, None)
+}
+/// # Errors
+/// Rejects missing, unexpected, or invalid signatures.
+pub fn verify_bound_receipt(
+    verifying_key: &[u8],
+    receipt: &InferenceReceiptV1,
+    pq: Option<&str>,
+) -> Result<()> {
     let message = receipt
         .payload()
         .signing_bytes()
         .map_err(|err| CryptoError::Schema(err.to_string()))?;
+    verify_pq(
+        pq,
+        receipt.mldsa87_signature_base64.as_deref(),
+        &pq_message(&message, false)?,
+    )?;
     verify_message(
         verifying_key,
         &message,
@@ -165,11 +181,20 @@ pub fn verify_attestation(verifying_key: &[u8], bundle: &AttestationBundleV1) ->
         .payload()
         .signing_bytes()
         .map_err(|err| CryptoError::Schema(err.to_string()))?;
+    verify_pq(
+        bundle.mldsa87_verifying_key_base64.as_deref(),
+        bundle.mldsa87_signature_base64.as_deref(),
+        &pq_message(&message, true)?,
+    )?;
     verify_message(
         verifying_key,
         &message,
         &decode_signature(&bundle.signature_base64)?,
-    )
+    )?;
+    if bundle.mldsa87_verifying_key_base64.is_some() {
+        verify_report_binding(bundle)?;
+    }
+    Ok(())
 }
 
 /// Builds an `X-OAGS-Grant` envelope: `b64url(raw_json).b64url(signature)`.
@@ -340,6 +365,8 @@ mod tests {
             image_digest: None,
             model_manifest_sha256: hex64('c'),
             tls_spki_sha256: hex64('d'),
+            mldsa87_verifying_key_base64: None,
+            mlkem1024_public_key_base64: None,
             pq_hpke_public_key_base64: None,
             hpke_public_key_base64: None,
             receipt_verifying_key_base64: verifying_key_base64,
@@ -472,5 +499,229 @@ mod tests {
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
         assert_eq!(sha512_chunks(&[b"ab", b"c"]), sha512_chunks(&[b"abc"]));
+    }
+}
+
+use aws_lc_rs::signature::{ParsedPublicKey, PqdsaKeyPair, ML_DSA_87, ML_DSA_87_SIGNING};
+pub const MAX_RECEIPT_HEADER_BYTES: usize = 12 * 1024;
+
+pub struct MlDsa87Keypair(PqdsaKeyPair);
+impl std::fmt::Debug for MlDsa87Keypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MlDsa87Keypair([REDACTED])")
+    }
+}
+fn pq_message(bytes: &[u8], bundle: bool) -> Result<Vec<u8>> {
+    let (ed, pq): (&[u8], &[u8]) = if bundle {
+        (
+            ballast_core::schema::ATTESTATION_DOMAIN,
+            b"ballast:attest:mldsa87:v1\0",
+        )
+    } else {
+        (
+            ballast_core::schema::RECEIPT_DOMAIN,
+            b"ballast:receipt:mldsa87:v1\0",
+        )
+    };
+    Ok([
+        pq,
+        bytes
+            .strip_prefix(ed)
+            .ok_or(CryptoError::SignatureInvalid)?,
+    ]
+    .concat())
+}
+impl MlDsa87Keypair {
+    /// # Errors
+    /// Fails if key generation fails.
+    pub fn generate() -> Result<Self> {
+        PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)
+            .map(Self)
+            .map_err(|_| CryptoError::KeyRejected)
+    }
+    #[must_use]
+    pub fn public_key(&self) -> &[u8] {
+        self.0.public_key().as_ref()
+    }
+    /// # Errors
+    /// Rejects malformed domain prefixes or signing failure.
+    pub fn sign(&self, bytes: &[u8], bundle: bool) -> Result<String> {
+        let mut sig = vec![0; 4627];
+        if self
+            .0
+            .sign(&pq_message(bytes, bundle)?, &mut sig)
+            .map_err(|_| CryptoError::SignatureInvalid)?
+            != 4627
+        {
+            return Err(CryptoError::SignatureInvalid);
+        }
+        Ok(STANDARD.encode(sig))
+    }
+}
+fn verify_pq(pk: Option<&str>, sig: Option<&str>, msg: &[u8]) -> Result<()> {
+    let bad = CryptoError::SignatureInvalid;
+    match (pk, sig) {
+        (None, None) => Ok(()),
+        (Some(key), Some(signature)) => {
+            let key = STANDARD.decode(key).map_err(|_| CryptoError::KeyRejected)?;
+            let sig = STANDARD
+                .decode(signature)
+                .map_err(|_| CryptoError::SignatureInvalid)?;
+            if key.len() != 2592 || sig.len() != 4627 {
+                return Err(bad);
+            }
+            ParsedPublicKey::new(&ML_DSA_87, key)
+                .map_err(|_| CryptoError::KeyRejected)?
+                .verify_sig(msg, &sig)
+                .map_err(|_| bad)
+        }
+        _ => Err(bad),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerificationPolicy {
+    pub require_hybrid: bool,
+    pub pin: Option<String>,
+    pub tls: crate::tls::PqTlsPolicy,
+}
+impl VerificationPolicy {
+    /// # Errors
+    /// Rejects a missing or mismatched authenticated key.
+    pub fn check(&self, b: &AttestationBundleV1) -> Result<()> {
+        let l5 = self.tls == crate::tls::PqTlsPolicy::RequirePqL5;
+        if l5 && b.mlkem1024_public_key_base64.is_none() {
+            return Err(CryptoError::KeyRejected);
+        }
+        if self.require_hybrid || self.pin.is_some() || l5 {
+            let pk = STANDARD
+                .decode(
+                    b.mldsa87_verifying_key_base64
+                        .as_deref()
+                        .ok_or(CryptoError::KeyRejected)?,
+                )
+                .map_err(|_| CryptoError::KeyRejected)?;
+            if b.mldsa87_signature_base64.is_none()
+                || self
+                    .pin
+                    .as_ref()
+                    .is_some_and(|p| !p.eq_ignore_ascii_case(&hex::encode(sha256(&pk))))
+            {
+                return Err(CryptoError::KeyRejected);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Offline ledgers carry the signed quote but no trust anchors. Check its binding
+// here. Live clients additionally verify the quote chain and policy.
+fn verify_report_binding(b: &AttestationBundleV1) -> Result<()> {
+    use ballast_core::{schema, AssuranceTier};
+    let decode = |s: &str| STANDARD.decode(s).map_err(|_| CryptoError::KeyRejected);
+    let invalid = |_: schema::SchemaError| CryptoError::KeyRejected;
+    let nonce = hex::decode(&b.nonce).map_err(|_| CryptoError::KeyRejected)?;
+    let hpke = b
+        .hpke_public_key_base64
+        .as_deref()
+        .map(parse_verifying_key_base64)
+        .transpose()?;
+    let mut prior = schema::build_report_data_v2_transcript(
+        &nonce,
+        &b.tls_spki_sha256,
+        &b.model_manifest_sha256,
+        &parse_verifying_key_base64(&b.receipt_verifying_key_base64)?,
+        hpke.as_ref(),
+    )
+    .map_err(invalid)?;
+    if let Some(pk) = &b.pq_hpke_public_key_base64 {
+        let key = crate::hpke_pq::PqRecipientPublicKey::from_bytes(&decode(pk)?)?;
+        prior = schema::build_report_data_v4_transcript(
+            &prior,
+            &crate::hpke_pq::pq_hpke_key_binding_digest_from_public(&key),
+        )
+        .map_err(invalid)?;
+    }
+    let mut transcript = schema::build_report_data_v5_transcript(
+        &prior,
+        &decode(
+            b.mldsa87_verifying_key_base64
+                .as_deref()
+                .ok_or(CryptoError::KeyRejected)?,
+        )?,
+        &decode(b.mlkem1024_public_key_base64.as_deref().unwrap_or_default())?,
+    )
+    .map_err(invalid)?;
+    if b.assurance_tier == AssuranceTier::SovereignLocal {
+        return if b.tee_quote_base64.is_none() && b.hardware_tee == "none" {
+            Ok(())
+        } else {
+            Err(CryptoError::KeyRejected)
+        };
+    }
+    let gpu = b.assurance_tier == AssuranceTier::ConfidentialGpu;
+    if gpu {
+        let mut entries = Vec::new();
+        for e in b
+            .gpu_attestation
+            .iter()
+            .chain(b.additional_gpu_attestations.iter().flatten())
+        {
+            let mut spdm = decode(&e.spdm_request_base64)?;
+            spdm.extend_from_slice(&decode(&e.spdm_response_base64)?);
+            let leaf = rustls_pemfile::certs(&mut e.cert_chain_pem.as_bytes())
+                .next()
+                .transpose()?
+                .ok_or(CryptoError::KeyRejected)?;
+            entries.push((spdm, leaf));
+        }
+        let refs = entries
+            .iter()
+            .map(|(s, l)| (s.as_slice(), l.as_ref()))
+            .collect::<Vec<_>>();
+        let binding = if let [(s, l)] = refs.as_slice() {
+            schema::build_gpu_binding_input(s, l)
+        } else {
+            schema::build_gpu_binding_multi_input(&refs)
+        }
+        .map_err(invalid)?;
+        transcript = schema::build_report_data_v3_transcript(&transcript, &sha256(&binding))
+            .map_err(invalid)?;
+    }
+    let range = match (b.hardware_tee.as_str(), gpu) {
+        ("sev-snp", false) | ("sev-snp-h100" | "sev-snp-b200", true) => 0x50..0x90,
+        ("tdx", false) | ("tdx-h100" | "tdx-b200", true) => 568..632,
+        _ => return Err(CryptoError::KeyRejected),
+    };
+    let quote = decode(
+        b.tee_quote_base64
+            .as_deref()
+            .ok_or(CryptoError::KeyRejected)?,
+    )?;
+    if quote.get(range) != Some(sha512_chunks(&[&transcript]).as_slice()) {
+        return Err(CryptoError::KeyRejected);
+    }
+    Ok(())
+}
+
+/// Incremental digest of the sanitized plaintext SSE bytes, including the terminal frame.
+pub struct PlainStreamDigest(Context);
+impl std::fmt::Debug for PlainStreamDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlainStreamDigest([REDACTED])")
+    }
+}
+impl Default for PlainStreamDigest {
+    fn default() -> Self {
+        Self(Context::new(&aws_lc_rs::digest::SHA256))
+    }
+}
+impl PlainStreamDigest {
+    pub fn update(&mut self, frame: &[u8]) {
+        self.0.update(frame);
+    }
+    #[must_use]
+    pub fn finish(self) -> String {
+        hex::encode(self.0.finish().as_ref())
     }
 }

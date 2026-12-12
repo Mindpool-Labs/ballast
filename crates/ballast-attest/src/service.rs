@@ -31,6 +31,9 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Signing and SHA-512 hashing abstraction for [`AttestationService`].
 pub trait BundleSigner: Send + Sync {
+    fn hybrid(&self) -> Option<&ballast_crypto::receipt::MlDsa87Keypair> {
+        None
+    }
     /// Returns the standard base64-encoded 32-byte Ed25519 verifying key.
     fn verifying_key_base64(&self) -> String;
 
@@ -47,6 +50,9 @@ pub trait BundleSigner: Send + Sync {
 }
 
 impl BundleSigner for Ed25519Keypair {
+    fn hybrid(&self) -> Option<&ballast_crypto::receipt::MlDsa87Keypair> {
+        self.hybrid.as_ref()
+    }
     fn verifying_key_base64(&self) -> String {
         Self::verifying_key_base64(self)
     }
@@ -77,6 +83,7 @@ pub struct AttestationConfig {
     model_id: String,
     model_manifest_sha256: String,
     tls_spki_sha256: String,
+    l5: Option<Vec<u8>>,
     pq: Option<(String, [u8; 32])>,
     hpke_public_key: Option<[u8; 32]>,
     lora_adapters: Vec<MeasuredAdapterV1>,
@@ -106,6 +113,7 @@ impl AttestationConfig {
             model_id,
             model_manifest_sha256: weights.manifest_sha256().to_string(),
             tls_spki_sha256: tls.spki_sha256().to_string(),
+            l5: None,
             pq: None,
             hpke_public_key: None,
             lora_adapters: Vec::new(),
@@ -141,6 +149,7 @@ impl AttestationConfig {
             model_id,
             model_manifest_sha256: expected_weight_sha256,
             tls_spki_sha256: tls.spki_sha256().to_string(),
+            l5: None,
             pq: None,
             hpke_public_key: Some(kms_hpke_public_key),
             lora_adapters: Vec::new(),
@@ -163,6 +172,11 @@ impl AttestationConfig {
         self
     }
 
+    #[must_use]
+    pub fn with_mlkem(mut self, key: &ballast_crypto::hpke_pq::MlKem1024Keypair) -> Self {
+        self.l5 = Some(key.public_key().to_vec());
+        self
+    }
     /// Binds a boot-generated X-Wing key into the quoted transcript.
     #[must_use]
     pub fn with_pq_key(mut self, key: &ballast_crypto::hpke_pq::VerifiedPqHpkeKey) -> Self {
@@ -456,6 +470,15 @@ fn build_signed_bundle(
         }
         None => transcript,
     };
+    let transcript = if let Some(key) = signer.hybrid() {
+        ballast_core::schema::build_report_data_v5_transcript(
+            &transcript,
+            key.public_key(),
+            config.l5.as_deref().unwrap_or_default(),
+        )?
+    } else {
+        transcript
+    };
     let verified_tee = provider.collect_evidence_for_transcript(&transcript)?;
     if verified_tee.tier() != config.assurance_tier
         || verified_tee.hardware_tee_label() != provider.hardware_tee_label()
@@ -475,6 +498,8 @@ fn build_signed_bundle(
         image_digest: None,
         model_manifest_sha256: config.model_manifest_sha256.clone(),
         tls_spki_sha256: config.tls_spki_sha256.clone(),
+        mldsa87_verifying_key_base64: signer.hybrid().map(|k| STANDARD.encode(k.public_key())),
+        mlkem1024_public_key_base64: config.l5.as_ref().map(|k| STANDARD.encode(k)),
         pq_hpke_public_key_base64: config.pq.as_ref().map(|(key, _)| key.clone()),
         hpke_public_key_base64: config.hpke_public_key.map(|k| STANDARD.encode(k)),
         receipt_verifying_key_base64: verifying_key_base64,
@@ -489,7 +514,14 @@ fn build_signed_bundle(
     };
 
     let signature_base64 = signer.sign_attestation(&payload)?;
-    Ok(payload.into_signed(signature_base64))
+    let bytes = payload.signing_bytes()?;
+    let mut bundle = payload.into_signed(signature_base64);
+    bundle.mldsa87_signature_base64 = signer
+        .hybrid()
+        .map(|k| k.sign(&bytes, true))
+        .transpose()
+        .map_err(|e| AttestError::Signing(e.to_string()))?;
+    Ok(bundle)
 }
 
 /// Builds the bootstrap-only bundle that `POST /v1/kms/release` requires.

@@ -29,6 +29,8 @@ pub(crate) enum Route {
     Completions,
     Embeddings,
     Responses,
+    Messages,
+    Rerank,
 }
 
 impl Route {
@@ -39,6 +41,8 @@ impl Route {
             Self::Completions => "/v1/completions",
             Self::Embeddings => "/v1/embeddings",
             Self::Responses => "/v1/responses",
+            Self::Messages => "/v1/messages",
+            Self::Rerank => "/v1/rerank",
         }
     }
 
@@ -46,7 +50,11 @@ impl Route {
     pub(crate) const fn request_aad(self) -> RequestAad {
         match self {
             Self::Chat => RequestAad::V1,
-            Self::Completions | Self::Embeddings | Self::Responses => RequestAad::V2(self.path()),
+            Self::Completions
+            | Self::Embeddings
+            | Self::Responses
+            | Self::Messages
+            | Self::Rerank => RequestAad::V2(self.path()),
         }
     }
 }
@@ -58,6 +66,8 @@ pub(crate) enum Request {
     Completion(CompletionRequestV1),
     Embedding(EmbeddingRequestV1),
     Responses(ResponsesRequestV1),
+    Messages(ballast_core::schema::MessagesRequestV1),
+    Rerank(ballast_core::schema::RerankRequestV1),
 }
 
 impl Request {
@@ -68,6 +78,8 @@ impl Request {
             Self::Completion(req) => &req.model,
             Self::Embedding(req) => &req.model,
             Self::Responses(req) => &req.model,
+            Self::Messages(req) => &req.model,
+            Self::Rerank(req) => &req.model,
         }
     }
 }
@@ -82,6 +94,18 @@ pub(crate) struct Parsed {
 /// Parses `bytes` with the strict schema for `route`. Returns `None` on any schema violation.
 pub(crate) fn parse_request(route: Route, bytes: &[u8]) -> Option<Parsed> {
     match route {
+        Route::Messages => {
+            let req: ballast_core::schema::MessagesRequestV1 =
+                parse_json_no_duplicate_keys(bytes).ok()?;
+            Some(Parsed {
+                stream: req.stream.unwrap_or(false),
+                request: Request::Messages(req),
+            })
+        }
+        Route::Rerank => Some(Parsed {
+            stream: false,
+            request: Request::Rerank(parse_json_no_duplicate_keys(bytes).ok()?),
+        }),
         Route::Chat => {
             let req: ChatCompletionRequestV1 = parse_json_no_duplicate_keys(bytes).ok()?;
             let stream = req.stream.unwrap_or(false);
@@ -117,8 +141,10 @@ pub(crate) fn parse_request(route: Route, bytes: &[u8]) -> Option<Parsed> {
 }
 
 /// Response shape the sanitizer enforces for one request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Shape {
+    Messages,
+    Rerank(Box<ballast_core::schema::RerankRequestV1>),
     Chat,
     Completion {
         prompts: usize,
@@ -135,21 +161,24 @@ pub(crate) enum Shape {
 
 impl Shape {
     /// Returns the response byte cap for the non-streaming read.
-    pub(crate) const fn max_response_bytes(self) -> usize {
+    pub(crate) const fn max_response_bytes(&self) -> usize {
         match self {
             Self::Embedding { .. } => MAX_EMBEDDING_RESPONSE_BYTES,
-            Self::Chat | Self::Completion { .. } | Self::Responses { .. } => {
-                MAX_UPSTREAM_RESPONSE_BYTES
-            }
+            Self::Messages
+            | Self::Rerank(_)
+            | Self::Chat
+            | Self::Completion { .. }
+            | Self::Responses { .. } => MAX_UPSTREAM_RESPONSE_BYTES,
         }
     }
 
     /// Returns the SSE frame kind, or `None` when the route never streams.
-    pub(crate) const fn sse_kind(self) -> Option<SseKind> {
+    pub(crate) fn sse_kind(self) -> Option<SseKind> {
         match self {
             Self::Chat => Some(SseKind::Chat),
+            Self::Messages => Some(SseKind::Messages),
             Self::Completion { .. } => Some(SseKind::Completion),
-            Self::Embedding { .. } => None,
+            Self::Rerank(_) | Self::Embedding { .. } => None,
             Self::Responses {
                 require_tool_call,
                 allow_parallel_tool_calls,
@@ -161,6 +190,23 @@ impl Shape {
     }
 }
 
+pub(crate) struct UpstreamFields(pub Map<String, Value>);
+impl std::ops::Deref for UpstreamFields {
+    type Target = Map<String, Value>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::fmt::Debug for UpstreamFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UpstreamFields([REDACTED])")
+    }
+}
+impl Drop for UpstreamFields {
+    fn drop(&mut self) {
+        crate::json_guard::zeroize_tree(&mut Value::Object(std::mem::take(&mut self.0)));
+    }
+}
 /// Validated, budget-bounded plan for one request, ready for dispatch.
 #[derive(Debug)]
 pub(crate) struct Plan {
@@ -169,7 +215,8 @@ pub(crate) struct Plan {
     pub(crate) adapter_manifest_sha256: Option<String>,
     pub(crate) stream: bool,
     pub(crate) reserved: u64,
-    pub(crate) fields: Map<String, Value>,
+    pub(crate) multimodal: bool,
+    pub(crate) fields: UpstreamFields,
     pub(crate) shape: Shape,
     /// Whether the client receives usage frames. The proxy always requests usage upstream.
     pub(crate) include_usage: bool,
@@ -189,6 +236,8 @@ pub(crate) fn plan_request(
     adapter_manifest_sha256: Option<String>,
 ) -> Result<Plan, PlanRejection> {
     let mut plan = match request {
+        Request::Messages(req) => crate::apps::messages(&req, grant, limits)?,
+        Request::Rerank(req) => crate::apps::rerank(req, grant, limits)?,
         Request::Chat(req) => plan_chat(req, grant, limits)?,
         Request::Completion(req) => plan_completion(req, grant, limits)?,
         Request::Embedding(req) => plan_embedding(req, grant, limits)?,
@@ -209,6 +258,8 @@ pub(crate) fn sanitize_non_stream(
     bytes: &[u8],
 ) -> Result<SanitizedBody, SanitizeRejection> {
     match shape {
+        Shape::Messages => crate::apps::sanitize(bytes, None),
+        Shape::Rerank(req) => crate::apps::sanitize(bytes, Some(&req)),
         Shape::Chat => sanitize_completion(bytes, allowed_tools),
         Shape::Completion { prompts } => sanitize_text_completion(bytes, prompts),
         Shape::Embedding { inputs, dimensions } => sanitize_embeddings(bytes, inputs, dimensions),

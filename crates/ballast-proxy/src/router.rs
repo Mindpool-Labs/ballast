@@ -66,6 +66,8 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
         .route("/v1/completions", post(completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/responses", post(responses))
+        .route("/v1/messages", post(messages))
+        .route("/v1/rerank", post(rerank))
         .route("/v1/models", get(list_models))
         .route("/metrics", get(metrics))
         .route(
@@ -356,6 +358,16 @@ async fn responses(
     serve_inference(state, Route::Responses, headers, body).await
 }
 
+async fn messages(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    serve_inference(state, Route::Messages, headers, body).await
+}
+async fn rerank(State(state): State<Arc<ProxyState>>, headers: HeaderMap, body: Body) -> Response {
+    serve_inference(state, Route::Rerank, headers, body).await
+}
 struct Permits {
     global: OwnedSemaphorePermit,
     tenant: Option<crate::ratelimit::Guard>,
@@ -391,6 +403,15 @@ async fn serve_inference(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if headers
+        .get("x-ballast-stream-mode")
+        .is_some_and(|v| v == "progressive")
+    {
+        state
+            .metrics
+            .progressive
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let request_id = state.request_id(supplied_request_id(&headers));
     if state.draining.load(std::sync::atomic::Ordering::Acquire) {
         return reconnect();
@@ -401,6 +422,9 @@ async fn serve_inference(
             "admission_paused",
             &request_id,
         );
+    }
+    if state.l5.is_some() && media_type(&headers).as_deref() != Some(HPKE_MEDIA_TYPE) {
+        return error_response(StatusCode::BAD_REQUEST, "pq_policy_violation", &request_id);
     }
     if state.require_pq && media_type(&headers).as_deref() != Some(HPKE_MEDIA_TYPE) {
         return error_response(
@@ -471,9 +495,28 @@ async fn plaintext_inference(
         parsed.request,
         request_id,
         permit,
-        Delivery::Plaintext,
+        Delivery::Plaintext(
+            headers
+                .get("x-ballast-stream-mode")
+                .is_some_and(|v| v == "progressive"),
+        ),
     )
     .await
+}
+
+fn hpke_wire_cap(max: usize) -> usize {
+    max.saturating_mul(2)
+        .min(crate::config::MAX_BODY_LIMIT_BYTES)
+}
+
+fn decrypted_cap(max: usize) -> usize {
+    // Reserve envelope metadata and base64 expansion at the absolute wire ceiling.
+    max.min(
+        crate::config::MAX_BODY_LIMIT_BYTES
+            .saturating_sub(65536)
+            .saturating_mul(3)
+            / 4,
+    )
 }
 
 /// Runs the HPKE pipeline: open, parse, build the mode-specific response sender, claim the
@@ -487,28 +530,27 @@ async fn hpke_inference(
     permit: Permits,
     request_id: String,
 ) -> Response {
-    let raw = match read_body(
-        headers,
-        body,
-        state.max_request_body_bytes.saturating_mul(2),
-    )
-    .await
-    {
+    let raw = match read_body(headers, body, hpke_wire_cap(state.max_request_body_bytes)).await {
         Ok(raw) => raw,
         Err(status) => return error_response(status, "request_body", &request_id),
     };
-    if let Some(key) = &state.pq {
+    if state.pq.is_some() || state.l5.is_some() {
         if let Ok(env) = ballast_core::schema::parse_json_no_duplicate_keys::<
             ballast_core::schema::HpkeRequestEnvelopeV2,
         >(&raw)
         {
+            if state.l5.is_some() && env.kem_id != 0x42 {
+                return error_response(StatusCode::BAD_REQUEST, "pq_policy_violation", &request_id);
+            }
             let id = env.request_id.clone();
-            let (parsed, delivery) =
-                match open_pq(&state, key, route, &admitted.grant.grant_id, env) {
-                    Ok(value) => value,
-                    Err(status) => return error_response(status, "invalid_hpke_envelope", &id),
-                };
+            let (parsed, delivery) = match open_pq(&state, route, &admitted.grant.grant_id, env) {
+                Ok(value) => value,
+                Err(status) => return error_response(status, "invalid_hpke_envelope", &id),
+            };
             return run_request(state, admitted, parsed.request, id, permit, delivery).await;
+        }
+        if state.l5.is_some() {
+            return error_response(StatusCode::BAD_REQUEST, "pq_policy_violation", &request_id);
         }
         if state.require_pq {
             return error_response(
@@ -557,7 +599,7 @@ async fn classical_inference(
         &envelope,
         &grant_id,
         state.assurance_tier,
-        state.max_request_body_bytes,
+        decrypted_cap(state.max_request_body_bytes),
         route.request_aad(),
     ) {
         Ok(plaintext) => plaintext,
@@ -619,7 +661,6 @@ async fn classical_inference(
 
 fn open_pq(
     state: &ProxyState,
-    key: &ballast_crypto::hpke_pq::PqRecipientKeypair,
     route: Route,
     grant_id: &str,
     env: ballast_core::schema::HpkeRequestEnvelopeV2,
@@ -647,7 +688,8 @@ fn open_pq(
     let ct = STANDARD.decode(env.ciphertext_base64).map_err(|_| bad)?;
     let tier = state.assurance_tier;
     let request_id = env.request_id;
-    let aad = ballast_core::schema::build_hpke_request_aad_v3(
+    let aad = ballast_core::schema::build_pq_request_aad(
+        env.kem_id,
         route.path(),
         &request_id,
         grant_id,
@@ -656,10 +698,20 @@ fn open_pq(
         &hash,
     )
     .map_err(|_| bad)?;
-    let (plain, response) = ballast_crypto::hpke_pq::setup_pq_recipient(&enc, key)
-        .and_then(|ctx| ctx.open(&aad, &ct))
-        .map_err(|_| bad)?;
-    if plain.len() > state.max_request_body_bytes {
+    let (plain, response) = match env.kem_id {
+        0x42 => state.l5.as_ref().ok_or(bad)?.recipient(&enc),
+        0x647a => ballast_crypto::hpke_pq::setup_pq_recipient(&enc, state.pq.as_ref().ok_or(bad)?),
+        _ => return Err(bad),
+    }
+    .and_then(|ctx| ctx.open(&aad, &ct))
+    .map_err(|_| bad)?;
+    let metric = if env.kem_id == 0x42 {
+        &state.metrics.kem
+    } else {
+        &state.metrics.xwing
+    };
+    metric.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if plain.len() > decrypted_cap(state.max_request_body_bytes) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     {
@@ -694,7 +746,12 @@ fn open_pq(
             tier,
             request_enc: hash,
             response_enc: hash,
-            sender: crate::envelope::ReplyKey::Pq(response, env.enc_base64, env.exp_unix),
+            sender: crate::envelope::ReplyKey::Pq(
+                response,
+                env.enc_base64,
+                env.exp_unix,
+                env.kem_id,
+            ),
             observed_at_unix: now,
         })
     };
@@ -759,7 +816,7 @@ fn envelope_error(rejection: EnvelopeRejection, request_id: &str) -> Response {
 
 /// How the response leaves the proxy. Chosen from the request's `stream` flag and body mode.
 enum Delivery {
-    Plaintext,
+    Plaintext(bool),
     Hpke(HpkeReply),
     HpkeStream(HpkeStreamReply),
 }
@@ -768,7 +825,7 @@ impl Delivery {
     /// Returns `true` when this delivery can carry a response for the given stream flag.
     const fn fits(&self, stream: bool) -> bool {
         match self {
-            Self::Plaintext => true,
+            Self::Plaintext(_) => true,
             Self::Hpke(_) => !stream,
             Self::HpkeStream(_) => stream,
         }
@@ -803,10 +860,23 @@ async fn run_request(
     }
     let plan = match plan_request(request, grant, state.prompt_limits, adapter_manifest_sha256) {
         Ok(plan) => plan,
+        Err(PlanRejection::Invalid("reasoning_requires_token_limit")) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "reasoning_requires_token_limit",
+                &request_id,
+            )
+        }
         Err(PlanRejection::Invalid(_)) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid_request", &request_id)
         }
     };
+    if plan.multimodal {
+        state
+            .metrics
+            .images
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if !delivery.fits(plan.stream) {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -935,7 +1005,7 @@ async fn forward(state: Arc<ProxyState>, dispatch: Dispatch) -> Response {
         delivery,
         started_at,
     } = dispatch;
-    let is_hpke = !matches!(delivery, Delivery::Plaintext);
+    let is_hpke = !matches!(delivery, Delivery::Plaintext(_));
     let Plan {
         route,
         model,
@@ -946,7 +1016,7 @@ async fn forward(state: Arc<ProxyState>, dispatch: Dispatch) -> Response {
         ..
     } = plan;
     if apply_backend_isolation(
-        &mut fields,
+        &mut fields.0,
         state.backend,
         &state.boot_secret,
         &tenant_id,
@@ -961,7 +1031,8 @@ async fn forward(state: Arc<ProxyState>, dispatch: Dispatch) -> Response {
             &request_id,
         );
     }
-    let body_guard = crate::json_guard::ZeroizingValue(Value::Object(fields));
+    let body_guard =
+        crate::json_guard::ZeroizingValue(Value::Object(std::mem::take(&mut fields.0)));
     let Ok(payload) = serde_json::to_vec(&*body_guard).map(Zeroizing::new) else {
         settlement.refund_unused();
         return error_response(
@@ -1086,7 +1157,7 @@ async fn complete_response(
         _ => return upstream_failure(settlement, StatusCode::BAD_GATEWAY, request_id).await,
     };
     match delivery {
-        Delivery::Plaintext => {
+        Delivery::Plaintext(_) => {
             let Ok(receipt) = settle_blocking(
                 settlement,
                 None,
@@ -1179,8 +1250,9 @@ fn stream_response(
         allowed_tools,
         delivery,
     } = request;
+    let digest_plaintext = matches!(delivery, Delivery::Plaintext(true));
     let (sealer, hpke_headers) = match delivery {
-        Delivery::Plaintext => (None, None),
+        Delivery::Plaintext(_) => (None, None),
         Delivery::HpkeStream(reply) => {
             let response_enc = reply.response_enc;
             let locality = locality_signal(state, reply.observed_at_unix);
@@ -1204,6 +1276,7 @@ fn stream_response(
         }
     };
     let setup = StreamSetup {
+        digest_plaintext,
         kind,
         include_usage,
         allowed_tools,
@@ -1399,6 +1472,9 @@ fn attach_locality_header(response: &mut Response, signal: &OipsLocalitySignalV1
 fn attach_receipt_header(response: &mut Response, receipt: &InferenceReceiptV1) {
     if let Ok(json) = serde_json::to_vec(receipt) {
         let encoded = URL_SAFE_NO_PAD.encode(json);
+        if encoded.len() > ballast_crypto::receipt::MAX_RECEIPT_HEADER_BYTES {
+            return;
+        }
         if let Ok(value) = HeaderValue::from_str(&encoded) {
             response
                 .headers_mut()
@@ -1744,6 +1820,33 @@ mod hpke_router_tests {
             state.hpke_replay.claim(first_enc, &key, retain, now()?)?,
             ReplayClaim::Duplicate
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hpke_limits_preserve_plaintext_and_bound_wire_expansion() {
+        let mib = 1024 * 1024;
+        assert_eq!(super::hpke_wire_cap(mib), 2 * mib);
+        assert_eq!(super::decrypted_cap(mib), mib);
+        assert_eq!(super::hpke_wire_cap(usize::MAX), 16 * mib);
+        assert_eq!(super::decrypted_cap(16 * mib), 12_533_760);
+    }
+
+    #[tokio::test]
+    async fn default_hpke_accepts_900_kib_plaintext() -> TestResult {
+        let (state, issuer, _w) =
+            offline_state(BackendKind::Vllm, |c| c.hpke_mode = HpkeMode::Required)?;
+        assert_eq!(state.max_request_body_bytes, 1024 * 1024);
+        let grant = grant_envelope(&state, &issuer, "large")?;
+        // JSON whitespace isolates the transport limit from the prompt budget.
+        let mut plain = valid_chat();
+        plain.resize(900 * 1024, b' ');
+        let (sealed, _client) = hpke_seal(&state, "grt_large", &plain)?;
+        assert!(sealed.body.len() > 1024 * 1024);
+        let (status, value) = post(&state, HPKE_MEDIA_TYPE, &grant, sealed.body).await?;
+        // Reaching the offline backend proves the envelope opened and passed admission.
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(error_type(&value), Some("upstream_unavailable"));
         Ok(())
     }
 
@@ -2477,6 +2580,72 @@ mod hpke_router_tests {
     }
 
     #[tokio::test]
+    async fn level_five_requires_bound_key_and_hybrid_receipts() -> TestResult {
+        use ballast_core::schema::{build_pq_request_aad, pq_response_aad, HpkeRequestEnvelopeV2};
+        use ballast_crypto::{
+            hpke_pq::setup_mlkem1024_sender, receipt::verify_attestation, tls::PqTlsPolicy,
+        };
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr =
+            spawn_mock_responses_backend(recorded.clone(), sample_responses_upstream_reply())
+                .await?;
+        let (state, issuer, _dir) =
+            state_with_loopback_upstream(addr, |cfg| cfg.tls_policy = PqTlsPolicy::RequirePqL5)?;
+        let grant = grant_envelope(&state, &issuer, "pq")?;
+        let bundle = state.attestation.build_bundle(state.audience(), now()?)?;
+        verify_attestation(&state.receipt_verifying_key(), &bundle)?;
+        assert!(bundle.mldsa87_signature_base64.is_some());
+        assert!(
+            bundle.hpke_public_key_base64.is_none() && bundle.pq_hpke_public_key_base64.is_none()
+        );
+        let pk = STANDARD.decode(bundle.mlkem1024_public_key_base64.ok_or("missing KEM")?)?;
+        let (enc, sender) = setup_mlkem1024_sender(&pk)?;
+        let hash = ballast_crypto::sha256(&enc);
+        let exp = now()?.saturating_add(60);
+        let path = "/v1/responses";
+        let tier = state.assurance_tier;
+        let aad = build_pq_request_aad(0x42, path, "id", "grt_pq", tier, exp, &hash)?;
+        let (ct, response) =
+            sender.seal(&aad, &serde_json::to_vec(&sample_responses_request())?)?;
+        let mut env = HpkeRequestEnvelopeV2 {
+            schema_version: "ballast.hpke.v2".into(),
+            kem_id: 0x647a,
+            request_id: "id".into(),
+            exp_unix: exp,
+            enc_base64: STANDARD.encode(enc),
+            ciphertext_base64: STANDARD.encode(ct),
+        };
+        for (media, body) in [
+            ("application/json", b"{}".to_vec()),
+            (HPKE_MEDIA_TYPE, b"{}".to_vec()),
+            (HPKE_MEDIA_TYPE, serde_json::to_vec(&env)?),
+        ] {
+            let (status, error) = post_to(&state, path, media, &grant, body).await?;
+            assert_eq!(status, 400);
+            assert!(error.to_string().contains("pq_policy_violation"));
+        }
+        env.kem_id = 0x42;
+        let (status, body) = post_to(
+            &state,
+            path,
+            HPKE_MEDIA_TYPE,
+            &grant,
+            serde_json::to_vec(&env)?,
+        )
+        .await?;
+        assert_eq!(status, 200);
+        let reply: HpkeRequestEnvelopeV2 = serde_json::from_value(body)?;
+        reply.validate()?;
+        assert_eq!(reply.kem_id, 0x42);
+        let plain = response.open_response(
+            &pq_response_aad("id", "grt_pq", tier, &hash, false)?,
+            &STANDARD.decode(reply.ciphertext_base64)?,
+        )?;
+        assert!(!plain.is_empty());
+        Ok(())
+    }
+    #[tokio::test]
     async fn xwing_in_memory() -> TestResult {
         use ballast_core::schema::{
             build_hpke_request_aad_v3, pq_response_aad, HpkeRequestEnvelopeV2, HpkeStreamChunkV1,
@@ -2491,7 +2660,7 @@ mod hpke_router_tests {
         let pk = PqRecipientPublicKey::from_bytes(
             &STANDARD.decode(bundle.pq_hpke_public_key_base64.ok_or("missing key")?)?,
         )?;
-        let key = state.pq.as_ref().ok_or("missing recipient")?;
+
         for stream in [false, true] {
             let (enc, sender) = setup_pq_sender(&pk)?;
             let hash = ballast_crypto::sha256(&enc);
@@ -2509,7 +2678,7 @@ mod hpke_router_tests {
                 enc_base64: STANDARD.encode(enc),
                 ciphertext_base64: STANDARD.encode(ct),
             };
-            let open = |e| super::open_pq(&state, key, route, "grt_pq", e);
+            let open = |e| super::open_pq(&state, route, "grt_pq", e);
             env.request_id = "other".into();
             assert_eq!(
                 open(env.clone()).err(),
@@ -2557,7 +2726,7 @@ mod hpke_router_tests {
                     assert!(opener.is_completed());
                     sealer.finish()?;
                 }
-                super::Delivery::Plaintext => return Err("downgrade".into()),
+                super::Delivery::Plaintext(_) => return Err("downgrade".into()),
             }
         }
         assert_eq!(
@@ -3205,6 +3374,7 @@ mod hpke_router_tests {
             &ledger_refs,
             &state.instance_key.verifying_key_base64(),
             &LedgerCheckpoint {
+                policy: ballast_crypto::receipt::VerificationPolicy::default(),
                 expected_min_seq: Some(4),
                 expected_head_sha256: None,
             },
